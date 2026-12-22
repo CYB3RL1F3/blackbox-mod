@@ -1,0 +1,14 @@
+{
+    "configurations": [
+        {
+            "name": "Blackbox (Cortex-M7, 32-bit)",
+            "compilerPath": "${env:HOME}/.local/arm-gnu-toolchain-15.2.rel1-darwin-arm64-arm-none-eabi/bin/arm-none-eabi-gcc",
+            "compilerArgs": ["-mcpu=cortex-m7", "-mthumb", "-mfloat-abi=hard", "-mfpu=fpv5-d16", "-ffreestanding"],
+            "intelliSenseMode": "gcc-arm",
+            "cStandard": "gnu11",
+            "includePath": ["${workspaceFolder}/src"],
+            "defines": ["B2_ID=0", "B2LOAD_WRITE=1"]
+        }
+    ],
+    "version": 4
+}

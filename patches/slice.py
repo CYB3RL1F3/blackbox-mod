@@ -11,6 +11,9 @@ def hook(at, stock, name):
     return (at, bl(at, stock), bl(at, sym[name]))
 
 
+COUNT = 7 + ("osc_mode_on" in sym) + ("wt_mode_on" in sym)   # the Mode list: src/chopmode.c chop_mode_names
+
+
 PATCHES = [
     # Slicer-mode setup: the two "unbind bottom knob" calls
     hook(0x080A58F2, 0x080A7EE0, "slice_bind_start"),
@@ -49,7 +52,11 @@ PATCHES = [
     hook(0x080B06E4, 0x080C3B98, "sel_knob_text"),
     # ... the Waveform view's per-frame tick (vtable slot 0): a finished detection lands without waiting for a redraw
     (0x080F0004, word(0x080A6F21), word(sym["sel_view_tick"] | 1)),
+    # ... its message handler (vtable + 0x34): a Wavetable / Oscillator pad's bottom knobs (src/wtknob.c, bank 2 live)
+    (0x080F0038, word(0x080A6D29), word(sym["wtk_view_msg"] | 1)),
     (0x080F1284, word(0x080B9591), word(sym["chop_view_tick"] | 1)),   # the pad view's tick: the Roll row's cue
+    (0x080F1288, word(0x080AEAF9), word(sym["padview_draw"] | 1)),     # ... its draw: a Wavetable pad's wave in the
+                                                                        # header (src/wtshape.c)
     # ... a new sample clears the selection: every place stock resets its own Start / Length (FUN_0809aa94), but the
     # project loader's call for empty pads (0x0809CB78)
     hook(0x0809D618, 0x0809AA94, "sel_reset_cell"),     # recording done (x3)
@@ -65,8 +72,13 @@ PATCHES = [
     hook(0x0809D622, 0x08093ECC, "sel_assign_clear"),   # recording done (0x95), after a reset
     hook(0x0809D686, 0x08093ECC, "sel_assign_clear"),   # recording done (0x95) into a pad already in Clip mode
     # ChopShop (src/chopmode.c, research/slicer/MODE_LIST_RE.md): the Mode list gets a 7th entry (Slicer + flag)
-    (0x0808D0E4, word(0x080EC87C), word(sym["chop_mode_names"])),       # the names: our 7-entry table
-    (0x0808CF0E, bytes.fromhex("0621"), bytes.fromhex("0721")),          # movs r1,#6 -> #7 (the count)
+    (0x0808D0E4, word(0x080EC87C), word(sym["chop_mode_names"])),       # the names: our table (up to 9 entries)
+    # movs r1,#6 -> #9: + ChopShop, + Oscillator and Wavetable at the end (CYBERBOX); one less without either (OSC=0 /
+    # WT=0 ./build.sh, a build that goes out before that engine is in)
+    (0x0808CF0E, bytes.fromhex("0621"), bytes([COUNT, 0x21])),
+    # ... 9 entries: both Mode popups lay them out 5 to a column (src/modes_thunk.S), else a third column falls off the
+    # screen's left edge; the fill as stock's otherwise
+    *([hook(0x080B8A9A, 0x080BD398, "chop_modes_fill"), hook(0x080A5A52, 0x080BD398, "chop_modes_fill")] if COUNT == 9 else []),
     hook(0x080A1BE6, 0x0809FA50, "chop_set"),           # app msg 0x6e: positions -> stored mode + flag; Chop / Roll run
     hook(0x080A5A5A, 0x080BD74E, "chop_show_wave"),     # the Waveform screen's Mode popup highlight
     hook(0x080B8AA2, 0x080BD74E, "chop_show_pad"),      # the pad view's Mode popup highlight

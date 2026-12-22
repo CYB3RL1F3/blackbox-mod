@@ -20,6 +20,7 @@
  * (A multisample pad therefore also shows the Pos tab, whose page is empty for it.)
  */
 #include <stdint.h>
+#include "lfo.h"
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
@@ -82,6 +83,9 @@ void lfo_defaults(void *store, int param, int value)
     stretch_defaults(store);
 }
 
+/* An EMPTY pad's defaults (cell type 0x4c) end the same way (bl @0x080943b4): LFO 2 / 3 and the rest as above, and,
+   as in stock, no LFO 1 (ids 8 .. 0xd). An empty Oscillator / Wavetable pad gets LFO 1 of its own: chopmode.c lfo1_add. */
+
 /* ---- the tab ---- */
 
 #define VIEW_TAB_NEW 0x106d8     /* bar 1's fourth tab button: 0x103b8 (bar 0's last) + 0x3c0 - 0xa0 */
@@ -96,32 +100,9 @@ void lfo_tabs(uint8_t *view, int bar)
 
 /* ---- the engine ---- */
 
-struct lfo {
-    uint32_t pad0;               /* a source is read at pointer + 4 */
-    float value;
-    uint32_t phase;
-    float from, to;              /* Random / Drift: this cycle's value and the next */
-    uint8_t wave, rate, trig, done;
-    uint32_t offset;             /* as phase */
-};
-struct lfo_state {
-    uint32_t magic;
-    float bpm;
-    uint32_t active;             /* bit pad * 2 + k: something is routed from it */
-    uint32_t rng, scan, last;
-    struct lfo l[16][2];
-    struct route {
-        uint16_t target;
-        uint8_t slot, src;       /* src 5 / 6 = routed from LFO 2 / 3, 0 = a free record */
-    } routes[16][8];             /* lfo_route: the pad's slots routed from an LFO */
-    uint16_t full;               /* bit pad: more routes than records, its flags no longer clear */
-};
-_Static_assert(sizeof(struct lfo_state) <= 0x1000, "master.c gives the LFOs 0x1000 bytes");
-#define LFO_MAGIC 0x4c464f73u    /* "LFOs" (3.5.m: slots added; was "LFO2") */
 #define DUCK_TRIGS (*(volatile uint16_t *)(0x2405ff70u + 14))   /* duck_state's spare bytes: a bit per pad, set at voice start */
 
 uint8_t *master_block(void);     /* master.c: the boot-time SDRAM block, or 0 */
-#define LFO_OFFSET 0x56800u      /* behind Prism's */
 
 static struct lfo_state *lfo_state(void)
 {

@@ -65,4 +65,10 @@ void chop_scan_start(struct chop_job *j, int pad, void *obj, int32_t len, int st
 int chop_scan_step(struct chop_job *j, float *scratch);   /* scratch: 2 x ON_CHUNK floats */
 int chop_fw_fetch(struct chop_job *j, float *l, float *r, int n, int32_t pos);   /* firmware only */
 
+/* chop_place.c (bank 2): the placement, from the beat grid and the attack scan's hits */
+int chop_beats(int32_t *out, int max, int32_t len, int32_t anchor, float fpb, float unit_beats);
+int chop_onto_hits(int32_t *pos, int n, float step, const struct chop_job *j);
+int chop_find(int32_t *out, int want, const struct chop_job *j, uint32_t seed);
+int chop_random(int32_t *out, int want, const struct chop_job *j, uint32_t seed);
+
 #endif

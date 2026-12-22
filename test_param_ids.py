@@ -69,6 +69,8 @@ check("the five replaced stock ids are each registered by their own hook",
 for want, who in ((0x1BA, "insert Depth"), (0x1BB, "insert Manual"), (0x1BC, "insert Feedback"), (0x1BD, "insert Spread")):
     check(f"{who} is on {want:#x}, once (the id 3.3.n-q's first cut collided with)",
           sum(1 for i, _ in ours if i == want) == 1, [n for i, n in ours if i == want])
+check("the Wavetable's Unison is on 0x164, once: an id stock never registers (research/stock_param_ids.txt) and no other "
+      "row of ours takes", sum(1 for i, _ in ours if i == 0x164) == 1 and 0x164 not in stock)
 for want, who, sym in ((0x144, "Theme", "theme_register"), (0x145, "Groove", "groove_register"),
                        (0x146, "TAPESCAM Age", "tapescam_block"), (0x147, "TAPESCAM Speed", "tapescam_block")):
     if sym in e.sym:                                       # only builds that have the feature

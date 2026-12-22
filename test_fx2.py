@@ -108,8 +108,9 @@ e.call("fx2_defaults", 0x24046000, 0x37, 600)
 check("reverb cell defaults: Type = Plate first, then Decay 600 as stock", added == [(0x198, 0), (0x37, 600)], added)
 added.clear()
 e.call("fx2_defaults_last", 0x24046000, 0x3A, 500)
-check("... Room's after Damping: Size 50 %, Mod 30 %, Early 50 %, Width 100 %, then FX OUT's Level +4 dB, Low Cut Off, Output Out 1",
-      added == [(0x3A, 500), (0x1D7, 500), (0x1D8, 300), (0x1D9, 500), (0x1DA, 1000), (0x149, 4000), (0x14A, 0), (0x148, 0)], added)
+check("... Room's after Damping: Size 50 %, Mod 30 %, Early 50 %, Width 100 %, then FX OUT's Level +4 dB, Low Cut Off, Output Out 1, "
+      "then (bank 2 present) Hi Cut Off (test_hicut.py)",
+      added == [(0x3A, 500), (0x1D7, 500), (0x1D8, 300), (0x1D9, 500), (0x1DA, 1000), (0x149, 4000), (0x14A, 0), (0x148, 0), (0x14B, 15)], added)
 
 # --- Plate stays stock
 e.uc.mem_write(0x38800A00, b"\xa5" * 0x80)

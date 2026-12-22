@@ -6,4 +6,9 @@ clang -O2 -shared -fPIC -Wno-unknown-pragmas -Wno-ignored-pragmas -o libdsp.dyli
 # Charles Vestal's TAPESCAM as published, the reference test_tapescam.py holds the firmware port against
 clang -O2 -shared -fPIC -w -o libtsref.dylib tapescam_ref/ref.c
 # ChopShop's attack scan + placement (chop_dsp.c, chop.c) for host/chop_check.py
-clang -O2 -shared -fPIC -DSTR_HOST -Wno-unknown-pragmas -Wno-ignored-pragmas -Wno-incompatible-library-redeclaration -o libchop.dylib chop_host.c ../src/chop_dsp.c ../src/chop.c
+clang -O2 -shared -fPIC -DSTR_HOST -Wno-unknown-pragmas -Wno-ignored-pragmas -Wno-incompatible-library-redeclaration -o libchop.dylib chop_host.c ../src/chop_dsp.c ../src/chop.c ../src/chop_place.c
+# The Wavetable pad engine (wt_dsp.c) for host/render_wt.py and test_wt.py
+clang -O2 -shared -fPIC -Wno-unknown-pragmas -Wno-ignored-pragmas -o libwt.dylib ../src/wt_dsp.c
+# The Oscillator pad engine (osc_dsp.c, with wt_dsp.c's Decay list) for test_osc.py and test_oscvoice.py (both rebuild it
+# themselves when a source is newer)
+clang -O2 -shared -fPIC -Wno-unknown-pragmas -Wno-ignored-pragmas -o libosc.dylib ../src/osc_dsp.c ../src/wt_dsp.c

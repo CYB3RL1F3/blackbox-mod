@@ -113,11 +113,16 @@ e.uc.mem_write(VIEW + 0x13C + 0x30, b"\1")
 draw()
 check("a hidden child is skipped, as the generic draw does", draws == [0xE4, 0x194] + VER, [hex(d) for d in draws])
 e.uc.mem_write(VIEW + 0x13C + 0x30, b"\0")
-count = {"n": 0}
+count = {"n": 0, "sum": 0}
 hook = e.uc.hook_add(0x4, lambda uc, a, s, u: count.__setitem__("n", count["n"] + 1))
+B2OK = e.sym["b2_ok"] & ~1
+hook2 = e.uc.hook_add(0x4, lambda uc, a, s, u: count.__setitem__("sum", count["sum"] + 1), begin=B2OK, end=B2OK)
 draw()
 e.uc.hook_del(hook)
-print(f"     cost: {count['n']} instructions per frame (b2_present's sum over bank 2 included), boot only")
+e.uc.hook_del(hook2)
+print(f"     cost: {count['n']} instructions per frame (b2_present answers from this boot's verdict), boot only")
+check("a later frame does not sum bank 2 again: b2_present keeps this boot's verdict (cpu.c B2_PRES), b2_ok not called",
+      count["sum"] == 0, count["sum"])
 
 for name, args in (("format 3 (not L8)", dict(fmt=3)), ("orientation 2", dict(orient=2)), ("a 160 px wide surface", dict(w=160)),
                    ("no buffer", dict(buf=0)), ("an unaligned buffer", dict(buf=BUF + 1))):
@@ -136,6 +141,7 @@ draw()
 check("bank 2 not the payload this image was linked with (b2_present false): stock's text splash", stock == [(VIEW, ARG)] and not dma, (stock, len(dma)))
 e.uc.mem_write(0x0810000C, struct.pack("<i", b2sum))
 img = open(IMG, "rb").read()
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

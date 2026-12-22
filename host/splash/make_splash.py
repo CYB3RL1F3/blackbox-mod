@@ -1,7 +1,7 @@
 """The boot splash image for the firmware: python3 host/splash/make_splash.py -> src/splash_img.c (+ splash-B-screen.png).
 
-The pick (2026-10-17) is mock-up B (splash-B.svg, make_mock.py): the faceplate logo, "JOEBOX 1" in dot-matrix,
-"BLACKBOX MOD / BY JUSTIN JOE", on black. The mock-up's small "JOEBOX 1" bottom right only stood in for the firmware's
+The pick is mock-up B (splash-B.svg): the faceplate logo, "CYBERBOX" in dot-matrix, "BLACKBOX MOD / By Cyberlife /
+and Justin Joe", on black. The mock-up's small label bottom right only stands in for the firmware's
 own version label, which a test build still draws there (src/splash.c), so it is taken out here.
 Steps: render the SVG at exactly 320 x 240 (headless Chrome, as the mock-ups were checked), cut to the screen's 15-bit
 colour (ARGB1555), quantize to 222 colours (CLUT entries 34..255: 0..33 are the GUI's palette), run-length encode
@@ -20,7 +20,7 @@ CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 W, H, FIRST, COLOURS = 320, 240, 34, 222
 
 svg = open(os.path.join(HERE, "splash-B.svg")).read()
-svg, n = re.subn(r'<text x="312" y="234"[^>]*>JOEBOX 1</text>', "", svg)
+svg, n = re.subn(r'<text x="312" y="234"[^>]*>[^<]*</text>', "", svg)   # the corner stand-in label, whatever it reads
 assert n == 1, "the stand-in version label was not found in splash-B.svg"
 with tempfile.TemporaryDirectory() as tmp:
     src, png = os.path.join(tmp, "s.svg"), os.path.join(tmp, "s.png")

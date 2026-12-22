@@ -22,6 +22,8 @@
 #define B2_LOOKED      0x04u     /* the card loader has had its one go this boot (or a tool wants it kept out) */
 #define B2_SCANNING    0x08u     /* a task is inside the pairing scan right now: ask again, do not take its place */
 #define B2_FOREIGN     0x40u     /* bank 2 holds something that is neither blank nor the mod's: the loader left it alone */
+#define B2_PRES        0x80u     /* cpu.c b2_present found this image's payload this boot (a "no" is not kept: without the
+                                    header it costs a few reads, and only a whole matching one is summed); b2_forget */
 #define B2_FILE_SHIFT  4         /* what it found on the card: */
 #define B2_FILE_OK     1u        /*   this image's own payload, whole */
 #define B2_FILE_NONE   2u        /*   no file */
@@ -38,7 +40,8 @@
  *               It has its own value because that read happens in the screen task while the app is being built,
  *               and the audio task can arrive at the pairing scan in the middle of it: a scan that finds NAMING
  *               says "not yet" and asks again next block, where finding SCANNING means a dead scan.
- *   B2_TRIES_*  how many times the loader has programmed THIS payload without a clean scan afterwards.
+ *   B2_TRIES_*  how many times the loader has programmed THIS payload without a boot finding it paired afterwards
+ *               (b2load.c: only a boot whose own pairing scan passes sets it back to 0).
  * Every write goes through bkp_put: the data cache holds a write to this RAM back, and a reset does not write the
  * cache out (three fault recorders "caught nothing" that way, see fault.c).
  */
@@ -68,5 +71,6 @@ void b2_flag(uint8_t bits);      /* cpu.c: set bits in b2chk, atomically */
 int b2_live(void);               /* cpu.c: may bank 2 be executed - checks the pairing if nobody has yet */
 int b2_rescan(void);             /* cpu.c: bank 2 was just rewritten - scan it again; nonzero = now paired */
 int b2_present(void);            /* cpu.c: is this image's payload in bank 2 - for use BEFORE the meter is up */
+void b2_forget(void);            /* cpu.c: drop b2_present's kept "yes" (bank 2 is being written) */
 
 #endif

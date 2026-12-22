@@ -92,6 +92,8 @@ static unsigned theme_now(void)
 }
 
 void chop_poll(void);
+int padcol_clut(uint8_t *gui);
+void wt_poll(void);
 
 /* Replaces the GUI loop's compose call (bl @0x08043e4c). */
 void theme_compose(uint8_t *gui)
@@ -112,6 +114,8 @@ void theme_compose(uint8_t *gui)
         }
     }
     chop_poll();                                        /* chop.c: a ChopShop operation's next step (GUI task) */
+    padcol_clut(gui);                                   /* padcolour.c: the pad colours' CLUT entries, once they are lost */
+    wt_poll();                                          /* wavetable.c: the Wavetable tables, drawn a frame at a time */
     fw_compose(gui);
 }
 

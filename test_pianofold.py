@@ -57,10 +57,13 @@ def store(at, arr, entries):
 
 
 class World:
-    def __init__(self, image):
+    def __init__(self, image, bank2=True):
         self.e = e = Emu(image, "out/cave.elf")
         for a in (0x38800000, 0x58024000):
             e.uc.mem_map(a, 0x1000)
+        if not bank2:                                            # a unit given BLACKBOX.bin alone: bank 2 erased
+            e.uc.mem_write(0x08100000, b"\xff" * 0xE0000)
+            e.meter_up()
         self.msgs, self.log, self.ev, self.seqtype = [], [], [], 1
         e.stub(0x080AED14, lambda: self.msgs.append((e.r16(e.arg(1)), [e.r32(e.arg(1) + o) for o in (4, 8, 12, 16, 20)])))
         e.stubs[0x0806381C] = self._next
@@ -575,9 +578,10 @@ wp.reset(NOTES)
 n_items = wp.e.r32(MENU + 0x12F4)
 items = [struct.unpack("<4i", wp.e.uc.mem_read(MENU + 0x34 + i * 0xA0 + 4, 16)) for i in range(n_items)]
 ids = [wp.e.r32(MENU + 0x34 + i * 0xA0 + 0x14) for i in range(n_items)]
-check("EDIT: 9 entries, stock's 7 then Fold Notes / Fold Scale (ids 0x7e0 / 0x7e1)",
-      ids == [0x28, 0x29, 0x2A, 0x25, 0x186, 0x12, 0x199, 0x7E0, 0x7E1], [hex(i) for i in ids])
-check("... 2 columns of 5 + 4 at x 80 / 200 (stock's 4 per column would make 3, the first at x -40), all inside "
+check("EDIT: 10 entries, stock's 7 then Fold Notes / Fold Scale (ids 0x7e0 / 0x7e1), then Rename (0x7e2, rename.c: "
+      "bank 2 there)",
+      ids == [0x28, 0x29, 0x2A, 0x25, 0x186, 0x12, 0x199, 0x7E0, 0x7E1, 0x7E2], [hex(i) for i in ids])
+check("... 2 columns of 5 + 5 at x 80 / 200 (stock's 4 per column would make 3, the first at x -40), all inside "
       "the 320 x 182 roll area", wp.e.r32(MENU + 0x1308) == 5 and {r[0] for r in items} == {80, 200} and
       all(r[0] >= 0 and r[0] + r[2] <= 320 and r[1] >= 0 and r[1] + r[3] <= 182 for r in items), items)
 item_mem = [bytes(wp.e.uc.mem_read(MENU + 0x34 + i * 0xA0, 0xA0)) for i in (7, 8)]
@@ -612,6 +616,17 @@ check("stock's entries still reach stock (Cut Seq press -> forwarded up as msg 0
 wp.e.uc.mem_write(MSG, struct.pack("<HHIHHI", 0x16E, 0, 0, 0, 0, 0x7E0) + bytes(12))
 wp.e.call(wp.vview, V, MSG)
 check("a 0x16e (selection) message carrying note id 0x7e0 is not taken for our entry", wp.fold() == 0)
+wn = World(IMG, bank2=False)
+n_n = wn.e.r32(MENU + 0x12F4)
+items_n = [struct.unpack("<4i", wn.e.uc.mem_read(MENU + 0x34 + i * 0xA0 + 4, 16)) for i in range(n_n)]
+ids_n = [wn.e.r32(MENU + 0x34 + i * 0xA0 + 0x14) for i in range(n_n)]
+check("without bank 2 (the names are in bank 2): JOEBOX 2's EDIT menu, built by the same constructor - stock's 7, Fold "
+      "Notes, Fold Scale, no Rename, each where it is with bank 2 (5 + 4 at x 80 / 200)",
+      ids_n == ids[:9] and items_n == items[:9] and wn.e.r32(MENU + 0x1308) == 5, ([hex(i) for i in ids_n], items_n))
+wn.e.uc.mem_write(MENU + 0x30, b"\0")
+r = wn.menu_click(0x7E2)
+check("...and Rename's id is stock's notify's there, as JOEBOX 2's pf_view_msg gives it any id not its own (forwarded up "
+      "as stock does, the menu left open)", any(m[0] == 0x7E2 for m in wn.msgs) and wn.e.r8(MENU + 0x30) == 0, wn.msgs)
 
 # --------------------------------------------------------------------------------------------------- Pads roll
 wp.reset([(0, 1, 3, 11), (2, 1, 9, 12), (4, 1, 0, 13)], seqtype=0)

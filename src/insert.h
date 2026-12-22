@@ -20,7 +20,9 @@ enum { FL_ELECTRA, FL_JET, FL_TAPE, FL_METAL, FL_MODELS };
 enum { IN_OFF, IN_LEFT, IN_RIGHT, IN_STEREO, IN_SOURCES };
 
 struct ins_set {
-    uint8_t type, model, input, _r;
+    uint8_t type, model, input;
+    uint8_t fx34;                            /* the pad sends to FX3 / FX4: fx34.c (bank 2) writes it once a GUI frame,
+                                                insert_on gives the pad a mix buffer of its own for it */
     float rate, depth, manual, fb, spread, mix;
     float thresh, attack, hold, release, floor;
     struct ts_params ts;                     /* Transient (transient.c): its own seven settings */
@@ -45,6 +47,9 @@ struct ins_state {
 
 /* One block, in place. r may be 0 (a mono mix). */
 void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n);
+
+/* insert.c's bank (master.c's SDRAM block + 0x56800 + 0xb000) starts {magic, scan, set[16]}: pad q's fx34 is here */
+#define INS_FX34_AT(q) (8u + (q) * sizeof(struct ins_set) + __builtin_offsetof(struct ins_set, fx34))
 int b2_live(void);               /* cpu.c: is flash bank 2, where ins_render lives, the matching payload */
 
 #endif

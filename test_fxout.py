@@ -15,6 +15,8 @@ import sys
 
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP
 
+import os
+os.environ.setdefault("BANK2_NEW", "1")                # the High Cut on the RVB OUT page is this build's bank 2
 from emu import STACK, Emu
 
 e = Emu("out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin", "out/cave.elf")
@@ -255,7 +257,8 @@ check("the release (message 2) of our tab goes to stock, which ignores ids other
 cell(0x4B)
 build()
 tap()
-check("reverb: OUT page, header RVB OUT", labels.get(0x3AC) == "RVB OUT" and listed() == [0x149, 0x14A, 0x148], labels)
+check("reverb: OUT page, header RVB OUT; with bank 2 live the High Cut is its 4th knob (test_hicut.py)",
+      labels.get(0x3AC) == "RVB OUT" and listed() == [0x149, 0x14A, 0x148, 0x14B], (labels, [hex(i) for i in listed()]))
 tap()
 build(effect=False)                                     # a master / insert page: munchi_list not reached
 check("a page that is not an effect's: the tab back to empty, id 0", labels.get(0x70) == "" and e.r32(SCREEN + 0x70 + 0x14) == 0, (labels, e.r32(SCREEN + 0x84)))
@@ -316,6 +319,7 @@ def bl_target(a):
 
 check("both engine mixes go to the thunks (delay @0x08053506, reverb @0x08053516)",
       bl_target(0x08053506) == e.sym["fxret_dly_thunk"] and bl_target(0x08053516) == e.sym["fxret_rev_thunk"])
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

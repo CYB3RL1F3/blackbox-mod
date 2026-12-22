@@ -7,6 +7,8 @@ Stubbed: the sample object (length / rate / seek hint), the regrid (recorded), t
 test_slice.py stubs them.
 Parity claim: a clip with a selection [s, e) gets EXACTLY the setup stock gives a file e - s long (every field it
 writes), apart from 0x238 / 0x23c, which hold s / e; with no selection the patched setup equals stock's to the bit.
+A recording's end (0x95) on an Oscillator / Wavetable pad drops the mode (bank 2's chop_sel_b2) with bank 2 live only:
+erased, or there but failing its scan, stock's write and the selection's clear alone.
 NOT checked: the engine's slice clock between spawns, the screen's drawing, how it sounds, the pad id format the
 screen uses (row << 8 | col, assumed), external clock.
 """
@@ -516,6 +518,36 @@ check("... and pad 9's knob copy / Fail (row 2, col 1 from the store's address) 
 SETS.clear()
 u.call("sel_assign_clear", 0x24060000, 0x95, 7)
 check("... a store that is not a pad's: stock's write only", SETS == [(0x24060000, 0x95, 7)], SETS)
+
+# --- a recording's end (0x95, both of FUN_0809d418's writes) on an Oscillator pad: the mode is dropped so the take plays
+# (chopmode_b2.c chop_sel_b2: P_OSC 0, its Shape kept in Width's bits 7..9, the kept table as it was). That is bank 2's
+# code, so only with bank 2 live: erased, or there but failing its scan (b2_present() 1, the ECC flags set: b2_live() 0),
+# stock's write and the selection's clear only. A WAV assigned (0x90, above) never drops it.
+OSC_ARR = 0x24076000
+u.uc.mem_write(OSC_ARR, b"".join(struct.pack("<HHi", i, 0, v) for i, v in ((0x8B, 0), (0x18B, -4), (0x13D, 3), (0x13E, 30))))
+u.w32(PST + 4, OSC_ARR)
+u.uc.mem_write(PST + 10, struct.pack("<H", 4))
+CLEARS = [(PST, 0x95, 1), (PST, 0x15C, 0), (PST, 0x15D, 0), (PST, 0x15E, 0)]
+rec = {}
+kept_b2 = bytes(u.uc.mem_read(0x08100000, 0xE0000))
+for label, bank, sr2 in (("live", kept_b2, 0), ("erased", b"\xff" * 0xE0000, 0), ("failing its scan", kept_b2, 3 << 25)):
+    u.uc.mem_write(0x08100000, bank)
+    u.w32(0x52002110, sr2)                                 # FLASH_SR2: the pairing scan's ECC flags (cpu.c b2_paired)
+    u.meter_up()
+    SETS.clear()
+    try:
+        u.call("sel_assign_clear", PST, 0x95, 1)
+        rec[label] = [(a, p, v & 0xFFFFFFFF) for a, p, v in SETS]
+    except Exception as ex:                                # a call into an erased bank 2 faults
+        rec[label] = ("fault", repr(ex)[:120])
+u.w32(0x52002110, 0)
+u.uc.mem_write(0x08100000, kept_b2)
+u.meter_up()
+check("a recording's end (0x95) on an Oscillator pad, bank 2 live: stock's write, the selection's clear, then the mode "
+      "dropped (Shape 0, the Shape 3 into Width 30's bits 7..9, the kept table -4 as it was)",
+      rec["live"] == CLEARS + [(PST, 0x13D, 0), (PST, 0x13E, 30 | 3 << 7), (PST, 0x18B, 0xFFFFFFFC)], rec["live"])
+check("... bank 2 erased, or there but failing its scan: stock's write and the selection's clear only (bank 2's code "
+      "never runs)", rec["erased"] == CLEARS and rec["failing its scan"] == CLEARS, rec)
 
 
 def bl_target(img, at):

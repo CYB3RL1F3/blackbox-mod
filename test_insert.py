@@ -129,7 +129,8 @@ pages = {"Sample": 0x080EFD38, "Multisample": 0x080EFBD0, "Slicer": 0x080EF900, 
 rows = {k: struct.unpack_from("<4H", img, a - BASE) for k, a in pages.items()}
 check("every pad type's Conf list reads Saturation, Fidelity, Insert, Input",
       all(v == (0xDB, 0xF1, 0x1B6, 0x1C7) for v in rows.values()), rows)
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 
 # ---------------------------------------------------------------- settings
 lists, nums, added = [], [], []

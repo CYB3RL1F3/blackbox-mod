@@ -195,8 +195,11 @@ static int32_t y_of(float db, int32_t y0, int32_t h)
     return y0 + (int32_t)(t * (float)(h - 1));
 }
 
+void eqx_frame(uint8_t *graph);   /* eqx.c: the EQ screen's points 5-60 (its view and graph take eqx.c's vtables) */
+
 void rta_frame(struct rta_state *s, const int32_t *rect, void *canvas)
 {
+    eqx_frame((uint8_t *)rect - 4);   /* rect is the graph's + 4 (rta.c) */
     ready(s);
     if (s->frame++ % RTA_EVERY == 0)
         update(s);

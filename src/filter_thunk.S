@@ -39,12 +39,15 @@ clip_read_b:
 /*
  * The four calls to the sample-voice reader (FUN_08056fd0 -> FUN_08055f0c). At each of them r4 is the voice and s1 its
  * signed playback rate. The voice's filter object is voice + 0xa8, and filter.c keeps the rate at object + 0x60 for
- * the output stage, which runs later in the same function.
+ * the output stage, which runs later in the same function. (Without bank 2 that word is stock's filter's coefficient
+ * pointer: filter_process puts it back before stock's filter runs.)
  */
     .global voice_read_a
     .thumb_func
     .type voice_read_a, %function
 voice_read_a:
     vstr    s1, [r4, #0x108]
+    mov     r3, r4                  @ the voice, for voice_read's a6 (CYBERBOX, the Wavetable mode): r3 is free at all
+                                    @ four sites - the position's high word, which FUN_08055f0c never reads (research R)
     b.w     voice_read
 

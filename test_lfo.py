@@ -2,7 +2,7 @@
 
 Real firmware runs for the settings lookup, the pad's slot list (FUN_08056810), the voice attach (FUN_0805623c) and
 the parameter read. Stubbed: the registrars, the store add, the tab-bar switch, the label setter, the voice start.
-NOT checked: that the pad screen shows the LFO+ tab and its eight knobs, that a pad store of 96 entries boots, preset
+NOT checked: that the pad screen shows the LFO+ tab and its eight knobs, that a pad store of 110 entries boots, preset
 save / load of the eight settings and of the lfo2 / lfo3 routings, how the modulation sounds.
 """
 import struct
@@ -62,19 +62,27 @@ check("registered per LFO: Wave (12), Rate (15 synced lengths), Trig (Free, Retr
       [(l[0], l[1], l[2]) for l in lists] == [(0x1A9, "2 Wave:", WAVES), (0x1AA, "2 Rate:", RATES), (0x1AB, "2 Trig:", ["Free", "Retrig", "Once"]),
                                               (0x1AD, "3 Wave:", WAVES), (0x1AE, "3 Rate:", RATES), (0x1AF, "3 Trig:", ["Free", "Retrig", "Once"])], lists)
 check("...and Offset 0..100 %", [(n[0], n[1], n[2], n[3]) for n in nums] == [(0x1AC, "2 Offset:", 0, 1000), (0x1B0, "3 Offset:", 0, 1000)], nums)
-check(f"the whole image fits flash bank 1: {len(img)} bytes of at most {0x08100000 - BASE} (the installer refuses a longer one)", len(img) <= 0x08100000 - BASE, len(img))
+check(f"the whole image is one the SD installer takes: {len(img)} bytes of at most 785,651, the most it is proven to take "
+      "(src/cave.ld.in, test_imagesize.py)", len(img) <= 785651, len(img))
 check("eight distinct xml names", len({l[3] for l in lists} | {n[4] for n in nums}) == 8)
 e.stub(0x08093EF6, lambda: added.append((e.arg(1), e.arg(2))))
 e.call("lfo_defaults", 0x24073000, 0xDC, 0)
 check("pad defaults: stock's last entry, then LFO 2 = Sine, 1 bar, Free; LFO 3 = Random, 1/4, Retrig",
       added[:9] == [(0xDC, 0), (0x1A9, 4), (0x1AA, 5), (0x1AB, 0), (0x1AC, 0), (0x1AD, 8), (0x1AE, 8), (0x1AF, 1), (0x1B0, 0)], added)
-check("...then the pad's insert: Off, Pebble, Electra, the six shared knobs, the Gate's five, Input Off, the Transient's seven, then Stretch = Stock, no clip selection (Start 0, End 0, Beats Auto), not ChopShop (0x14d = 0)",
+check("...then the pad's insert: Off, Pebble, Electra, the six shared knobs, the Gate's five, Input Off, the Transient's seven, then Stretch = Stock, no clip selection (Start 0, End 0, Beats Auto), not ChopShop (0x14d = 0), not Wavetable (0x18b = 0, Position 0, Sweep +100 %, Decay 4 s, Detune 0), not Oscillator (0x13d = 0, Width 50, Sub 0, Sync Off, FM 0, FM Ratio 1), the Wavetable's Unison 3 (0x164 = 0), Color Auto and no name (0x181, 0x185 / 0x187 / 0x18a: padcolour.c, name.c)",
       added[9:] == [(0x1B6, 0), (0x1B7, 0), (0x1B8, 0), (0x1B9, 330), (0x1BA, 750), (0x1BB, 500), (0x1BC, 350), (0x1BD, 250), (0x1BE, 500),
                     (0x1C2, 800), (0x1C3, 0), (0x1C4, 0), (0x1C5, 200), (0x1C6, 0), (0x1C7, 0),
                     (0x170, 0), (0x171, 400), (0x172, 0), (0x173, 500), (0x174, 500), (0x175, 0), (0x176, 1000),
-                    (0x14C, 0), (0x15C, 0), (0x15D, 0), (0x15E, 0), (0x14D, 0)], added[9:])
-check("a pad's settings store holds 96 entries (stock 64, of which 59 used; ours make 89 with the Transient): both places that size one",
-      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("6021") and img[0x080949F0 - BASE:0x080949F2 - BASE] == bytes.fromhex("6021"))
+                    (0x14C, 0), (0x15C, 0), (0x15D, 0), (0x15E, 0), (0x14D, 0),
+                    (0x18B, 0), (0x192, 0), (0x193, 1000), (0x163, 9), (0x165, 0),
+                    (0x13D, 0), (0x13E, 50), (0x13F, 0), (0x140, 0), (0x141, 0), (0x142, 1), (0x164, 0),
+                    (0x181, 0), (0x185, 0), (0x187, 0), (0x18A, 0)], added[9:])
+check("a pad's settings store holds 110 entries (stock 64, JOEBOX 2 96; a Sample pad uses all 110 with Wavetable (and "
+      "its Unison), Oscillator, colour and name; test_stores.py proves none is dropped): the cell create's pad entry "
+      "0x080949e4 and FUN_08093f20's own site 0x08093f26, which must stay equal (stock copies stores unchecked); the "
+      "stores no pad's settings reach are 96, JOEBOX 2's, through the entry 0x080949e8 (test_storecopy.py)",
+      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("6e21") and img[0x080949E4 - BASE:0x080949E6 - BASE]
+      == bytes.fromhex("6e21") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
 check("page 3 of the Sample and Multisample pad pages lists the eight knobs",
       words(img, 0x080EFCF0, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EFB88, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])
 check("...and so does page 3 of the Clip and Slicer pad pages", words(img, 0x080EF948 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EF7E0 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])

@@ -258,6 +258,7 @@ def bl_target(a):
 check("hooks: pad-down note-on, pad-up note-off, the recorder's tick",
       bl_target(0x080A0A44) == e.sym["repeat_pad_down"] and bl_target(0x080A1A72) == e.sym["repeat_pad_up"]
       and bl_target(0x0805C936) == e.sym["repeat_rec_tick"], [hex(bl_target(a)) for a in (0x080A0A44, 0x080A1A72, 0x0805C936)])
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

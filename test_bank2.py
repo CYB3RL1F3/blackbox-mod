@@ -76,31 +76,154 @@ def in_data(o):
 
 
 check("the boot graphic's tables are found and sit in bank 2", len(data) >= 4 and all(0 < lo < hi <= len(deployed) for lo, hi in data), data)
-leaving, outside, off = {}, {}, 16
-while off < len(deployed) - 4:
-    if in_data(off):
-        off += 2
-        continue
-    h1, h2 = struct.unpack_from("<HH", deployed, off)
-    if (h1 & 0xF800) == 0xF000 and (h2 & 0xD000) in (0xD000, 0x9000, 0xC000):
-        ins = list(md.disasm(deployed[off:off + 4], B2 + off, 1))
-        if ins and ins[0].mnemonic in ("bl", "blx", "b"):
-            tgt = int(ins[0].op_str.lstrip("#"), 16)
-            if CAVE_LO <= tgt < CAVE_HI:
-                leaving.setdefault(tgt, []).append(B2 + off)
-            elif 0x08000000 <= tgt < 0x08200000 and not B2 <= tgt < B2 + len(deployed):
-                outside.setdefault(tgt, []).append(B2 + off)     # anywhere else in the flash (a constant that happens
-                                                                 # to decode as a branch points nowhere near it)
-            off += 4
+# THE BOUNDARIES ARE THE LINK'S OWN (TESTS-1, 12-21): its mapping symbols ($t = Thumb code from here on, $d = data from
+# here on; nm --special-syms), the ones objdump disassembles by. Up to CYBERBOX the sweep stepped through the bytes
+# guessing each instruction's length from its first halfword: a literal pool word whose high half looks like a 32-bit
+# prefix (0xffff8001 at 0x08116794, wt_generate_frame's pool) made it step over the real instruction after it
+# (0x08116798) without reading it, and the strict sweep then excused that instruction as a "second half" (decoded from
+# the function's symbol start, which does the same guessing). A branch there would have been missed. Now every $t range
+# is decoded from its start, an instruction at a time, and every direct branch in it (b, bl, b<c>, b<c>.w, cbz, cbnz)
+# is checked.
+from capstone import CS_GRP_CALL, CS_GRP_JUMP
+from capstone import arm_const as ARM
+
+maps = {}
+for line in subprocess.run(["arm-none-eabi-nm", "--special-syms", "-n", "out/cave.elf"], capture_output=True, text=True,
+                           check=True).stdout.splitlines():
+    p = line.split()
+    if len(p) == 3 and p[2].split(".")[0] in ("$t", "$d", "$a") and B2 <= int(p[0], 16) < B2 + len(linked):
+        maps.setdefault(int(p[0], 16) - B2, set()).add(p[2].split(".")[0])
+marks = sorted(maps)
+code = [(o, marks[k + 1] if k + 1 < len(marks) else len(linked)) for k, o in enumerate(marks) if maps[o] == {"$t"}]
+mdd = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+mdd.detail = True
+
+
+def walk(blob):
+    """Every instruction of bank 2's code ranges, from its true start -> (starts, second halves, offsets that do not
+    decode, direct branches [(site, mnemonic, target)])"""
+    starts, seconds, bad, branches = set(), set(), [], []
+    for lo, hi in code:
+        o = lo
+        while o < hi:
+            ins = list(mdd.disasm(blob[o:min(hi, o + 4)], B2 + o, 1))
+            if not ins:
+                bad.append(B2 + o)
+                o += 2
+                continue
+            i = ins[0]
+            starts.add(o)
+            if i.size == 4:
+                seconds.add(o + 2)
+            if (CS_GRP_JUMP in i.groups or CS_GRP_CALL in i.groups) and i.operands and i.operands[-1].type == ARM.ARM_OP_IMM:
+                branches.append((B2 + o, i.mnemonic, i.operands[-1].imm))
+            o += i.size
+    return starts, seconds, bad, branches
+
+
+def strict_sweep(blob):
+    """JOEBOX 2's sweep: every halfword after a non-branch decoded; the bl / b.w / blx it finds leaving bank 2"""
+    hits, off = [], 16
+    while off < len(blob) - 4:
+        if in_data(off):
+            off += 2
             continue
-    off += 2
+        h1, h2 = struct.unpack_from("<HH", blob, off)
+        if (h1 & 0xF800) == 0xF000 and (h2 & 0xD000) in (0xD000, 0x9000, 0xC000):
+            ins = list(md.disasm(blob[off:off + 4], B2 + off, 1))
+            if ins and ins[0].mnemonic in ("bl", "blx", "b"):
+                tgt = int(ins[0].op_str.lstrip("#"), 16)
+                if 0x08000000 <= tgt < 0x08200000 and not B2 <= tgt < B2 + len(blob):
+                    hits.append(off)
+                off += 4
+                continue
+        off += 2
+    return hits
+
+
+starts, seconds, undecoded, branches = walk(linked)
+check(f"bank 2's code, as its mapping symbols mark it ({len(code)} $t ranges, {sum(h - l for l, h in code):,} B; "
+      f"{len(marks) - len(code)} $d ranges between), decodes from end to end: {len(starts):,} instructions, each read "
+      f"from its own start, {len(branches):,} direct branches", code and not undecoded and len(branches) > 1000
+      and all(len(k) == 1 for k in maps.values()), ([hex(a) for a in undecoded[:5]], [hex(B2 + o) for o, k in maps.items() if len(k) > 1][:5]))
+leaving = {}
+outside = {}
+for site, _, tgt in branches:
+    if CAVE_LO <= tgt < CAVE_HI:
+        leaving.setdefault(tgt, []).append(site)
+    elif not B2 <= tgt < B2 + len(linked):
+        outside.setdefault(tgt, []).append(site)
+# ... and JOEBOX 2's stricter sweep too, over the payload on the unit: whatever it finds must be the second half of a
+# real 32-bit instruction (by the walk above), never an instruction start or data
+unexplained = [B2 + o for o in strict_sweep(deployed) if o not in seconds]
+check("JOEBOX 2's stricter sweep: every branch out of bank 2 it sees is the second half of a real 32-bit instruction",
+      not unexplained, [hex(a) for a in unexplained])
 check("no branch in bank 2 lands in the cave", not leaving, {hex(t): [hex(x) for x in sites] for t, sites in leaving.items()})
 check("...and none leaves bank 2 at all: it is leaf DSP, calling only itself", not outside,
       {hex(t): [hex(x) for x in sites] for t, sites in outside.items()})
+# the sweep must see what the old one could not: a branch into the cave planted at the first instruction after a
+# mid-function literal pool, whose last two halfwords are made 0x0000 0xffff - which the old sweep read as a 16-bit
+# instruction and a 32-bit prefix, and so stepped over the instruction after them
+after_pool = [lo for lo, _ in code if marks.index(lo) and maps[marks[marks.index(lo) - 1]] == {"$d"}
+              and lo - marks[marks.index(lo) - 1] >= 4 and B2 + lo not in funcs]
+c = after_pool[0]
+tgt = CAVE_LO + 0x100
+d = tgt - (B2 + c + 4)
+
+
+def planted_branch(kind):
+    """the walk's branches at c, with the pool before it ending 0x0000 0xffff and a branch of this kind at c to the cave:
+    bl and b.w (T4: S, J1, J2 and a 24-bit offset), bne.w (T3: S, J2, J1 and a 20-bit offset)"""
+    planted = bytearray(linked)
+    struct.pack_into("<HH", planted, c - 4, 0x0000, 0xFFFF)
+    if kind == "bne.w":
+        hw = (0xF000 | ((d >> 20) & 1) << 10 | 1 << 6 | (d >> 12) & 0x3F,
+              0x8000 | ((d >> 18) & 1) << 13 | ((d >> 19) & 1) << 11 | (d >> 1) & 0x7FF)
+    else:
+        s_, imm = (d >> 24) & 1, d & 0x1FFFFFF
+        j1, j2 = 1 - (((imm >> 23) & 1) ^ s_), 1 - (((imm >> 22) & 1) ^ s_)
+        hw = (0xF000 | (s_ << 10) | ((imm >> 12) & 0x3FF),
+              (0xD000 if kind == "bl" else 0x9000) | (j1 << 13) | (j2 << 11) | ((imm >> 1) & 0x7FF))
+    struct.pack_into("<HH", planted, c, *hw)
+    return [x for x in walk(bytes(planted))[3] if x[0] == B2 + c]
+
+
+got = {k: planted_branch(k) for k in ("bl", "b.w", "bne.w")}
+check(f"...and it is not fooled by a pool: a bl, a b.w and a bne.w into the cave, each planted at {B2 + c:#010x}, the first "
+      f"instruction after a mid-function pool ending 0x0000 0xffff (the old sweep's blind spot), are found",
+      got == {k: [(B2 + c, k, tgt)] for k in got}, got)
 check("the reverb is in bank 2 beside its two callers", B2 <= funcs_all.get("rev4_step", 0) < B2 + len(deployed), hex(funcs_all.get("rev4_step", 0)))
 check("the old pinned jump is gone from the cave", "rev4_step_impl" not in funcs_all and funcs.get(OLD_PIN) != "rev4_step", funcs.get(OLD_PIN))
 lits = [struct.unpack_from("<I", deployed, o)[0] for o in range(16, len(deployed) - 3, 4) if not in_data(o)]
 check("bank 2 holds no data pointers into the cave", not [v for v in lits if CAVE_LO <= (v & ~1) < CAVE_HI])
+
+# --- the payload's size: the card loader takes at most B2_LIMIT (b2.h; sectors 0-5, header included) and erases no more,
+# so the link has to refuse anything bigger (src/cave.ld.in's BANK2 region): a payload that links and ships but that no
+# unit will ever install is effects off and "!" on Tools for everyone (RELEASE-12)
+import re
+limit = int(re.search(r"#define B2_LIMIT\s+(0x[0-9a-fA-F]+)u?", open("src/b2.h").read()).group(1), 16)
+script = open("src/cave.ld.in").read()
+region = re.search(r"BANK2 \(rx\) : ORIGIN = (0x[0-9a-fA-F]+), LENGTH = (0x[0-9a-fA-F]+)", script)
+
+
+def link_bank2(n):
+    """Link a bank 2 of a 16-byte header and n bytes of code with src/cave.ld.in, as build.sh links -> (linked, why not)"""
+    d = "out/b2limit"
+    os.makedirs(d, exist_ok=True)
+    open(f"{d}/big.s", "w").write(f'.section .b2head,"a"\n.space 16\n.section .text.big,"ax"\n.space {n}\n')
+    subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m7", "-mthumb", "-c", "-o", f"{d}/big.o", f"{d}/big.s"], check=True)
+    open(f"{d}/t.ld", "w").write(script.replace("@B2_OBJS@", f"{d}/big.o(.text .text.*)").replace("@DEAD1_OBJS@", "")
+                                 .replace("@DEAD2_OBJS@", ""))
+    r = subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m7", "-mthumb", "-nostdlib", "-T", f"{d}/t.ld", "-Wl,-e,0",
+                        "-o", f"{d}/t.elf", f"{d}/big.o"], capture_output=True, text=True)
+    return r.returncode == 0, " / ".join(l.split(": ", 1)[-1] for l in r.stderr.splitlines() if "BANK2" in l)
+
+
+fits, over = link_bank2(limit - 16), link_bank2(limit - 16 + 32)
+check(f"bank 2's link region is the card loader's limit: {region and region.group(1)} + {region and region.group(2)} = "
+      f"B2_LIMIT {limit:#x}; a payload of exactly that links, one flash word more does NOT ({over[1]}); this build's "
+      f"{len(linked):,} B is inside it", region and int(region.group(1), 16) == B2 and int(region.group(2), 16) == limit
+      and fits[0] and not over[0] and "BANK2" in over[1] and len(linked) <= limit, (region and region.groups(), fits, over))
 
 # --- 3. the crash itself: Confetti's first block, on the real pair
 e = Emu(IMAGE, "out/cave.elf")

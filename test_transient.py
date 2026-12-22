@@ -115,6 +115,7 @@ e.uc.hook_del(hook)
 check(f"Attack and Sustain at 0, Output 0 dB: almost free ({count['n']} instructions for the block)", count["n"] < 100, count["n"])
 
 img = open(IMG, "rb").read()
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

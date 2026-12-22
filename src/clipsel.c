@@ -732,12 +732,17 @@ void sel_bind_bpm(int a, int b, uint8_t *knob)
     refresh(knob - VIEW_KNOB_BR);
 }
 
-/* A zoom change (BL FUN_080a52c4 @0x080a53b0): stock re-ranges its own knobs; ours step one pixel per detent too */
+/* A zoom change (BL FUN_080a52c4 @0x080a53b0): stock re-ranges its own knobs; ours step one pixel per detent too. On a
+   pad with a shape (bank 2 live) stock has just written its loop values into the bottom knobs: wtknob.c binds them back */
+void wtk_bind(uint8_t *view);   /* wtknob.c (bank 2) */
+
 void sel_zoom(uint8_t *view, int z)
 {
     fw_zoom_refresh(view, z);
     if (clip_mode(view))
         refresh(view);
+    else if (b2_live())
+        wtk_bind(view);
 }
 
 /* Clip mode's waveform update (BL FUN_080c6e8c @0x080a5b0e): stock's slice markers, then the selection's Start / End */
@@ -800,10 +805,14 @@ static void take_tempo(uint8_t *view)
  */
 #define fw_wave_tick ((void (*)(uint8_t *, uint8_t *))FN(0x080a6f20))
 
+void wavelabel_install(uint8_t *view);          /* wavelabel.c (bank 2): the corner knobs' outlined text */
+
 void sel_view_tick(uint8_t *view, uint8_t *flags)
 {
     if (clip_mode(view))
         take_tempo(view);
+    if (b2_live())
+        wavelabel_install(view);
     fw_wave_tick(view, flags);
 }
 
@@ -944,12 +953,21 @@ void sel_reset_cell(void *app, void *ref)
  * Start / End / Beats): a sample assigned to a pad that already had one (FUN_080a0ac8 zeroes Start / Length itself,
  * BL @0x080a0b6c: 0x90 = 0), and a recording into a pad already in Clip mode (FUN_0809d418 writes 0x95 at its end,
  * BL @0x0809d686; @0x0809d622 is after a reset anyway). Stock's write, then the selection goes; the pad from the
- * store's address (app pad stores: APP_PADS + row * 0xf0 + col * 0x30).
+ * store's address (app pad stores: APP_PADS + row * 0xf0 + col * 0x30). The two 0x95 writes are a recording's end, on
+ * every one of its paths (the empty pad the recording went to becomes a type-3 pad there, before stock re-sends it).
  */
+void chop_sel_b2(void *store, int want);   /* chopmode_b2.c (bank 2) */
+
 void sel_assign_clear(void *store, int param, int value)
 {
     fw_set(store, param, value);
     uint32_t off = (uint32_t)store - APP_PADS;
-    if (off % 0x30u == 0 && off / 0xf0u < 4)
+    if (off % 0x30u == 0 && off / 0xf0u < 4) {
         sel_clear(store, (int)(off / 0xf0u), (int)(off % 0xf0u / 0x30u));
+        if (param == 0x95 && b2_live())
+            chop_sel_b2(store, 0);                  /* a finished recording (both of FUN_0809d418's 0x95 writes) drops
+                                                       Oscillator / Wavetable, so the take plays whatever Rec Quant and
+                                                       the threshold made of the mode (GAP3-3); the Shape and table
+                                                       are kept for a way back */
+    }
 }

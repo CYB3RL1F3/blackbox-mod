@@ -11,7 +11,7 @@
  *  - Stock's FatFs is NOT re-entrant (validate() at 0x08084440 takes no lock) and stock keeps it safe by doing all
  *    card access in one task: "pcmStreamer", entry 0x08043e74, whose loop FUN_080743b0 serves the file commands the
  *    screen task queues (FUN_08092f5c) and the sample streaming in turn. So this is called from that loop, in front
- *    of each of its three calls to FUN_08092f5c (b2load_thunk.S), and nowhere else.
+ *    of each of its three calls to FUN_08092f5c (wavetable.c file_step), and nowhere else.
  *  - A card read needs the scheduler: stock's disk driver waits on a queue the SDMMC interrupt posts to
  *    (0x08045ad8 / 0x08045aec). So not before the tasks run, and never from the audio task.
  *  - pcmStreamer is priority 0, the same as the screen task ("defaultTask") and below audioTask at 3 (the table at
@@ -43,11 +43,11 @@
 typedef int (*f_open_fn)(void *file, const char *path, unsigned mode);
 typedef int (*f_read_fn)(void *file, void *to, unsigned bytes, unsigned *got);
 typedef int (*f_close_fn)(void *file);
-#define fw_f_open   ((f_open_fn)FN(0x08086534))
-#define fw_f_read   ((f_read_fn)FN(0x08086866))
-#define fw_f_close  ((f_close_fn)FN(0x08086d76))
-#define FIL_BYTES   0x58         /* stock clears this much before every f_open (FUN_080971cc): FatFs built tiny */
-#define FA_READ     1u
+#define fw_f_open ((f_open_fn)FN(0x08086534))
+#define fw_f_read ((f_read_fn)FN(0x08086866))
+#define fw_f_close ((f_close_fn)FN(0x08086d76))
+#define FIL_BYTES 0x58 /* stock clears this much before every f_open (FUN_080971cc): FatFs built tiny */
+#define FA_READ 1u
 
 /* 8.3 on purpose, so it does not depend on how stock's FatFs was built for long names. Root of the card, as the
    empty path stock opens to see whether a card is there (0x080cb060). */
@@ -56,39 +56,40 @@ static const char B2_NAME[] = "BBEXTRA.BIN";
 /* 1 = this build programs bank 2 from the file; 0 = it only reads the file and reports (test_b2load.py asks). */
 __attribute__((used)) const uint8_t b2load_writes = B2LOAD_WRITE;
 
-#define CARD_FOUND  (*(const volatile uint8_t *)(0x240021a4u + 0x15u))  /* stock's own "the root opened" (FUN_08042c90) */
-#define WDG_DISK    (*(volatile uint32_t *)0x2400a584u)                 /* this task's stamp ... */
-#define WDG_NOW     (*(const volatile uint32_t *)0x2400a58cu)           /* ... and the counter it copies */
+#define CARD_FOUND (*(const volatile uint8_t *)(0x240021a4u + 0x15u)) /* stock's own "the root opened" (FUN_08042c90) */
+#define WDG_DISK (*(volatile uint32_t *)0x2400a584u)                  /* this task's stamp ... */
+#define WDG_NOW (*(const volatile uint32_t *)0x2400a58cu)             /* ... and the counter it copies */
 
 #define FLASH_KEYR2 (*(volatile uint32_t *)0x52002104u)
-#define FLASH_CR2   (*(volatile uint32_t *)0x5200210cu)
-#define FLASH_SR2   (*(volatile uint32_t *)0x52002110u)
-#define FLASH_CCR2  (*(volatile uint32_t *)0x52002114u)
-#define KEY1        0x45670123u
-#define KEY2        0xcdef89abu
-#define CR_LOCK     (1u << 0)
-#define CR_PG       (1u << 1)
-#define CR_SER      (1u << 2)
-#define CR_PSIZE64  (3u << 4)
-#define CR_START    (1u << 7)
-#define SR_BUSY     ((1u << 0) | (1u << 1) | (1u << 2))                /* BSY | WBNE | QW */
-#define SR_EOP      (1u << 16)
-#define SR_ERRORS   ((1u << 17) | (1u << 18) | (1u << 19) | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24))
-#define SR_ECC      ((1u << 25) | (1u << 26))
-#define DCIMVAC     (*(volatile uint32_t *)0xe000ef5cu)                 /* data cache: forget this line */
-#define ICIALLU     (*(volatile uint32_t *)0xe000ef50u)                 /* instruction cache: forget everything */
+#define FLASH_CR2 (*(volatile uint32_t *)0x5200210cu)
+#define FLASH_SR2 (*(volatile uint32_t *)0x52002110u)
+#define FLASH_CCR2 (*(volatile uint32_t *)0x52002114u)
+#define KEY1 0x45670123u
+#define KEY2 0xcdef89abu
+#define CR_LOCK (1u << 0)
+#define CR_PG (1u << 1)
+#define CR_SER (1u << 2)
+#define CR_PSIZE64 (3u << 4)
+#define CR_START (1u << 7)
+#define SR_BUSY ((1u << 0) | (1u << 1) | (1u << 2)) /* BSY | WBNE | QW */
+#define SR_EOP (1u << 16)
+#define SR_ERRORS ((1u << 17) | (1u << 18) | (1u << 19) | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24))
+#define SR_ECC ((1u << 25) | (1u << 26))
+#define DCIMVAC (*(volatile uint32_t *)0xe000ef5cu) /* data cache: forget this line */
+#define ICIALLU (*(volatile uint32_t *)0xe000ef50u) /* instruction cache: forget everything */
 
 /* Loop counts, not times: no clock in here can be trusted to be running. An erase measured 0.87 s on the test unit;
    these give up after some seconds of a controller that never comes back, and the watchdog covers anything worse. */
 #define SPINS_ERASE 400000000u
-#define SPINS_WORD  20000000u
+#define SPINS_WORD 20000000u
 
 static void stamp(void)
 {
     WDG_DISK = WDG_NOW;
 }
 
-struct src {
+struct src
+{
     uint32_t file[FIL_BYTES / 4];
 };
 
@@ -110,8 +111,7 @@ static int src_word(struct src *s, uint32_t w[8])
 static int header_ok(const uint32_t w[8])
 {
     uint32_t len = w[2];
-    return w[0] == B2_MAGIC && w[1] == (uint32_t)B2_ID && len >= 32u && len <= B2_LIMIT && !(len & 31u)
-           && w[3] == b2_expect_sum;
+    return w[0] == B2_MAGIC && w[1] == (uint32_t)B2_ID && len >= 32u && len <= B2_LIMIT && !(len & 31u) && w[3] == b2_expect_sum;
 }
 
 /* Read the whole file and say what it is. Nothing is erased on the strength of a header alone. */
@@ -122,9 +122,11 @@ static unsigned file_verdict(void)
     if (!src_open(&s))
         return B2_FILE_NONE;
     unsigned verdict = B2_FILE_WRONG;
-    if (src_word(&s, w) && header_ok(w)) {
+    if (src_word(&s, w) && header_ok(w))
+    {
         uint32_t len = w[2], want = w[3], sum = w[4] + w[5] + w[6] + w[7], at = 32u;
-        for (; at < len && src_word(&s, w); at += 32u) {
+        for (; at < len && src_word(&s, w); at += 32u)
+        {
             for (int i = 0; i < 8; i++)
                 sum += w[i];
             if (!(at & 0xffffu))
@@ -156,13 +158,15 @@ static int flash_wait(uint32_t spins)
 
 static int flash_unlock(void)
 {
-    if (FLASH_CR2 & CR_LOCK) {
+    b2_forget(); /* bank 2 may change from here on: b2_present sums it again (cpu.c) */
+    if (FLASH_CR2 & CR_LOCK)
+    {
         FLASH_KEYR2 = KEY1;
         FLASH_KEYR2 = KEY2;
     }
     if (FLASH_CR2 & CR_LOCK)
         return 0;
-    FLASH_CCR2 = SR_ERRORS | SR_ECC | SR_EOP;            /* start from clean flags */
+    FLASH_CCR2 = SR_ERRORS | SR_ECC | SR_EOP; /* start from clean flags */
     return 1;
 }
 
@@ -220,8 +224,9 @@ static int virgin(void)
     const volatile uint32_t *p = (const volatile uint32_t *)B2_BASE;
     uint32_t i = 0;
     if (p[0] == B2_MAGIC && p[2] >= 32u && p[2] <= B2_LIMIT && !(p[2] & 31u))
-        i = p[2] / 4u;                                    /* one of ours, from before the claim: skip over it */
-    for (; i < B2_END / 4u; i++) {
+        i = p[2] / 4u; /* one of ours, from before the claim: skip over it */
+    for (; i < B2_END / 4u; i++)
+    {
         if (p[i] != 0xffffffffu)
             return 0;
         if (!(i & 0x3fffu))
@@ -235,16 +240,17 @@ static int owned(void)
     bkp_enable();
     uint32_t was = *B2_MARK;
     if (was == B2_MARK_CLAIMING)
-        return 0;                                        /* this very look never came back, in an earlier boot */
+        return 0; /* this very look never came back, in an earlier boot */
     int dead = was == B2_MARK_SCANNING || was == B2_MARK_NAMING;
     bkp_put(B2_MARK, B2_MARK_CLAIMING);
     int ok = claimed();
-    if (!ok && !dead && virgin()) {
+    if (!ok && !dead && virgin())
+    {
         ok = flash_unlock() && flash_word(B2_CLAIM_AT, claim_word);
         FLASH_CR2 = CR_PSIZE64 | CR_LOCK;
         ok = ok && claimed();
     }
-    bkp_put(B2_MARK, dead ? was : 0u);                   /* a dead scan's mark stays up until the bank is rewritten */
+    bkp_put(B2_MARK, dead ? was : 0u); /* a dead scan's mark stays up until the bank is rewritten */
     return ok;
 }
 
@@ -261,17 +267,19 @@ int b2_program(void)
         return 0;
     int ok = src_word(&s, first) && header_ok(first) && owned() && flash_unlock();
     uint32_t len = first[2];
-    for (unsigned sector = 0; ok && sector * B2_SECTOR < len; sector++) {
+    for (unsigned sector = 0; ok && sector * B2_SECTOR < len; sector++)
+    {
         ok = flash_erase(sector);
         stamp();
     }
-    for (uint32_t at = 32u; ok && at < len; at += 32u) {
+    for (uint32_t at = 32u; ok && at < len; at += 32u)
+    {
         ok = src_word(&s, w) && flash_word(at, w);
         if (!(at & 0x1fffu))
             stamp();
     }
     if (ok)
-        ok = flash_word(0, first);                       /* the header last: it is what makes the payload valid */
+        ok = flash_word(0, first); /* the header last: it is what makes the payload valid */
     FLASH_CR2 = CR_PSIZE64 | CR_LOCK;
     fw_f_close(s.file);
     /* The caches may still hold the old bank 2: the pairing check read it before it was rewritten. */
@@ -279,15 +287,19 @@ int b2_program(void)
         DCIMVAC = a;
     ICIALLU = 0;
     __asm__ volatile("dsb\n isb");
+    b2_forget(); /* and again, the bank now as it stays: a b2_present that began before the write may have kept a "yes" */
     stamp();
     return ok;
 }
 
 /*
- * How many times this payload has been programmed without a clean scan after it (b2.h). A flash that cannot hold
- * the payload would otherwise be erased and rewritten on every boot for ever - and when the failure is a word the
- * scan cannot even read, every one of those boots ends in a fault. Twice, then leave it: effects off, "!" on
+ * How many times this payload has been programmed without a boot finding it paired after it (b2.h). A flash that
+ * cannot hold the payload would otherwise be erased and rewritten on every boot for ever - and when the failure is a
+ * word the scan cannot even read, every one of those boots ends in a fault. Twice, then leave it: effects off, "!" on
  * Tools. A different payload starts its own count, so a new file or a new build always gets its tries.
+ * The count goes back to 0 only on a boot whose own pairing scan passed (b2_load_poll's `live`), NOT on the write's
+ * own rescan: a marginal cell can read clean right after programming and still flag at the next boot's scan, and
+ * zeroing the count there (as up to CYBERBOX) restarted such a unit, with a sector erase, on every power-on.
  */
 static uint32_t tries_key(void)
 {
@@ -317,13 +329,13 @@ static void tries_set(unsigned n)
 static void restart(void)
 {
     __asm__ volatile("dsb");
-    *(volatile uint32_t *)0xe000ed0cu = (0x5fau << 16) | (1u << 2);      /* AIRCR: SYSRESETREQ */
+    *(volatile uint32_t *)0xe000ed0cu = (0x5fau << 16) | (1u << 2); /* AIRCR: SYSRESETREQ */
     for (;;)
         ;
 }
 
 /*
- * b2load_thunk.S calls this from the disk task, in front of every file command step. It does its work once a
+ * file_step (wavetable.c) calls this from the disk task, in front of every file command step. It does its work once a
  * boot, the first time stock has found a card: B2_LOOKED goes up BEFORE anything else, so an attempt that dies
  * half way is not repeated until the next power-on.
  */
@@ -331,28 +343,34 @@ void b2_load_poll(void)
 {
     if (!b2_ready() || (b2_state() & B2_LOOKED) || CARD_FOUND != 1u)
         return;
-    int live = b2_live();                                /* settles the pairing if nobody has asked yet */
+    int live = b2_live(); /* settles the pairing if nobody has asked yet */
     b2_flag(B2_LOOKED);
     unsigned verdict = file_verdict();
     b2_flag((uint8_t)(verdict << B2_FILE_SHIFT));
 #if B2LOAD_WRITE
-    if (live) {
-        owned();                 /* paired means it is the mod's beyond doubt: a unit whose payload was put there
-                                    before the claim existed (the test unit, and no other) gets its claim now, while the
-                                    bank reads well, so a later bad word can still be repaired */
-    } else if (verdict == B2_FILE_OK && !owned()) {
-        b2_flag(B2_FOREIGN);                             /* not blank and not ours: it is not this code's to erase */
-    } else if (verdict == B2_FILE_OK) {
+    if (live)
+    {
+        owned();          /* paired means it is the mod's beyond doubt: a unit whose payload was put there
+                             before the claim existed (the test unit, and no other) gets its claim now, while the
+                             bank reads well, so a later bad word can still be repaired */
+        if (*B2_TRIES_N)  /* owned() has switched the backup SRAM on */
+            tries_set(0); /* this boot's scan passed: the write before it, if any, took */
+    }
+    else if (verdict == B2_FILE_OK && !owned())
+    {
+        b2_flag(B2_FOREIGN); /* not blank and not ours: it is not this code's to erase */
+    }
+    else if (verdict == B2_FILE_OK)
+    {
         unsigned n = tries();
-        if (n < B2_MAX_TRIES) {
-            tries_set(n + 1u);                           /* before the write, so one that kills the boot still counts */
-            if (b2_program() && b2_rescan()) {
-                tries_set(0);
-                restart();
-            }
+        if (n < B2_MAX_TRIES)
+        {
+            tries_set(n + 1u); /* before the write, so one that kills the boot still counts */
+            if (b2_program() && b2_rescan())
+                restart(); /* the count stays: the next boot's scan is what clears it */
         }
     }
 #else
-    (void)live;                  /* this build only reads the file and reports: the write is proven separately */
+    (void)live; /* this build only reads the file and reports: the write is proven separately */
 #endif
 }

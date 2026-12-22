@@ -119,7 +119,7 @@ class Emu:
             self.ret(value)
         self.stubs[addr] = run
 
-    def call(self, target, *args, count=2_000_000):
+    def call(self, target, *args, count=4_000_000):   # 4 M: b2_present() sums the whole bank-2 payload (143 KB) at every registration
         addr = self.sym[target] if isinstance(target, str) else target
         for reg, v in zip(ARGS, args):
             self.uc.reg_write(reg, v & 0xFFFFFFFF)

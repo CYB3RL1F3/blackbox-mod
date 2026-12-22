@@ -127,7 +127,8 @@ check("defaults at the end of the delay cell: Motion Trem, Rate 40 %, Depth 60 %
       added[-6:] == [(0x1BF, TREM), (0x1C0, 400), (0x1C1, 600), (0x149, 4000), (0x14A, 0), (0x148, 0)], added[-6:])
 check("the delay cell's store has room: %d entries of 96" % len(added), len(added) <= 96)
 img = open(IMG, "rb").read()
-check(f"the image still fits the installer's limit ({len(img)} of 786432 bytes)", len(img) <= 786432)
+check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
+      "test_imagesize.py)", len(img) <= 785651)
 
 # ---------------------------------------------------------------- the page
 LIST = 0x30004000

@@ -12,7 +12,7 @@ that the real controller takes the sequence from firmware as it took it over USB
 import struct
 import sys
 
-from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP
 
 from emu import BASE, DEPLOYED_BANK2, Emu
@@ -51,6 +51,7 @@ NAME_MARK = 0x4D414E32
 SCANNING = 8
 DCCMVAC = 0xE000EF68
 payload = open("out/bank2.bin", "rb").read()      # the payload THIS image was linked with (= the test unit's, unless BANK2_NEW)
+PSECT = list(range((len(payload) + 0x1FFFF) // 0x20000))   # the sectors it takes (two since CYBERBOX's Oscillator, 138 KB)
 on_unit = open(DEPLOYED_BANK2, "rb").read()      # what is in the test unit's bank 2 today
 WRITES = uc.mem_read(e.sym["b2load_writes"], 1)[0]  # 1 = this build lets the loader program bank 2
 
@@ -189,6 +190,17 @@ def bank_write(_uc, _access, addr, size, value, _user):
 
 uc.hook_add(UC_HOOK_MEM_WRITE, reg_write, begin=0x52002000, end=0x52002FFF)
 
+# SECTOR 7 (0x081E0000..0x081FFFFF), the unit's factory calibration: a pattern that must come through every scenario of
+# this suite byte for byte, and every attempt on it, write or erase, from any scenario
+CAL, CAL_SIZE = B2 + LIMIT, SECTOR
+cal = bytes((i * 131 + (i >> 9) * 7 + 5) & 0xFF for i in range(CAL_SIZE))
+uc.mem_write(CAL, cal)
+cal_hits = []
+uc.hook_add(UC_HOOK_MEM_WRITE, lambda _uc, _a, addr, _s, _v, _u: cal_hits.append(("write", hex(addr))), begin=CAL,
+            end=CAL + CAL_SIZE - 1)
+uc.hook_add(UC_HOOK_MEM_WRITE, lambda _uc, _a, _addr, _s, value, _u: cal_hits.append(("erase", value & 0xFFFFFFFF))
+            if value & SER and value & START and (value >> 8) & 7 == 7 else None, begin=CR2, end=CR2 + 3)
+
 # every read of bank 2 (with what the mark said at that moment), and every cache line written out to backup SRAM
 reads, cleaned = [], []
 uc.hook_add(UC_HOOK_MEM_READ, lambda _uc, _a, addr, _s, _v, _u: reads.append(struct.unpack("<I", uc.mem_read(MARK, 4))[0])
@@ -250,6 +262,34 @@ def poll():
     return restarts == [0x05FA0004]
 
 
+def reboot():
+    """The next boot of the same unit: bank 2 (its claim included) and backup SRAM as the last one left them, the
+    controller locked again, b2chk back to 0 (cpu_boot), the meter up, the same card. What the model objects to is
+    kept across boots."""
+    uc.mem_write(M, struct.pack("<I", MAGIC))
+    uc.mem_write(B2CHK, b"\x00")
+    uc.mem_write(CARD_FOUND, b"\x01")
+    bad = flash.bad
+    flash.reset()
+    flash.bad = bad
+    card.opens = card.closes = card.reads = card.pos = 0
+    sync()
+
+
+# a marginal flash: while ecc["on"], every read of the payload's sectors raises the corrected-ECC flag (SNECCERR, SR2
+# bit 25) - except in the loader's own rescan after its write (b2_rescan switches it off: observed, the real code runs)
+ecc = {"on": False}
+
+
+def ecc_read(_uc, _a, _addr, _s, _v, _u):
+    if ecc["on"]:
+        uc.mem_write(SR2, struct.pack("<I", struct.unpack("<I", uc.mem_read(SR2, 4))[0] | (1 << 25)))
+
+
+uc.hook_add(UC_HOOK_MEM_READ, ecc_read, begin=B2, end=B2 + PAY_LIMIT - 1)
+e.stubs[e.sym["b2_rescan"] & ~1] = lambda: ecc.__setitem__("on", False)
+
+
 def crafted(length):
     """A payload of another length that still passes for this image's: same id, same sum."""
     want = struct.unpack_from("<I", payload, 12)[0]
@@ -270,17 +310,128 @@ def is_bl(at, target):
     return (h1 >> 11) == 0b11110 and (h2 >> 12) & 0xD == 0xD and at + 4 + imm == target
 
 
-check("the disk task's three calls to the file command step go through the loader's thunk",
-      all(is_bl(at, e.sym["b2load_thunk"] & ~1) for at in (0x0807443E, 0x0807446E, 0x080744D8)))
+check("the disk task's three calls to the file command step go through file_step (wavetable.c: the loader first, then file_cmd)",
+      all(is_bl(at, e.sym["file_step"] & ~1) for at in (0x0807443E, 0x0807446E, 0x080744D8)))
 check("the payload the suites load is the one this image expects",
       struct.unpack_from("<I", payload, 12)[0] == struct.unpack("<I", uc.mem_read(e.sym["b2_expect_sum"], 4))[0])
 
 fresh()
 step = []
 e.stub(FILE_STEP, lambda: step.append(tuple(uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))))
-e.call("b2load_thunk", 0x2401F508, 0x11, 0x22, 0x33, count=400_000_000)
-check("the thunk runs the loader, then stock's step with its arguments untouched",
-      step == [(0x2401F508, 0x11, 0x22, 0x33)] and card.opens == 1, (step, card.opens))
+e.call("file_step", 0x2401F508, 0x11, 0x22, 0x33, count=400_000_000)
+check("file_step runs the loader, then stock's step with its argument", [s[0] for s in step] == [0x2401F508] and card.opens == 1,
+      (step, card.opens))
+
+
+# ...and r0 is all the step takes: JOEBOX 2's thunk handed r1-r3 on untouched, file_step (C) does not, so it is proved
+# here on stock's code instead (TESTS-9). A walk of every path (both ways at each conditional branch, into every call)
+# from the step's entry, and from the instruction after each of the disk task's three calls to it: no read of r1, r2 or
+# r3 before the path has written it. The step's `push {r3, ...}` only stores r3 in its alignment slot.
+def reads_before_write(entry, regs, seen, budget=[400_000], code=None):
+    """[(address, instruction)] where a path from entry reads one of regs before writing it. code = (bytes, address of
+    its first byte): what to walk, the image by default"""
+    blob, base = code or (img, BASE)
+    from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs, arm_const as A
+    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB + CS_MODE_MCLASS)
+    md.detail = True
+    names = {A.ARM_REG_R1: "r1", A.ARM_REG_R2: "r2", A.ARM_REG_R3: "r3"}
+    todo, bad = [(entry, frozenset(r for r, n in names.items() if n in regs))], []
+    while todo:
+        at, pend = todo.pop()
+        lit = {}                                          # registers loaded from a literal on this stretch
+        it_left = 0                                       # instructions still to come in an IT block
+        while pend:
+            budget[0] -= 1
+            if budget[0] < 0:
+                return bad + [("the walk ran out of steps", "")]
+            if (at, pend) in seen:
+                break
+            seen.add((at, pend))
+            i = next(md.disasm(blob[at - base:at - base + 4], at))
+            cond = it_left > 0                            # in an IT block: conditional, which an instruction decoded
+            it_left -= cond                               # on its own does not show (its cc reads AL)
+            if i.id == A.ARM_INS_IT:
+                it_left = len(i.mnemonic) - 1             # it, itt, ite, ittt ...
+                at += i.size
+                continue
+            rd, wr = i.regs_access()
+            if i.id == A.ARM_INS_PUSH:
+                rd = [r for r in rd if r not in names]
+            if any(r in pend for r in rd) or i.id in (A.ARM_INS_TBB, A.ARM_INS_TBH):
+                bad.append((hex(at), f"{i.mnemonic} {i.op_str}"))
+                break
+            far = i.operands[0].reg in lit if i.id in (A.ARM_INS_BX, A.ARM_INS_BLX) and i.operands[0].type == A.ARM_OP_REG else False
+            if i.id == A.ARM_INS_BL or i.id == A.ARM_INS_BLX and far:
+                # into the callee with what is still unwritten; then on, as if it had kept them
+                to = i.operands[0].imm if i.id == A.ARM_INS_BL else lit[i.operands[0].reg] & ~1
+                bad += reads_before_write(to, [names[r] for r in pend], seen, code=code)
+                at += i.size
+                lit.clear()
+                continue
+            if i.id == A.ARM_INS_BX and far:              # a tail call through a register loaded from a literal
+                todo.append((lit[i.operands[0].reg] & ~1, pend))
+                break
+            if i.id == A.ARM_INS_BLX:
+                bad.append((hex(at), f"{i.mnemonic} {i.op_str}: a call this walk cannot follow"))
+                break
+            if i.id == A.ARM_INS_LDR and i.operands[1].type == A.ARM_OP_MEM and i.operands[1].mem.base == A.ARM_REG_PC:
+                lit[i.operands[0].reg] = struct.unpack_from("<I", blob, ((at + 4) & ~3) + i.operands[1].mem.disp - base)[0]
+            else:
+                for r in wr:
+                    lit.pop(r, None)
+            if i.id in (A.ARM_INS_B, A.ARM_INS_CBZ, A.ARM_INS_CBNZ):
+                todo.append((i.operands[-1].imm, pend))
+                if i.id == A.ARM_INS_B and i.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID) and not cond:
+                    break
+                at += i.size
+                continue
+            sure = i.cc in (A.ARM_CC_AL, A.ARM_CC_INVALID) and not cond   # (a conditional instruction writes
+            if sure:                                          # nothing for certain)
+                pend = pend - set(wr)
+            if A.ARM_REG_PC in wr or i.id == A.ARM_INS_BX:
+                ret = (i.id == A.ARM_INS_POP or i.id == A.ARM_INS_BX and i.op_str == "lr"
+                       or i.id == A.ARM_INS_LDR and i.op_str.startswith("pc, [sp]"))
+                if not ret:
+                    bad.append((hex(at), f"{i.mnemonic} {i.op_str}: a jump this walk cannot follow"))
+                elif not sure:
+                    todo.append((at + i.size, pend))      # a conditional return: the path also goes on
+                break
+            at += i.size
+    return bad
+
+
+walked = set()
+step_bad = reads_before_write(FILE_STEP, ("r1", "r2", "r3"), walked)
+callers_bad = [reads_before_write(at + 4, ("r1", "r2", "r3"), walked) for at in (0x0807443E, 0x0807446E, 0x080744D8)]
+setter_bad = reads_before_write(0x08093ECC, ("r1", "r2", "r3"), set())     # stock's store set (store, id, value)
+check(f"(the walk itself: {len({a for a, _ in walked}):,} instructions on those paths; it does catch a function that takes "
+      f"its arguments in r1 / r2, stock's store set FUN_08093ecc: {setter_bad[:2]})",
+      len(walked) > 100 and setter_bad and all("cannot follow" not in str(b) for b in setter_bad), setter_bad[:3])
+# ...and on six small functions made for it (hand-encoded Thumb at SYN), one for each way a read can hide from a walk
+# that only goes straight down: on the taken side of a conditional branch, in a function called, behind a tail call
+# through a register loaded from a literal, after a write that an IT block makes conditional, after a return that an IT
+# block makes conditional (decoded one at a time, both read as unconditional: the walk keeps the IT state itself); and
+# one that writes r1-r3 before it reads them, which must pass
+SYN = 0x30000000
+syn = {
+    "taken": [0xB100, 0x4770, 0x1840, 0x4770],                   # cbz r0, 1f; bx lr; 1: adds r0, r0, r1; bx lr
+    "callee": [0xB510, 0xF000, 0xF801, 0xBD10, 0x4610, 0x4770],  # push {r4, lr}; bl 1f; pop {r4, pc}; 1: mov r0, r2; bx lr
+    "tail": [0x4A01, 0x4710, 0x4608, 0x4770, SYN + 4 + 1],       # ldr r2, =1f + 1; bx r2; 1: mov r0, r1; bx lr; (literal)
+    "it": [0x2800, 0xBF08, 0x2300, 0x4618, 0x4770],              # cmp r0, #0; it eq; moveq r3, #0; mov r0, r3; bx lr
+    "it return": [0x2800, 0xBF08, 0x4770, 0x4608, 0x4770],       # cmp r0, #0; it eq; bxeq lr; mov r0, r1; bx lr
+    "writes first": [0x2100, 0x2201, 0x2302, 0x1888, 0x18C0, 0x4770],   # movs r1, #0; movs r2, #1; movs r3, #2;
+}                                                                       # adds r0, r1, r2; adds r0, r0, r3; bx lr
+syn_bad = {k: [a for a, _ in reads_before_write(SYN, ("r1", "r2", "r3"), set(), code=(
+    b"".join(struct.pack("<H" if h < 0x10000 else "<I", h) for h in v), SYN))] for k, v in syn.items()}
+check("(...and it finds the read on each path a straight walk would miss: the taken side of a conditional branch, a "
+      "callee, a tail call through a literal-loaded register, after an IT-conditional write, after an IT-conditional "
+      "return; a function that writes r1-r3 first passes)", syn_bad == {
+          "taken": [hex(SYN + 4)], "callee": [hex(SYN + 8)], "tail": [hex(SYN + 4)], "it": [hex(SYN + 6)],
+          "it return": [hex(SYN + 6)], "writes first": []}, syn_bad)
+check("stock's step FUN_08092f5c reads only r0: on every path r1, r2 and r3 are written before anything reads them (r2 / "
+      "r3 at 0x08092f5e / 0x08092f62, r1 at 0x08092f7c), and after each of the disk task's three calls nothing reads r1-r3 "
+      "before writing them either - so what file_step leaves in them cannot matter", not step_bad and not any(callers_bad),
+      (step_bad, callers_bad))
 
 # ---------------------------------------------------------------- when it looks
 fresh(magic=0)
@@ -389,7 +540,7 @@ fresh(bank=b"")
 r = e.call("b2_program", count=400_000_000)
 ok = uc.reg_read(UC_ARM_REG_R0)
 check("blank bank 2 + the payload on the card: programmed, and it reports clean", ok == 1 and bank2() == payload)
-check("...sector 0 erased and no other", flash.erased == [0], flash.erased)
+check(f"...the payload's sectors erased ({PSECT}) and no other", flash.erased == PSECT, flash.erased)
 check("...and on this never-written unit THE CLAIM GOES ON FIRST, before anything is erased",
       flash.order[:2] == [("claim", CLAIM_AT), ("erase", 0)] and struct.unpack("<I", uc.mem_read(B2 + CLAIM_AT, 4))[0] == CLAIM, flash.order[:3])
 check("...every flash word once, in order, THE HEADER LAST",
@@ -408,7 +559,7 @@ struct.pack_into("<I", stale, 12, 0)
 fresh(bank=bytes(stale) + b"\x55" * 4096, claim=True)
 e.call("b2_program", count=400_000_000)
 check("a claimed bank with an older payload and debris after it is erased first, then replaced",
-      uc.reg_read(UC_ARM_REG_R0) == 1 and bank2() == payload and flash.erased == [0] and not flash.bad
+      uc.reg_read(UC_ARM_REG_R0) == 1 and bank2() == payload and flash.erased == PSECT and not flash.bad
       and bytes(uc.mem_read(B2 + len(payload), 4096)) == b"\xff" * 4096, flash.bad[:3])
 
 two = crafted(SECTOR + 64)
@@ -463,24 +614,98 @@ fresh(bank=b"", file=None)
 e.call("b2_program", count=400_000_000)
 check("no file: nothing happens", uc.reg_read(UC_ARM_REG_R0) == 0 and not flash.erased and not flash.bad)
 
+# ---------------------------------------------------------------- b2_present's kept "yes" never outlives a write
+# cpu.c keeps b2_present's "yes" (b2chk bit 0x80) for the rest of the boot while the sum word on the unit is still this
+# image's, so the lists and the splash frames do not sum bank 2 each time. Only the loader changes bank 2 after a boot,
+# and only between flash_unlock and the end of b2_program: the "yes" is dropped at both. The proof below writes a file
+# whose header is this image's (id, length, sum word) but whose body does not sum to it: kept, the "yes" would outlive it
+PRES = 0x80
+bad_body = bytearray(payload)
+bad_body[0x400] ^= 0x01
+fresh(bank=payload, file=bytes(bad_body), chk=UNPAIRED | LOOKED, claim=True)
+def ask(fn):
+    e.call(fn, count=400_000_000)
+    return uc.reg_read(UC_ARM_REG_R0)
+
+
+r1 = ask("b2_present")
+kept = state() & PRES
+at_write = []                                     # the bit at each unlock key, erase start and programmed word
+
+
+def at(_uc, _a, addr, _s, value, _u):
+    if addr == KEYR2 or (addr == CR2 and value & (START | PG)):
+        at_write.append(state() & PRES)
+        if addr == CR2 and value & START and len(at_write) == 3:
+            uc.mem_write(B2CHK, bytes([state() | PRES]))   # a b2_present that summed the OLD bank keeps its "yes" now
+
+
+hk = uc.hook_add(UC_HOOK_MEM_WRITE, at, begin=KEYR2, end=CR2 + 3)
+r2 = ask("b2_program")
+uc.hook_del(hk)
+summed = []
+hk = uc.hook_add(UC_HOOK_CODE, lambda *_: summed.append(1), begin=e.sym["b2_ok"] & ~1, end=e.sym["b2_ok"] & ~1)
+r3, r4 = ask("b2_present"), ask("b2_present")
+uc.hook_del(hk)
+check("b2_present's kept \"yes\" (cpu.c B2_PRES): set by a sum that passes; dropped before the loader's first unlock key "
+      "(down at both keys and the first erase); one set again mid-write (a b2_present that summed the old bank) is "
+      "dropped at the end of the write; then b2_present sums the new bank: 0, and sums again next time",
+      r1 == 1 and kept == PRES and r2 == 1 and bank2() == bytes(bad_body) and at_write[:3] == [0, 0, 0]
+      and len(at_write) > 3 and r3 == 0 and r4 == 0 and summed == [1, 1] and not state() & PRES,
+      (r1, kept, r2, at_write[:4], r3, r4, summed, state()))
+fresh(bank=payload, chk=UNPAIRED | LOOKED, claim=True)
+summed.clear()
+hk = uc.hook_add(UC_HOOK_CODE, lambda *_: summed.append(1), begin=e.sym["b2_ok"] & ~1, end=e.sym["b2_ok"] & ~1)
+r = [ask("b2_present") for _ in range(3)]
+uc.mem_write(B2 + 12, b"\0\0\0\0")              # the sum word changed underneath (a tool, a power cut mid-write)
+r.append(ask("b2_present"))
+uc.hook_del(hk)
+check("...a whole payload: summed once, then answered from the kept \"yes\" while its sum word is this image's; a sum word "
+      "that is not: summed again, 0", r == [1, 1, 1, 0] and summed == [1, 1], (r, summed))
+# ...the kept "yes" answers only where the sum would have been taken: with a read of bank 2 under way in another task
+# (or dead in an earlier boot: a mark up) b2_present answers 0 as before, kept "yes" or not, and reads nothing of bank 2
+fresh(bank=payload, chk=UNPAIRED | LOOKED, claim=True)
+r = [ask("b2_present")]
+marked = []
+for mk in (SCAN_MARK, NAME_MARK, 0x4D4C4332):        # 2CLM (CLAIM_MARK, below)
+    uc.mem_write(MARK, struct.pack("<I", mk))
+    reads.clear()
+    marked.append((ask("b2_present"), len(reads), word(MARK) == mk))
+uc.mem_write(MARK, struct.pack("<I", 0))
+r.append(ask("b2_present"))
+check("...with a mark up (2SCN, 2NAM, 2CLM: another task reading bank 2 now, or a read that died) b2_present answers 0, "
+      "kept \"yes\" or not, reads nothing and leaves the mark; the mark down: 1 again from the kept \"yes\"",
+      r == [1, 1] and marked == [(0, 0, True)] * 3 and state() & PRES, (r, marked, state()))
+# ...and a "yes" left in this RAM by an earlier boot (a restart without a power cycle) is dropped by cpu_boot: a bank
+# whose header and sum word are this image's but whose body is not is summed again, 0
+fresh(bank=bytes(bad_body), chk=UNPAIRED | LOOKED | PRES, claim=True)
+left = ask("b2_present")
+fresh(bank=bytes(bad_body), chk=UNPAIRED | LOOKED | PRES, claim=True)
+ask("cpu_boot")
+gone = state() & PRES
+check("...a \"yes\" an earlier boot left (b2chk is not cleared by a reset): cpu_boot drops it, so the bank is summed "
+      "again (header and sum word this image's, body not: 0)", left == 1 and not gone and ask("b2_present") == 0,
+      (left, gone))
+
 # ---------------------------------------------------------------- the whole thing, from the disk task's pass
 if WRITES:
     fresh(bank=b"")
     again = poll()
     check("WRITE BUILD - blank bank 2, payload on the card: one pass programs it and it reads back paired",
-          state() & 3 == PAIRED and verdict() == FILE_OK and bank2() == payload and flash.erased == [0] and not flash.bad
+          state() & 3 == PAIRED and verdict() == FILE_OK and bank2() == payload and flash.erased == PSECT and not flash.bad
           and card.opens == 2, (state(), flash.erased, flash.bad[:3]))
     check("...and THE UNIT RESTARTS, so the next boot builds its lists with the payload in place", again, restarts)
-    check("...with the controller locked, the mark down and the try count at zero before it goes",
-          flash.locked and word(MARK) == 0 and word(TRIES_N) == 0)
+    check("...with the controller locked and the mark down before it goes; the try count stays at 1 (only a boot that "
+          "finds bank 2 paired clears it: b2load.c)", flash.locked and word(MARK) == 0 and word(TRIES_N) == 1, word(TRIES_N))
     uc.mem_write(M, struct.pack("<I", MAGIC))            # the boot after the restart
     uc.mem_write(B2CHK, b"\x00")
     flash.reset()
     sync()
     card.opens = 0
     again = poll()
-    check("...and that next boot finds bank 2 paired, writes nothing and does NOT restart again",
-          not again and state() & 3 == PAIRED and not flash.erased and not flash.words and card.opens == 1, (again, flash.erased))
+    check("...and that next boot finds bank 2 paired, writes nothing, does NOT restart again, and clears the try count",
+          not again and state() & 3 == PAIRED and not flash.erased and not flash.words and card.opens == 1
+          and word(TRIES_N) == 0, (again, flash.erased, word(TRIES_N)))
     check("...and Tools shows no '!'", not bang() and label() == (version + "+")[:8], label())
     fresh(bank=bytes(stale))
     again = poll()
@@ -488,8 +713,8 @@ if WRITES:
     if on_unit != payload:
         fresh(bank=on_unit)
         poll()
-        check("WRITE BUILD - THE TEST UNIT'S FIRST BOOT: the payload in the test unit's bank 2 today is replaced by this build's, sector 0 only",
-              state() & 3 == PAIRED and bank2() == payload and flash.erased == [0] and not flash.bad
+        check("WRITE BUILD - THE TEST UNIT'S FIRST BOOT: the payload in the test unit's bank 2 today is replaced by this build's, the payload's sectors (0 and 1) only",
+              state() & 3 == PAIRED and bank2() == payload and flash.erased == PSECT and not flash.bad
               and flash.words == list(range(32, len(payload), 32)) + [0], (state(), flash.erased, flash.bad[:3]))
         if payload[16:] == on_unit[16:]:
             check("...and what changed in bank 2 is the id word alone", payload[:4] == on_unit[:4] and payload[8:] == on_unit[8:])
@@ -511,7 +736,7 @@ if WRITES:
     again = poll()
     poll()
     check("WRITE BUILD - a failed write is not tried again this boot, and does not restart the unit",
-          not again and flash.erased == [0] and state() & 3 == UNPAIRED and card.opens == 2, (flash.erased, card.opens))
+          not again and flash.erased == PSECT and state() & 3 == UNPAIRED and card.opens == 2, (flash.erased, card.opens))
 else:
     fresh(bank=b"")
     poll()
@@ -561,8 +786,8 @@ if WRITES:
     fresh(bank=payload, mark=SCAN_MARK, claim=True)
     again = poll()
     check("WRITE BUILD - mark up + the file on the card: the loader rewrites bank 2, takes the mark down, and restarts into a paired boot",
-          again and flash.erased == [0] and bank2() == payload and word(MARK) == 0 and state() & 3 == PAIRED and not flash.bad
-          and word(TRIES_N) == 0, (again, flash.erased, hex(word(MARK)), state(), word(TRIES_N)))
+          again and flash.erased == PSECT and bank2() == payload and word(MARK) == 0 and state() & 3 == PAIRED and not flash.bad
+          and word(TRIES_N) == 1, (again, flash.erased, hex(word(MARK)), state(), word(TRIES_N)))
     # a flash that will not hold the payload: every write is followed by a bad scan
     key = None
     boots = []
@@ -574,15 +799,57 @@ if WRITES:
         key = word(TRIES_ID)
         boots.append((len(flash.erased), word(TRIES_N)))
     check("WRITE BUILD - a flash that will not take the payload is written TWICE and then left alone",
-          boots == [(1, 1), (1, 2), (0, 2), (0, 2)], boots)
+          boots == [(len(PSECT), 1), (len(PSECT), 2), (0, 2), (0, 2)], boots)
     fresh(bank=b"", tries=(key ^ 1, 2))
     poll()
-    check("WRITE BUILD - ...but a count kept for a DIFFERENT payload does not stop this one", flash.erased == [0] and state() & 3 == PAIRED
-          and word(TRIES_N) == 0)
+    check("WRITE BUILD - ...but a count kept for a DIFFERENT payload does not stop this one", flash.erased == PSECT and state() & 3 == PAIRED
+          and word(TRIES_N) == 1)
     fresh(bank=b"")
     poll()
-    check("WRITE BUILD - a clean write leaves the count at zero, written out of the cache", word(TRIES_N) == 0 and word(TRIES_ID) == key
-          and TRIES_N in cleaned and TRIES_ID in cleaned)
+    check("WRITE BUILD - a clean write leaves the count at 1 for the next boot, written out of the cache", word(TRIES_N) == 1
+          and word(TRIES_ID) == key and TRIES_N in cleaned and TRIES_ID in cleaned)
+    reboot()
+    cleaned.clear()
+    poll()
+    check("WRITE BUILD - ...and the next boot, finding bank 2 paired, sets it back to 0 (written out of the cache too)",
+          word(TRIES_N) == 0 and word(TRIES_ID) == key and TRIES_N in cleaned,
+          (word(TRIES_N), [hex(c) for c in cleaned]))
+    reboot()
+    cleaned.clear()
+    poll()
+    check("WRITE BUILD - ...and the boot after that, paired with the count at 0, does not write the count again",
+          state() & 3 == PAIRED and TRIES_N not in cleaned and TRIES_ID not in cleaned, [hex(c) for c in cleaned])
+
+    # MANY BOOTS IN A ROW (bank 2, sector 6 and backup SRAM kept from one to the next; RAM is not, so b2chk starts at 0)
+    def boots(n, ecc_at_boot=False, **kw):
+        """Power on with fresh(**kw), then follow the unit through n boots, restarts included -> per boot (restarted,
+        sectors erased, paired, try count). ecc_at_boot: the pairing scan of every BOOT sees a corrected-ECC flag (a
+        marginal cell, 3.2.t's kind), the loader's own rescan right after its write does not."""
+        fresh(**kw)
+        out = []
+        for k in range(n):
+            if k:
+                reboot()
+            ecc["on"] = ecc_at_boot
+            again = poll()
+            out.append((again, list(flash.erased), state() & 3, word(TRIES_N)))
+        ecc["on"] = False
+        return out
+
+    seq = boots(4, bank=bytes(stale), claim=True)
+    check("WRITE BUILD - THE NORMAL FIRST BOOT (an older payload in bank 2, this one on the card): one write, ONE restart, then "
+          "paired boots that write nothing and leave the count at 0",
+          seq == [(True, PSECT, PAIRED, 1), (False, [], PAIRED, 0), (False, [], PAIRED, 0), (False, [], PAIRED, 0)]
+          and bank2() == payload and not flash.bad, seq)
+    seq = boots(6, ecc_at_boot=True, bank=bytes(stale), claim=True)
+    check(f"WRITE BUILD - A MARGINAL FLASH (clean in the rescan right after the write, flagged by the scan at every boot): "
+          f"B2_MAX_TRIES = 2 writes and restarts, then it is left alone - effects off, no erase, no restart",
+          seq == [(True, PSECT, PAIRED, 1), (True, PSECT, PAIRED, 2)] + [(False, [], UNPAIRED, 2)] * 4 and not flash.bad, seq)
+    ecc["on"] = False
+    reboot()
+    poll()
+    check("WRITE BUILD - ...and if a later boot's scan does pass, bank 2 is paired and the count cleared",
+          state() & 3 == PAIRED and word(TRIES_N) == 0 and not flash.erased, (state(), word(TRIES_N)))
 
 # ---------------------------------------------------------------- whose is it? (3.3.d) - an erase cannot be taken back
 CLAIM_MARK = 0x4D4C4332
@@ -610,17 +877,17 @@ if WRITES:
     fresh(bank=bytes(stale))
     again = poll()
     check("one of the mod's payloads from BEFORE the claim existed, blank after it: claimed, then replaced",
-          again and flash.order[0] == ("claim", CLAIM_AT) and flash.erased == [0] and bank2() == payload and not flash.bad
+          again and flash.order[0] == ("claim", CLAIM_AT) and flash.erased == PSECT and bank2() == payload and not flash.bad
           and not state() & FOREIGN, (flash.order[:2], flash.bad[:2]))
     fresh(bank=junk * 8, claim=True)
     reads.clear()
     count = {"n": 0}
     spy = uc.hook_add(UC_HOOK_MEM_READ, lambda _uc, _a, addr, _s, _v, _u: count.__setitem__("n", count["n"] + 1),
-                      begin=B2 + SECTOR, end=B2 + CLAIM_AT - 1)
+                      begin=B2 + len(PSECT) * SECTOR, end=B2 + CLAIM_AT - 1)   # past the payload's own sectors
     again = poll()
     uc.hook_del(spy)
     check("A CLAIMED bank holding debris (an erase the power cut short): erased and written, no questions asked",
-          again and flash.erased == [0] and bank2() == payload and not flash.claims and not flash.bad, (flash.erased, flash.bad[:2]))
+          again and flash.erased == PSECT and bank2() == payload and not flash.claims and not flash.bad, (flash.erased, flash.bad[:2]))
     check("...and with a claim to go on, the rest of the bank is not read through first", count["n"] == 0, count["n"])
     fresh(bank=payload)                               # the test unit today: paired, written before the claim existed
     again = poll()
@@ -665,14 +932,37 @@ e.stub(0x0808C0D8, reg_list)
 e.stub(0x0808C12C)
 
 
+REG = 0x24072000                                     # a registry for chop_register's Mode list names (500 x 0x1c)
+uc.mem_write(REG, bytes(500 * 0x1C))
+uc.mem_write(0x2401F4FC, struct.pack("<I", REG))
+
+
 def registered():
     lists.clear()
     reads.clear()
+    uc.mem_write(REG + 0x8B * 0x1C + 8, bytes(uc.mem_read(0x0808D0E4, 4)))   # the Mode list as stock's registration gives it
+                                                                          # (its names: patches/slice.py)
     e.call("insert_register", 0x24070100)
     e.call("master_register", 0x24070100)
     uc.mem_write(0x2407EF00, struct.pack("<2I", 0, 0))
     e.call("munchi_register", 0x24070100, 0x197, 0, 0, count=2_000_000)
+    e.call("live_register", 0x24070100)
+    names = struct.unpack("<I", uc.mem_read(REG + 0x8B * 0x1C + 8, 4))[0]
+    modes = [e.cstr(struct.unpack("<I", uc.mem_read(names + 4 * i, 4))[0]) for i in range(7, 9)]
+    j3_lists.update(color=lists.get(0x181), live=lists.get(0x1F0), modes=modes)
     return lists.get(0x1B6), lists.get(0x1DB), lists.get(0x197)
+
+
+j3_lists = {}
+J3_NAMED = dict(color=["Auto", "Red"] + [None] * 19, live=["Off", "On"], modes=["Oscillator", "Wavetable"])
+J3_NONE = dict(color=["Auto"] + ["---"] * 20, live=["Off", "---"], modes=["---", "---"])
+
+
+def j3_is(want):
+    got = dict(j3_lists)
+    if got.get("color") and want["color"][2] is None:
+        got["color"] = got["color"][:2] + [None] * (len(got["color"]) - 2)
+    return got == want
 
 
 fresh()
@@ -681,6 +971,8 @@ ins, mfx, dly = registered()
 check("payload in bank 2: the lists carry the names - Phaser / Flanger / Gate, Prism / TapeScam, Motion / Relapse / Confetti",
       ins == ["Off", "Phaser", "Flanger", "Gate", "Transnt"] and mfx == ["Off", "VHS", "Prism", "TapeScam"]
       and dly == ["Delay", "Munchi", "Motion", "Relapse", "Confetti"], (ins, mfx, dly))
+check("...and CYBERBOX's: the Color row's colours, Live Mode's Off / On, the Mode list's Oscillator and Wavetable",
+      j3_is(J3_NAMED), j3_lists)
 check("...and asking leaves the mark down", word(MARK) == 0)
 for what, kw in (("NO PAYLOAD (BLACKBOX.bin copied to the card and nothing else)", dict(bank=b"")),
                  ("another build's payload", dict(bank=bytes(other))),
@@ -692,13 +984,15 @@ for what, kw in (("NO PAYLOAD (BLACKBOX.bin copied to the card and nothing else)
           "3.3.y VHS and Munchi), every other entry as before, and the lists keep their length",
           ins == ["Off", "---", "---", "---", "---"] and mfx == ["Off", "---", "---", "---"]
           and dly == ["Delay", "---", "---", "---", "---"], (ins, mfx, dly))
+    check(f"{what}: CYBERBOX's too (the same pattern): Color Auto then 20 '---', Live Mode Off / '---', the Mode list's "
+          f"Oscillator and Wavetable '---'", j3_is(J3_NONE), j3_lists)
 for what, m in (("the mark up from a dead scan", SCAN_MARK), ("the mark up from a naming read that died", NAME_MARK)):
     fresh(mark=m)
     uc.mem_write(M, bytes(36))
     ins, mfx, dly = registered()
-    check(f"{what}: '---' as well, bank 2 is not read to find out, and the mark is left for the loader",
-          ins == ["Off", "---", "---", "---", "---"] and mfx[-1] == "---" and dly[-1] == "---" and not reads and word(MARK) == m,
-          (ins, len(reads), hex(word(MARK))))
+    check(f"{what}: '---' as well (CYBERBOX's lists too), bank 2 is not read to find out, and the mark is left for the "
+          f"loader", ins == ["Off", "---", "---", "---", "---"] and mfx[-1] == "---" and dly[-1] == "---" and not reads
+          and word(MARK) == m and j3_is(J3_NONE), (ins, len(reads), hex(word(MARK)), j3_lists))
 fresh()
 uc.mem_write(M, bytes(36))
 seen_marks = []
@@ -720,7 +1014,10 @@ if WRITES:
     fresh(mark=NAME_MARK, claim=True)
     again = poll()
     check("WRITE BUILD - a NAMING mark stuck from an earlier boot + the file on the card: the loader rewrites bank 2, clears it, restarts",
-          again and flash.erased == [0] and word(MARK) == 0 and state() & 3 == PAIRED and bank2() == payload, (again, flash.erased, state()))
+          again and flash.erased == PSECT and word(MARK) == 0 and state() & 3 == PAIRED and bank2() == payload, (again, flash.erased, state()))
+
+check("SECTOR 7 (0x081E0000.., the factory calibration) came through every scenario above byte for byte: never erased, "
+      "never written", bytes(uc.mem_read(CAL, CAL_SIZE)) == cal and not cal_hits, cal_hits[:4])
 
 print(f"\n{'writes enabled' if WRITES else 'read-only build'}: {fails} failed")
 sys.exit(1 if fails else 0)

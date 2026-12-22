@@ -24,7 +24,7 @@ e = Emu(IMG, "out/cave.elf")
 fw = open(IMG, "rb").read()
 e.uc.mem_map(0x38800000, 0x1000)
 e.uc.mem_map(0x58024000, 0x1000)
-e.uc.mem_map(0xC0000000, 0x90000)
+e.uc.mem_map(0xC0000000, 0x100000)                    # master.c's block, to its J3 word (fx34.c reads it: 0)
 BLOCK = 0xC0000000
 STATE = BLOCK + 0x56800 + 0x7000 + 0x3760
 PAD, BUF, L, R, BUS, VIEW, FLAGS, DC = 0x24060000, 0x24061000, 0x24062000, 0x24063000, 0x24064000, 0x24040000, 0x24065000, 0x24065100

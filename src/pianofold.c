@@ -92,6 +92,7 @@ typedef void (*memset_fn)(void *dst, int c, uint32_t n);
 #define MENU_PER_COL 0x1308
 #define ID_NOTES   0x7e0
 #define ID_SCALE   0x7e1
+#define ID_RENAME  0x7e2                         /* rename.c: the sequence's name (bank 2 there only) */
 
 /* Pitch classes of each keymode above its root, bit n = n semitones: stock's table (FUN_0806e9dc builds it in RAM at
    boot from code immediates; test_pianofold.py runs that and compares). */
@@ -300,8 +301,15 @@ void pf_pitch(uint8_t *roll, int counts)
         fw_pitch(roll, 0);                      /* stock applies lo + value: messages, follow */
 }
 
-/* EDIT menu: stock's last entry (Clear Sel, bl @0x080c08b8), then ours. 9 entries at stock's 4 per column make 3
-   columns, the first off the left edge (x -40); 5 per column keeps 2 columns where stock has them. */
+int rn_edit(uint8_t *view, const uint16_t *msg);  /* rename_thunk.S: rename.c's with bank 2 live, else fw_view_msg */
+int b2_present(void);                            /* cpu.c: the app-build answer (the menu is built in main) */
+
+/* EDIT menu: stock's last entry (Clear Sel, bl @0x080c08b8), then ours (Fold Notes, Fold Scale, Rename: 10 entries). 9 entries at stock's 4 per column make 3
+   columns, the first off the left edge (x -40); 5 per column keeps 2 columns where stock has them. Rename only with
+   bank 2 there (the names are in bank 2): without it the menu is JOEBOX 2's, 9 entries. The menu is built once, by the
+   roll's constructor FUN_080c04dc (from the GUI's, FUN_0808be4c, in main), before the meter is up, so b2_present()
+   decides, as for the lists' names (a bank 2 that then fails its scan keeps the entry, which then does what stock does
+   with an id it does not know). */
 static const char fold_notes[] = "Fold Notes";
 static const char fold_scale[] = "Fold Scale";
 
@@ -311,14 +319,17 @@ void pf_menu_add(uint8_t *menu, const char *label, int id, int style)
     fw_menu_add(menu, label, id, style);
     fw_menu_add(menu, fold_notes, ID_NOTES, style);
     fw_menu_add(menu, fold_scale, ID_SCALE, style);
+    if (b2_present())
+        fw_menu_add(menu, (const char *)0x080cf678 /* stock's "Rename" */, ID_RENAME, style);
 }
 
-/* The view's notify handler (vtable 0x080f1658 + 0x30, FUN_080c0a40): our two entries. */
+/* The view's notify handler (vtable 0x080f1658 + 0x30, FUN_080c0a40): our two entries. Rename's id goes to rn_edit
+   (rename.c, bank 2), which is stock's handler without bank 2 - JOEBOX 2's path for an id that is not ours. */
 int pf_view_msg(uint8_t *view, const uint16_t *msg)
 {
     unsigned id = msg[6];                       /* a button's id, in types 1 (press) and 2 (click) */
     if ((unsigned)(msg[0] - 1) > 1 || (id != ID_NOTES && id != ID_SCALE))
-        return fw_view_msg(view, msg);
+        return (id == ID_RENAME ? rn_edit : fw_view_msg)(view, msg);
     if (msg[0] == 2) {
         uint8_t *roll = view + VIEW_ROLL;
         int want = id == ID_NOTES ? 1 : 2, now = !roll[FOLD] ? 0 : roll[FOLD_SCALE] ? 2 : 1;

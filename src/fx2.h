@@ -34,6 +34,15 @@ struct fx2_state {
 #define S ((volatile struct fx2_state *)0x38800a00u)
 #define MAGIC 0x46583233u        /* "FX23": bumped with the layout */
 
+enum { ALG_PLATE, ALG_ROOM, ALGS };
+
+/* Room's own settings (3.1.m), shown only when Type is Room (munchi_list filters the page): the knob screen has 8 slots,
+   Type + Decay + Damping + Predelay leave four. All 0..100 %. */
+#define P_SIZE  0x1d7            /* line lengths x 0.5 .. x 2 (50 % = as designed) */
+#define P_MOD   0x1d8            /* wobble depth 0 .. 20 samples (30 % = 6, as designed) */
+#define P_EARLY 0x1d9            /* early reflections 0 .. 0.5 (50 % = 0.25, as designed) */
+#define P_WIDTH 0x1da            /* tail stereo width, mid/side 0 .. 1 (100 % = as designed) */
+
 struct room_params {
     float size, mod, early, width;
 };

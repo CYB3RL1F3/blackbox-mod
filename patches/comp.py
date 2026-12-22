@@ -16,6 +16,9 @@ PATCHES = [
     hook(0x08053CA0, 0x0804EDDC, "comp_process"),    # engine: the compressor stage on Out 1
     hook(0x08094886, 0x08093EF6, "comp_defaults"),   # global settings defaults: + Comp Thresh = 0
     # the global settings store holds 64 entries and stock + ours had reached 50: make it 96 (movs r1, #0x40 -> #0x60)
+    # This site makes three stores (app + 0x8c90, the disk object's + 0x2c4 and + 0x2d8). Stock raw-copies them only
+    # among themselves (FUN_08090cbc 0x08090CD0, FUN_08090e54 0x08090E66), never to or from a cell store, which is why
+    # they may stay at 96 while the pads' stores are at 110 (duck.py): test_storecopy.py holds that.
     (0x08094820, bytes.fromhex("4021"), bytes.fromhex("6021")),
     # Tools Main page (address 0x40, page 0, 0x080eed18): Headphone, Compressor, Comp Thresh, then the rest as before
     (0x080EED18, struct.pack("<11H", 0xBA, 0xBB, 0xBC, 0xBD, 0x7F, 0xCD, 0xF6, 0xF7, 0xB4, 0x19B, 0),

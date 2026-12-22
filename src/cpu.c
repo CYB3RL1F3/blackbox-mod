@@ -413,10 +413,26 @@ int b2_present(void)
     uint32_t mark = *B2_MARK;
     if (mark == B2_MARK_SCANNING || mark == B2_MARK_NAMING || mark == B2_MARK_CLAIMING)
         return 0;                /* a read of bank 2 never came back (or one is under way): do not add another */
+    if ((M->b2chk & B2_PRES) && B2_SUM_ON_UNIT == b2_expect_sum)
+        return 1;                /* found already this boot (12 lists and every splash frame ask; a sum reads ~144 KB of
+                                    flash), and the payload's sum word still the one this image was linked with */
     bkp_put(B2_MARK, B2_MARK_NAMING);
     int ok = b2_ok() && B2_SUM_ON_UNIT == b2_expect_sum;
     bkp_put(B2_MARK, 0);
+    if (ok)
+        b2_step(B2_PRES, 0);     /* kept until b2_forget or the meter's start (b2chk = 0) */
     return ok;
+}
+
+/*
+ * b2_present's "yes", dropped: at every boot (cpu_boot), and by the card loader around a write to bank 2 (b2load.c:
+ * flash_unlock, before the first erase or program, and the end of b2_program, after the last one). Nothing else here
+ * can change bank 2 after a boot: an erase or a program needs FLASH_CR2's lock open, and flash_unlock is the only
+ * code that opens it.
+ */
+void b2_forget(void)
+{
+    b2_step(0, B2_PRES);
 }
 
 /*
@@ -428,6 +444,7 @@ int b2_present(void)
 void cpu_boot(void)
 {
     M->magic = 0;
+    b2_forget();                 /* b2_present's verdict: none yet this boot */
 }
 
 /* The card loader has just rewritten bank 2: forget the old verdict and scan what is there now. */

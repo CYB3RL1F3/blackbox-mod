@@ -4,6 +4,8 @@ Real firmware runs for: the stock cutoff and resonance curves, the audio-buffer 
 registration path up to the stock registrar (stubbed), and both voice call-site thunks.
 Stubbed: the modulated-parameter read (returns test values), the list registrar.
 Reference: a Python model of the same SVF and crunch, so these checks pin the arithmetic, not the sound.
+At the end, the whole firmware (fwrig.py: a real boot, a project load, WAVs streamed, pad notes) with bank 2 erased,
+against stock 3.1.9 playing the same notes, and with bank 2 live: the stock-filter fallback.
 NOT checked: how it sounds, and CPU load with many voices (hardware).
 """
 import math
@@ -363,10 +365,10 @@ def page(addr):
     return ids
 
 
-check("Sample pad page: Saturation, Fidelity, Insert, Input, then the rest", page(0x080EFD38) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xA0, 0xC4, 0x6A, 0xD0, 0xF5], [hex(v) for v in page(0x080EFD38)])
-check("Multisample pad page: same", page(0x080EFBD0) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xA0, 0xF5, 0xC4, 0x6A], [hex(v) for v in page(0x080EFBD0)])
-check("Slicer pad page: same (Interp added)", page(0x080EF900) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5], [hex(v) for v in page(0x080EF900)])
-check("Clip pad page: same (Interp added)", page(0x080EFA68) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5], [hex(v) for v in page(0x080EFA68)])
+check("Sample pad page: Saturation, Fidelity, Insert, Input, then the rest, then Color (padcolour.py)", page(0x080EFD38) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xA0, 0xC4, 0x6A, 0xD0, 0xF5, 0x181], [hex(v) for v in page(0x080EFD38)])
+check("Multisample pad page: same", page(0x080EFBD0) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xA0, 0xF5, 0xC4, 0x6A, 0x181], [hex(v) for v in page(0x080EFBD0)])
+check("Slicer pad page: same (Interp added)", page(0x080EF900) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5, 0x181], [hex(v) for v in page(0x080EF900)])
+check("Clip pad page: same (Interp added)", page(0x080EFA68) == [0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5, 0x181], [hex(v) for v in page(0x080EFA68)])
 
 # --- Interp list
 seen = {}
@@ -565,6 +567,24 @@ check("voice_read_a: the rate lands at voice + 0xa8 + 0x60 (the filter object's 
 del e.stubs[e.sym["voice_read"] & ~1]
 e.uc.reg_write(UC_ARM_REG_R4, 0)
 
+# ...which, without bank 2, is the word stock's filter copies its coefficients through: its constructor 0x080760a0 sets
+# it to object + 4. filter_process puts that back before stock's filter runs (up to CYBERBOX it did not, and the first
+# block of a note wrote 20 bytes at the rate's bits: 1.0 = 0x3f800000 faults, 2.0 = 0x40000000 is APB1. The whole-
+# firmware check at the end runs it.)
+FOBJ = VOICE + 0xA8
+seen_ptr = []
+e.stub(0x080762D8, lambda: seen_ptr.append((e.arg(0), e.r32(e.arg(0) + 0x60) & 0xFFFFFFFF)))
+e.stub(e.sym["b2_live"] & ~1, value=0)
+for rate in (1.0, 2.0, 0.7071):
+    e.uc.mem_write(FOBJ + 0x60, struct.pack("<f", rate))
+    e.uc.mem_write(BUF, struct.pack("<IIIIBB", N, N, LBUF, 0, 0, 0))
+    e.call("filter_process", FOBJ, BUF, PAD, 0, count=20_000_000)
+check("filter_process, bank 2 not live: stock's filter is called with the object's + 0x60 back at object + 4, "
+      "whatever rate the reader left there", seen_ptr == [(FOBJ, FOBJ + 4)] * 3, [(hex(o), hex(p)) for o, p in seen_ptr])
+del e.stubs[e.sym["b2_live"] & ~1]
+del e.stubs[0x080762D8]
+e.uc.mem_write(FOBJ, bytes(0x94))
+
 setup(0.0, interp=4)
 reset()
 e.uc.mem_write(LBUF, struct.pack(f"<{N}f", *tone(3000, 0)))
@@ -656,6 +676,131 @@ setup(-0.6)
 y = run(sine(110, N, N))[0]
 check("a low-pass switched on mid-wave starts from the signal, not from 0 (first sample within 0.05 of the input)",
       abs(y[0] - sine(110, N, N)[0]) < 0.05, (y[0], sine(110, N, N)[0]))
+
+# --- THE WHOLE FIRMWARE WITHOUT BANK 2 (fwrig.py): real boot, a project with four Sample pads loaded through the file
+# command, its WAVs streamed by stock's streamer, the notes as the engine's own 0x42 pad messages. With bank 2 erased
+# (no BBEXTRA.BIN, or one from another build) every voice goes through stock's filter FUN_080762d8, whose 20-byte
+# coefficient copy goes through the filter object's + 0x60, where voice_read_a leaves the voice's rate. Up to CYBERBOX
+# nothing put stock's pointer back: the first block of the first note wrote at 0x3f800000 (rate 1.0) and faulted; a
+# rate of 2.0 writes into APB1.
+import hashlib
+import re
+import time
+
+import fwrig
+
+t0 = time.time()
+STOCK_FILTER = 0x080762D8
+PTR_LOADS = (0x08076220, 0x080762A6, 0x08076366, 0x080765A8, 0x0807663A)    # its `ldrd rX, rY, [r4, #0x60]`
+FILTER_CODE = (STOCK_FILTER, 0x080766E0)
+WAVS = {"s0.wav": fwrig.wav16(48000, seed=1), "s1.wav": fwrig.wav16(96000, seed=2), "s2.wav": fwrig.wav16(72000, seed=3)}
+# (row, col): file, settings. Sample mode at the original pitch (rate 1.0), down 3 semitones, S950 Fidelity up 2, up an
+# octave (rate 2.0)
+PADS = {(0, 0): ("s0.wav", {}), (0, 1): ("s1.wav", {"pitch": "-3000"}),
+        (0, 2): ("s2.wav", {"interpqual": "4", "pitch": "2000"}), (0, 3): ("s0.wav", {"pitch": "12000"})}
+
+
+def with_samples(booted):
+    """savexml's file for the booted project, its pads PADS turned into Sample pads with a file and the settings"""
+    x = booted.decode("utf-8")
+    for (r, c), (f, at) in PADS.items():
+        m = re.search(rf'<cell row="{r}" column="{c}" layer="0" filename="" type="samtempl">\n( *)<params ([^\n]*)/>', x)
+        p = " " + m.group(2)
+        for k, v in at.items():
+            p = re.sub(rf' {k}="[^"]*"', f' {k}="{v}"', p)
+        x = x.replace(m.group(0), f'<cell row="{r}" column="{c}" layer="0" filename="\\\\Kit\\\\{f}" type="sample">\n'
+                                  f'{m.group(1)}<params{p}/>')
+    return x.encode("utf-8")
+
+
+def play(image, b2live, xml=None, blocks=12):
+    """-> dict: boot / load / play results of one image"""
+    s = fwrig.Sim(image, b2live, WAVS)
+    e2, r = s.e, dict(ok=s.ok, live=None)
+    if image != fwrig.STOCK:
+        r["live"] = s.call(e2.sym["b2_live"] & ~1)[1]
+        if xml is None:
+            ran, one, booted = s.save_project()
+            xml = with_samples(booted) if ran and one else b""
+    r["xml"] = xml
+    s.settle()
+    r["load"] = s.request_load(xml)
+    s.card.opens.clear()
+    for k in range(150):
+        if not s.step(gui=k % 6 == 0):
+            break
+    r["opens"] = sorted({p.decode("latin1").replace("\\", "/").rsplit("/", 1)[-1] for p, _ in s.card.opens})
+    filt, ptrs, starts, reads = [], [], [], {}
+    e2.stubs[STOCK_FILTER] = lambda: filt.append(e2.arg(0))
+    for a in PTR_LOADS:
+        e2.stubs[a] = (lambda: ptrs.append((e2.uc.reg_read(UC_ARM_REG_R4), e2.r32(e2.uc.reg_read(UC_ARM_REG_R4) + 0x60) & 0xFFFFFFFF)))
+    e2.stubs[0x08058548] = lambda: starts.append(s.blocks)
+    if image != fwrig.STOCK:
+        def vr():
+            reads[e2.arg(3)] = struct.unpack("<f", struct.pack("<I", e2.uc.reg_read(UC_ARM_REG_S1)))[0]
+        e2.stubs[e2.sym["voice_read"] & ~1] = vr
+    s.b.watch_periph()
+    n0 = len(s.b.periph)
+    for (row, col) in PADS:
+        s.pad_msg(0x42, row, col, 60, 100)
+    r["md5"], r["peak"], r["ran"] = [], 0, 0
+    for t in range(blocks):
+        if not s.audio_block():
+            break
+        o = np.frombuffer(s.out(), "<i4")
+        r["md5"].append(hashlib.md5(s.out()).hexdigest())
+        r["peak"] = max(r["peak"], int(np.abs(o.astype(np.int64)).max()))
+        r["ran"] += 1
+        s.disk_step()
+    r["voice108"] = {v: e2.r32(v + 0x108) & 0xFFFFFFFF for v in reads}
+    r.update(filt=filt, ptrs=ptrs, starts=starts, reads=reads, crashes=s.b.crashes, wild=s.b.wild,
+             periph=[(st, hex(a), hex(pc)) for st, a, pc in s.b.periph[n0:] if FILTER_CODE[0] <= pc < FILTER_CODE[1]])
+    return r
+
+
+absent = play(fwrig.IMAGE, False)
+print(f"     bank 2 erased: {absent['ran']} blocks, {len(absent['filt'])} calls of stock's filter ({len(absent['ptrs'])} "
+      f"loads of its coefficient pointer), voice rates {sorted(absent['reads'].values())}, voices "
+      f"{len(absent['starts'])}, opened {absent['opens']}  [{time.time() - t0:.0f} s]")
+check("whole firmware, bank 2 erased: the build boots, b2_live() is 0, the project with four Sample pads loads through "
+      "the file command and stock's streamer opens their WAVs",
+      absent["ok"] and absent["live"] == 0 and absent["xml"] and absent["load"] == (True, 1)
+      and {"s0.wav", "s1.wav", "s2.wav"} <= set(absent["opens"]), (absent["ok"], absent["live"], absent["load"], absent["opens"]))
+check("bank 2 erased: four 0x42 pad messages start four sample voices, and 12 audio blocks run with nothing stopping them "
+      "(no fault, no access outside memory)",
+      len(absent["starts"]) == 4 and absent["ran"] == 12 and not absent["crashes"] and not absent["wild"],
+      (absent["starts"], absent["ran"], absent["crashes"][-2:], absent["wild"][:3]))
+check("bank 2 erased: every voice goes through stock's filter FUN_080762d8 (4 a block), each voice's filter object loads "
+      "its coefficient pointer (+0x60) there, and at every such load the pointer is the object's own + 4, as the "
+      "constructor 0x080760a0 set it: the 20-byte coefficient copies land in the object",
+      len(absent["filt"]) == 48 and len(set(absent["filt"])) == 4 and {o for o, _ in absent["ptrs"]} == set(absent["filt"])
+      and all(p == o + 4 for o, p in absent["ptrs"]),
+      (len(absent["filt"]), [hex(o) for o in set(absent["filt"])], [(hex(o), hex(p)) for o, p in absent["ptrs"]][:6]))
+check("bank 2 erased: the voice reader ran for every voice with its rate (1.0, 2.0 and two others), and after the block "
+      "voice + 0x108 (the filter object's + 0x60) holds stock's pointer, not the rate; stock's filter wrote nothing into "
+      "the peripheral space",
+      len(absent["reads"]) == 4 and {1.0, 2.0} <= {round(v, 6) for v in absent["reads"].values()}
+      and all(p == v + 0xA8 + 4 for v, p in absent["voice108"].items()) and not absent["periph"],
+      (absent["reads"], {hex(v): hex(p) for v, p in absent["voice108"].items()}, absent["periph"][:3]))
+
+stock_run = play(fwrig.STOCK, False, absent["xml"])
+same = sum(a == b for a, b in zip(absent["md5"], stock_run["md5"]))
+print(f"     stock 3.1.9, same project and notes: {stock_run['ran']} blocks, {same} of them the same output  "
+      f"[{time.time() - t0:.0f} s]")
+check("bank 2 erased: the sound is stock 3.1.9's, bit for bit - the same project and the same four notes on the stock "
+      "image give the same Out 1-3 in all 12 blocks (and they are not silent)",
+      stock_run["ran"] == 12 and absent["md5"] == stock_run["md5"] and absent["peak"] > 1_000_000,
+      (stock_run["ran"], same, stock_run["crashes"][-2:], absent["peak"]))
+
+live = play(fwrig.IMAGE, True, absent["xml"])
+rates = {v: struct.unpack("<f", struct.pack("<I", p))[0] for v, p in live["voice108"].items()}
+print(f"     bank 2 live: {live['ran']} blocks, rates at voice + 0x108 {sorted(round(x, 4) for x in rates.values())}  "
+      f"[{time.time() - t0:.0f} s]")
+check("bank 2 live (unchanged): the same notes run 12 blocks, stock's filter is never called (filter_dsp.c's runs), and each "
+      "voice's filter object + 0x60 holds the rate the reader was given, which the machine modes' output stage reads",
+      live["live"] == 1 and live["ran"] == 12 and not live["crashes"] and not live["filt"] and len(live["reads"]) == 4
+      and all(rates[v] == live["reads"][v] for v in live["reads"]) and live["peak"] > 1_000_000,
+      (live["live"], live["ran"], live["crashes"][-2:], len(live["filt"]), live["reads"], rates))
 
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

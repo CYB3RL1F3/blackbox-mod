@@ -140,7 +140,8 @@ struct ins_bank {
     struct ins_set set[16];
     struct ins_state st[16];
 };
-#define INS_MAGIC  0x494e5333u   /* "INS3" (3.3.u: the Transient's state): bumped with the layout. The SDRAM keeps its contents through a reset and a
+_Static_assert(__builtin_offsetof(struct ins_bank, set[1].fx34) == INS_FX34_AT(1), "fx34.c finds the pads here");
+#define INS_MAGIC  0x494e5334u   /* "INS4" (CYBERBOX: set[].fx34; "INS3" 3.3.u: the Transient's state): bumped with the layout. The SDRAM keeps its contents through a reset and a
                                     reflash, so an old magic would vouch for bytes an older build never wrote. */
 #define INS_OFFSET (0x56800u + 0xb000u)                  /* behind Prism, the LFOs, the USB ring and the S950 bank */
 _Static_assert(sizeof(struct ins_bank) <= 0x21800, "master.c's EXTRA_BYTES gives the bank 0x22000, of which repeat.c "
@@ -161,6 +162,7 @@ static struct ins_bank *bank(void)
         for (int i = 0; i < 16; i++) {
             b->set[i].type = INS_OFF;
             b->set[i].input = IN_OFF;
+            b->set[i].fx34 = 0;
             b->st[i].type = INS_OFF;
         }
         b->scan = 0;
@@ -262,7 +264,8 @@ int insert_on(const uint8_t *pad)
     if (!b)
         return 0;
     const struct ins_set *p = &b->set[pad_index(pad)];
-    return p->type != INS_OFF || p->input != IN_OFF;         /* live input needs its own buffer too */
+    return p->type != INS_OFF || p->input != IN_OFF          /* live input needs its own buffer too */
+           || p->fx34;                                       /* and a send to FX3 / FX4 (fx34.c) */
 }
 
 /* insert_live_a (insert_thunk.S): does this pad have to render even with no voice sounding? */

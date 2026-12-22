@@ -34,6 +34,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "motion.h"
+#include "hicut.h"
 #include <new>
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
@@ -348,8 +349,12 @@ void munchi_list(void *list, void *store)
         if (fw_setting(store, P_FX2_TYPE) != ROOM)
             for (unsigned id = P_ROOM_FIRST; id <= P_ROOM_LAST; id++)
                 fw_list_remove(list, id);
+        if (!b2_live())
+            fw_list_remove(list, P_HICUT);  /* the High Cut (fx2_room.c, hicut.h) runs in bank 2: off the page without it */
         return;
     }
+    if (cell == 0)                          /* FX3 / FX4 (type-0 rows 3 / 4, fx34.c): their four knobs, not the sends. */
+        *(uint32_t *)list = 4;              /* Only reached with bank 2 (FX 3 / FX 4 page), which keeps 20 entries there */
     if (cell != CELL_DELAY)
         return;
     int type = fw_setting(store, P_TYPE);

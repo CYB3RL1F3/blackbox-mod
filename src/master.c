@@ -477,6 +477,7 @@ typedef uint32_t (*perm_alloc_fn)(uint32_t bytes, int one);
  * boot, at the point where stock itself takes permanent SDRAM. Takes Prism's block after it.
  */
 void stretch_alloc(uint8_t *master);   /* stretch.c */
+void j3_alloc(uint8_t *master);        /* j3.c */
 
 void master_alloc(int *line, int floats)
 {
@@ -498,6 +499,7 @@ void master_alloc(int *line, int floats)
         *(volatile uint32_t *)(mem + PRISM_BYTES + 0x2d100u) = 0;   /* rta_dsp.c */
     }
     stretch_alloc(mem ? (uint8_t *)mem : 0);                 /* stretch.c: its own allocation, after this one */
+    j3_alloc(mem ? (uint8_t *)mem : 0);                      /* j3.c: rename + Wavetable, after stretch's */
 }
 
 static uint8_t *prism_mem(void)

@@ -65,3 +65,4 @@ int chop_fw_fetch(struct chop_job *j, float *l, float *r, int n, int32_t pos) { 
 void *stretch_bank(void) { return 0; }
 void sel_ask_pad(int q) { (void)q; }
 int sel_take_pad(int q, float *bpm, float *phase, unsigned *frate) { (void)q; (void)bpm; (void)phase; (void)frate; return 0; }
+int b2_live(void) { return 1; }                        /* chop.c asks before reaching bank 2 (chop_place.c) */

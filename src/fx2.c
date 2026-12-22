@@ -18,17 +18,18 @@
  */
 #include <stdint.h>
 
+#include "fx2.h"
+#include "hicut.h"
+
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
 #define FN(addr) ((addr) | 1u)
 
-typedef void (*core_fn)(float *state, const float *in, float *l, float *r, int n);
 typedef void (*register_fn)(void *table, int param, const char *label, const char *const *names, int count,
                             const char *xml);
 typedef void (*store_add_fn)(void *store, int param, int value);
 typedef int (*setting_fn)(const void *store, unsigned param);
 
-#define fw_plate_core    ((core_fn)FN(0x08074f50))
 #define fw_register_list ((register_fn)FN(0x0808c0d8))
 typedef void (*register_num_fn)(void *table, int param, int type, const char *label, int min, int max, const char *xml);
 #define fw_register_num  ((register_num_fn)FN(0x0808c12c))
@@ -43,19 +44,12 @@ void bkp_enable(void);
 void fxout_defaults(void *store);                                       /* fxout.c: Level + Low Cut */
 void fxout_run(int which, const void *store, float *l, float *r, int n);
 
-enum { ALG_PLATE, ALG_ROOM, ALGS };
 const char *const fx2_names[ALGS] = {"Plate", "Room"};
 static const char *const fx2_names_none[ALGS] = {"Plate", "---"};   /* Room is in bank 2 (fx2_room.c, 3.3.v) */
 int b2_live(void);               /* cpu.c: the matching bank 2 is there, so room() may be called */
 int b2_present(void);            /* cpu.c: the same, asked while the lists are registered */
 
-/* Room's own settings (3.1.m), shown only when Type is Room (munchi_list filters the page): the knob screen has 8 slots,
-   Type + Decay + Damping + Predelay leave four. All 0..100 %. */
-#define P_SIZE  0x1d7            /* line lengths x 0.5 .. x 2 (50 % = as designed) */
-#define P_MOD   0x1d8            /* wobble depth 0 .. 20 samples (30 % = 6, as designed) */
-#define P_EARLY 0x1d9            /* early reflections 0 .. 0.5 (50 % = 0.25, as designed) */
-#define P_WIDTH 0x1da            /* tail stereo width, mid/side 0 .. 1 (100 % = as designed) */
-#define TYPE_PCT 8
+#define TYPE_PCT 8            /* Room's settings (fx2.h P_SIZE ..) are percentages */
 
 /* Replaces the registration of 0x198 (bl @0x0808dea4). */
 void fx2_register(void *table, int param, const char *label, const char *const *names, int count, const char *xml)
@@ -86,9 +80,10 @@ void fx2_defaults_last(void *store, int param, int value)
     fw_store_add(store, P_EARLY, 500);
     fw_store_add(store, P_WIDTH, 1000);
     fxout_defaults(store);
+    fw_store_add(store, P_HICUT, HICUT_OFF);   /* the High Cut (fx2_room.c), last: the Plate page's empty 8th slot, bottom
+                                                  right. In the store with bank 2 or without (registered either way,
+                                                  chopmode.c), so a project keeps its value; shown only with bank 2 live */
 }
-
-#include "fx2.h"
 
 static void clear(float *state)
 {
@@ -111,6 +106,7 @@ static void clear(float *state)
 }
 
 #define FX2_OBJ (*(uint8_t *volatile *)0x38800b00u)    /* set by fx2_core_thunk: the reverb object (r4 there) */
+void rv_core(float *state, const float *in, float *outl, float *outr, int n);   /* hicut_thunk.S: the shared dispatcher */
 
 /* Replaces the core call in the reverb's process method (bl @0x0806318e), via fx2_core_thunk. */
 #ifdef CPU_PROF
@@ -136,17 +132,7 @@ void fx2_core(float *state, const float *in, float *outl, float *outr, int n)
         S->alg = alg;
         S->magic = MAGIC;
     }
-    if (alg == ALG_ROOM && store) {
-        float v_size = (float)fw_setting(store, P_SIZE) * 0.001f;
-        struct room_params rp = {
-            exp2_fast((v_size - 0.5f) * 2.0f),
-            (float)fw_setting(store, P_MOD) * 0.02f,
-            (float)fw_setting(store, P_EARLY) * 0.0005f,
-            (float)fw_setting(store, P_WIDTH) * 0.001f,
-        };
-        room(state, in, outl, outr, n, &rp);
-    }
-    else
-        fw_plate_core(state, in, outl, outr, n);
+    rv_core(state, in, outl, outr, n);       /* bank 2 live: Room or the plate, then the High Cut (fx2_room.c rv_core_b2);
+                                                without it the plate (stock's core: alg is Plate then) */
     fxout_run(1, store, outl, outr, n);      /* the FX OUT page's Level + Low Cut, on the wet only (fxout.c) */
 }

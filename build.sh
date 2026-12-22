@@ -13,12 +13,20 @@ mkdir -p out out/obj
 
 # The files that live in bank 2. Leaf DSP only: nothing the engine reaches before bank 2 has been checked, and
 # nothing holding state that bank 1 needs at boot.
-BANK2_SRCS="prism confetti insert_dsp rev4 smash relapse motion tapescam splash_img transient fx2_room compm clip vhs filter_dsp s950 rta_dsp stretch_dsp tempo_dsp chop_dsp"   # smash relapse motion: 3.3.o, for room in bank 1; splash_img: 3.3.t, the boot graphic (data only)
+BANK2_SRCS="prism confetti insert_dsp rev4 smash relapse motion tapescam splash_img transient fx2_room compm clip vhs filter_dsp s950 rta_dsp stretch_dsp tempo_dsp chop_dsp chop_place wt_dsp wt_voice padcol_draw wavelabel live_b2 seqclip_b2 padshape wtshape wtwave wtknob osc_dsp chopmode_b2 rename emptypad wavetable_b2 ccvis fxsend eqx crusher flanger fx34"   # smash relapse motion: 3.3.o, for room in bank 1; splash_img: 3.3.t, the boot graphic (data only)
 # BANK 2 IS FOR LEAF DSP ONLY. A function the firmware reaches through a patched call site must stay in bank 1,
 # or a bad bank 2 faults before anything can check it - which is how 3.2.m's first cut would have boot-looped.
 # munchi.o holds munchi_process, munchi_register, munchi_list and fx_screen_msg, all hooks, so it stays in bank 1;
 # 3.3.y split Munchi's engine out into munchi_dsp.cpp, which goes up.
 BANK2_OBJS="out/munchi_dsp.o"
+BANK2_SRCS="$BANK2_SRCS touchload"   # the sample browser's tap to load: GUI code reached only through a vtable bank 2 installs
+
+# The objects that go where stock's dead preset writer was (src/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
+# fails if one outgrows its region). Plain bank-1 code: anything may go here, hooks included. rotate, modes_thunk,
+# pads_thunk and seqmode_thunk moved out of the cave (12-22: DEAD1 grew by the rest of FUN_0809557c), unchanged, for room
+# under the installer's limit (test_room.py).
+DEAD1_SRCS="envmod seqmode rotate modes_thunk pads_thunk"
+DEAD2_SRCS="meter seqlayer_thunk seqmode_thunk"
 
 # One id for both banks in a build, so bank 1 can tell a matching bank 2 from a stale one. It is a hash of the
 # bank 2 sources and the flags, NOT a timestamp: identical code has to give an identical id, or reflashing an
@@ -32,6 +40,16 @@ CFLAGS="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestandi
 # RELEASE=1 builds the public image: the version is the release's name (src/release.h) and the raw USB peek / poke
 # is left out. Everything else is the same code.
 [ "${RELEASE:-0}" = 1 ] && CFLAGS="$CFLAGS -DPUBLIC_BUILD=1"
+# A test build for the unit carries its own name (8 characters at most, src/release.h): RELEASE_NAME="JB3 T1"
+# (through a generated header: CFLAGS is split on spaces, and a name may have one)
+rm -f out/obj/release_name.h
+if [ -n "${RELEASE_NAME:-}" ]; then
+  printf '#define RELEASE_NAME "%s"\n' "$RELEASE_NAME" > out/obj/release_name.h
+  CFLAGS="$CFLAGS -include out/obj/release_name.h"
+fi
+# WT=0 / OSC=0: the Wavetable / Oscillator pad mode left out of the Mode list (a build that goes out before its engine is in)
+[ "${WT:-1}" = 1 ] || CFLAGS="$CFLAGS -DWT_OFF=1"
+[ "${OSC:-1}" = 1 ] || CFLAGS="$CFLAGS -DOSC_OFF=1"
 # FAULT_SHOW=1: a crash or a watchdog reset draws its record on the screen and holds, instead of resetting (fault.c)
 [ "${FAULT_SHOW:-0}" = 1 ] && CFLAGS="$CFLAGS -DFAULT_SHOW=1"
 # USB_DIAG=1: TOOLS shows the USB device's state and the HSI48 error instead of the load (usbdev.c)
@@ -52,7 +70,8 @@ arm-none-eabi-objcopy --localize-symbol=memset out/munchi_dsp.o   # its own mems
 OBJS=""
 for f in src/*.c; do
   b=$(basename "$f" .c)
-  arm-none-eabi-gcc $CFLAGS -c -o "out/obj/$b.o" "$f"
+  OPT=""; [ "$b" = wt_dsp ] && OPT=-O2   # the Wavetable render: -O2 for the whole file, not just its pragma's (test_wtrender.py)
+  arm-none-eabi-gcc $CFLAGS $OPT -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
 for f in src/*.S; do
@@ -65,12 +84,18 @@ done
 B2_PAT=""
 for b in $BANK2_SRCS; do B2_PAT="$B2_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
 for o in $BANK2_OBJS; do B2_PAT="$B2_PAT $o(.text .text.* .rodata .rodata.*)"; done
-sed -e "s|@B2_OBJS@|$B2_PAT|" src/cave.ld.in > out/cave.ld
+D1_PAT=""
+for b in $DEAD1_SRCS; do D1_PAT="$D1_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
+D2_PAT=""
+for b in $DEAD2_SRCS; do D2_PAT="$D2_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
+sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D2_PAT|" src/cave.ld.in > out/cave.ld
 
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostdlib \
   -T out/cave.ld -Wl,-e,0 -Wl,-Map=out/cave.map -o out/cave.elf $OBJS out/munchi.o
 
 arm-none-eabi-objcopy -O binary -j .cave out/cave.elf out/cave.bin
+arm-none-eabi-objcopy -O binary -j .dead1 out/cave.elf out/dead1.bin      # patches/cave.py writes these two over
+arm-none-eabi-objcopy -O binary -j .dead2 out/cave.elf out/dead2.bin      # stock's dead preset writer
 arm-none-eabi-objcopy -O binary -j .b2head -j .bank2 out/cave.elf out/bank2.raw
 
 # Finish bank 2's header: length and a sum over everything after it, so bank 1 can tell intact from half-written.
@@ -122,4 +147,4 @@ fi
 
 # The card file the loader (src/b2load.c) looks for beside BLACKBOX.bin: the bank 2 payload under its card name.
 cp out/bank2.bin out/BBEXTRA.BIN
-arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|data|bss'
+arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|dead|data|bss'

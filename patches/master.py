@@ -34,8 +34,9 @@ PATCHES = [
     hook(0x080A3220, SET_SCREEN, "master_back"),
     # delay constructor, its third line allocation: also take Prism's SDRAM block (once per boot)
     hook(0x0805462A, 0x0806AA80, "master_alloc"),
-    # the card loader (src/b2load.c): the disk task's three calls to the file command step go through it first
-    *[hook(at, 0x08092F5C, "b2load_thunk") for at in (0x0807443E, 0x0807446E, 0x080744D8)],
+    # the disk task's three calls to the file command step (src/wavetable.c file_step): the card loader (src/b2load.c)
+    # first, then the Wavetable's heap blocks go back before a command that uses the heap (CYBERBOX)
+    *[hook(at, 0x08092F5C, "file_step") for at in (0x0807443E, 0x0807446E, 0x080744D8)],
     # per-pad insert (src/insert.c, src/insert_thunk.S): a separate mix buffer for a pad with an insert, and the effect
     # on it after the voices; class A (Sample / Multisample) then class B (Clip / Slicer). Each replaces one
     # `ldrb.w r3, [r4, #stage]`.
@@ -85,4 +86,11 @@ PATCHES = [
     (0x080BA0E8, bytes.fromhex("4921"), bytes.fromhex("7f21")),
     (0x080BCCD6, bytes.fromhex("4921"), bytes.fromhex("7f21")),
     (0x080BD236, bytes.fromhex("c2f16102"), bytes.fromhex("c2f18002")),
+    # EQ points 5-60 (src/eqx.c, src/eqx.h, src/eqx_thunk.S). Stock's DTCM pool (FUN_080443a8) ends at 0x1d800 instead
+    # of 0x1f800: the 8 KB above it hold the points and their filters (it has 0xea30 in use after boot, emulated)
+    (0x080443C6, bytes.fromhex("b2f5fc3f"), bytes.fromhex("b2f5ec3f")),          # cmp.w r2, #0x1f800 -> #0x1d800
+    # the EQ record's defaults (New, every Load, boot): the points' block starts clean
+    hook(0x080946D8, 0x08093EF6, "eqx_defaults"),
+    # the project loader's FX cells: <modsource>s, then the EQ record's <eqpoint>s (bank 2 live; else stock's alone)
+    hook(0x08096F76, 0x08095AFC, "eqx_cell"),
 ]

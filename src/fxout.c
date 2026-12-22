@@ -37,6 +37,7 @@
 #include <stdint.h>
 
 #include "fxout_coef.inc"
+#include "hicut.h"
 
 #define FN(addr) ((addr) | 1u)
 
@@ -58,6 +59,7 @@ typedef void (*store_add_fn)(void *store, int param, int value);
 #define fw_store_add     ((store_add_fn)FN(0x08093ef6))
 
 void bkp_enable(void);
+int b2_live(void);               /* cpu.c */
 
 #define P_OUT_LEVEL  0x149
 #define P_OUT_CUT    0x14a
@@ -121,10 +123,11 @@ void fxout_defaults(void *store)
 
 /* fxret_thunk.S: replaces the engine's "Out 1 += this return" (FUN_0804da6c(out1, ret)); which = 0 delay, 1 reverb.
    bufs = the bus table stock's FUN_0805f37c takes. Audio task. */
-typedef void (*mix_fn)(void *dst, void *src);
 typedef void *(*bus_fn)(void *bufs, int ch);
-#define fw_mix ((mix_fn)FN(0x0804da6c))
 #define fw_bus ((bus_fn)FN(0x0805f37c))
+/* stock's FUN_0804da6c(to, ret) through rename_thunk.S's dispatcher: with bank 2 live, fx34.c also runs FX3 / FX4 after
+   the reverb's return (tag 2) and adds their wet into Out 1 */
+void fx34_mix(void *dst, void *src, unsigned tag, void *out1);
 void fxret_mix(void *out1, void *ret, void *bufs, int which)
 {
     int dest = fw_setting((const void *)(APP_FX + (unsigned)(which & 1) * 0x18u), P_OUT_DEST);
@@ -134,7 +137,7 @@ void fxret_mix(void *out1, void *ret, void *bufs, int which)
         if (b)
             to = b;
     }
-    fw_mix(to, ret);
+    fx34_mix(to, ret, (unsigned)which + 1u, out1);
 }
 
 /* 2^x for |x| < 8, to ~1e-4: whole part by exponent bits, fraction by a cubic */
@@ -221,10 +224,13 @@ int fxout_list(void *list, const void *store, int which)
     S->built = (uint8_t)which;
     if (which < 1 || which > 2 || !S->page[which - 1])
         return 0;
+    /* Level, Low Cut, Output; the reverb's also High Cut (fx2_room.c, bank 2 live) as the 4th knob, bottom right: Room's
+       own page is full, so this is where Room shows it */
+    static const uint16_t ids[4] = {P_OUT_LEVEL, P_OUT_CUT, P_OUT_DEST, P_HICUT};
+    unsigned k = which == 2 && b2_live() ? 4 : 3;
     fw_list_clear(list);
-    fw_list_add(list, P_OUT_LEVEL, fw_setting(store, P_OUT_LEVEL));
-    fw_list_add(list, P_OUT_CUT, fw_setting(store, P_OUT_CUT));
-    fw_list_add(list, P_OUT_DEST, fw_setting(store, P_OUT_DEST));
+    for (unsigned i = 0; i < k; i++)
+        fw_list_add(list, ids[i], fw_setting(store, ids[i]));
     return 1;
 }
 
