@@ -9,7 +9,9 @@ Stubbed: the settings store (FUN_08098d0c / FUN_08097ce8 / FUN_08093e9c / FUN_08
 store's own memory in stock's layout, which padcol_draw.c reads itself), the fill and outline
 primitives (recorded), the label draw, the DMA2D's CLUT functions (recorded), stock's register / add functions.
 Checked: Auto, a colour idle, playing and selected on a Pads cell; the label colour follows the fill and goes back to
-stock when the colour is taken off; out-of-range values read as Auto; Mixer cells are never touched; a Sequence Grid
+stock when the colour is taken off; out-of-range values read as Auto; the Mixer's and the FX grid's pad cells (both pages) as
+the Pads screen's, their pad found by where the cell sits, and their playing shade (padcol_frame); the FX grid's FX cells and any
+other view's (layer grid, EXT) stock's; a Sequence Grid
 cell and its empty-step dots; a start / stop of a coloured pad asks for a full redraw (an Auto pad does not); the CLUT
 load (74 entries, live palette first, both layers) happens once, on a frame redrawn whole; the
 Color row on every pad Conf page and the Seq tab; every hook in place; a name round-trips through the three words.
@@ -173,9 +175,86 @@ d, _ = draw(VIEW_PADS, colour=99)
 check("a value the loader brought back out of range reads as Auto", d[:1] == [("fill", cr, 1)], d)
 d, _ = draw(VIEW_PADS, colour=21)
 check("...21 too (the list is Auto + 20)", d[:1] == [("fill", cr, 1)], d)
+# ---- the Mixer and the FX grid: the same look, the pad found by the cell's place in its view ----
+refs = []
+e.stub(0x08098D0C, lambda: refs.append(e.r16(e.arg(1) + 4)), value=STORE_PAD)
+FXCOPY = 0x24062800                              # fxsend.c's / fx34.c's copy of the grid's vtable: stock's tick in word 0
+e.w32(FXCOPY, 0x080AC3B5)
+OTHER = 0x24062900                               # any other view (the layer grid, EXT): a vtable of its own
+e.w32(OTHER, 0x080F1000)
+VIEWS = (("Mixer", 0x080F0F10, 0x3AC), ("FX grid", 0x080F0808, 0x34), ("FX grid (fx34.c's vtable copy)", FXCOPY, 0x34))
+
+
+def at(vt, first, row, col, extra=0):
+    view = CELL - first - row * 0x680 - col * 0x1A0 - extra
+    e.w32(view, vt)
+    return view
+
+
+for name, vt, first in VIEWS:
+    refs.clear()
+    d, lab = draw(at(vt, first, 2, 1), colour=5)
+    check(f"{name} pad cell (row 2, col 1), Amber: its idle shade and the label that reads on it, pad 0x21's store",
+          d[:1] == [("fill", cr, 34 + 4)] and set(lab) == {LABEL[0][4]} and refs == [0x21], (d, lab, refs))
+    d, _ = draw(at(vt, first, 3, 3), colour=13, selected=1)
+    check(f"...{name} selected (pad 0x33): its colour and stock's pink double frame inside the edge",
+          d[:3] == [("fill", cr, 34 + 12), ("outline", (66, 57, 61, 52), 4), ("outline", (67, 58, 59, 50), 4)]
+          and refs[-1] == 0x33, (d, refs))
+    d, _ = draw(at(vt, first, 0, 0), colour=5, status=500)
+    check(f"...{name} playing (the status padcol_frame keeps): the playing shade", d[:1] == [("fill", cr, 54 + 4)], d)
+    e.uc.mem_write(CELL + 0x189, b"\0")
+    d, _ = draw(at(vt, first, 0, 2), colour=1)
+    check(f"...{name} muted: the dark band under stock's red bar",
+          d[:3] == [("fill", cr, 34), ("fill", (65, 104, 63, 6), 2), ("fill", (65, 106, 63, 4), 12)], d)
+    e.uc.mem_write(CELL + 0x189, b"\1")
+    d, lab = draw(at(vt, first, 2, 1), colour=0, selected=1)
+    check(f"...{name} Auto: stock's pink fill and label colour", d[:1] == [("fill", cr, 4)] and set(lab) == {3}, (d, lab))
+e.uc.mem_write(CELL + 0x11B, b"\6")              # ccvis.c's cyan: a Mixer Level a controller drives (put back after the draw)
+d, lab = draw(at(0x080F0F10, 0x3AC, 1, 1), colour=5)
+check("a Mixer value in ccvis.c's cyan stays cyan on a coloured pad (its other labels take the colour's)",
+      lab.count(6) == 1 and set(lab) == {6, LABEL[0][4]}, lab)
+d, lab = draw(at(0x080F0F10, 0x3AC, 1, 1), colour=0)
+check("...and on an Auto pad", lab.count(6) == 1 and set(lab) == {6, 3}, lab)
+e.uc.mem_write(CELL + 0x11B, b"\3")
 asked.clear()
-d, lab = draw(VIEW_MIX, colour=5, selected=1)
-check("a Mixer cell is left to stock (pink fill), and no store is even asked", d[:1] == [("fill", cr, 4)] and not asked, (d, asked))
+for what, view, sel in (("the FX grid's FX 1 cell (its row 4)", at(0x080F0808, 0x34, 4, 0), 0),
+                        ("a Mixer child not on a cell's place", at(0x080F0F10, 0x3AC, 0, 0, 0x100), 0),
+                        ("any other view's cell (layer grid, EXT)", OTHER, 1)):
+    d, lab = draw(view, colour=5, selected=sel)
+    check(f"{what}: stock's fill and label, no store asked", d[:1] == [("fill", cr, 4 if sel else 1)] and set(lab) == {3}
+          and not asked, (d, lab, asked))
+
+# ---- padcol_frame: the Mixer's and the FX grid's playing shade ----
+GUIP = 0x24063000
+e.w32(0x24002E6C, GUIP)
+prog = {}
+e.stub(0x0809A96C, lambda: e.w32(e.arg(0) + 8, prog.get(e.r16(e.arg(2) + 4), -100) & 0xFFFFFFFF))
+
+
+def frame(vt, first, colour, status):
+    e.w32(GUIP + 0x2B4, at(vt, first, 1, 2))
+    values[STORE_PAD] = {} if colour is None else {P_COLOR: colour}
+    prog.clear()
+    prog[0x12] = status
+    e.uc.mem_write(CELL + 0x17C, b"\0")
+    e.call("padcol_frame")
+    return e.r8(CELL + 0x17C), e.r32(CELL + 0x190)
+
+
+for name, vt, first in VIEWS:
+    e.w32(CELL + 0x190, 0xFFFFFF9C)
+    check(f"{name} on screen: a coloured pad that starts playing takes its status and is redrawn whole",
+          frame(vt, first, 3, 250) == (1, 250))
+    check(f"...{name}: not redrawn again while it keeps playing", frame(vt, first, 3, 400) == (0, 400))
+    check(f"...{name}: redrawn when it stops", frame(vt, first, 3, -100) == (1, -100))
+    e.w32(CELL + 0x190, 0xFFFFFF9C)
+    check(f"...{name}: an Auto pad left alone", frame(vt, first, None, 250) == (0, -100))
+e.w32(GUIP + 0x2B4, VIEW_PADS)
+asked.clear()
+e.call("padcol_frame")
+check("any other screen (the Pads screen: its own tick sets the status): padcol_frame asks no store", not asked, asked)
+e.w32(0x24002E6C, 0)
+e.stub(0x08098D0C, value=STORE_PAD)
 d, _ = draw(0, colour=5)
 check("a cell with no parent is left to stock", d[:1] == [("fill", cr, 1)], d)
 d, _ = draw(VIEW_SEQ, colour=8)
@@ -256,7 +335,8 @@ check("...which loads them again", len(dma) == 4)
 reg = []
 e.stub(0x0808C0D8, lambda: reg.append(("list", e.arg(1), e.cstr(e.arg(2)), e.r32(e.uc.reg_read(UC_ARM_REG_SP)),
                                        e.cstr(e.r32(e.uc.reg_read(UC_ARM_REG_SP) + 4)),
-                                       [e.cstr(e.r32(e.arg(3) + 4 * i)) for i in range(3)])))
+                                       [e.cstr(e.r32(e.arg(3) + 4 * i))      # the first 3 names, or all of a shorter
+                                        for i in range(min(3, e.r32(e.uc.reg_read(UC_ARM_REG_SP))))])))   # list (2.6: Off / On)
 e.stub(0x0808C12C, lambda: reg.append(("num", e.arg(1), e.cstr(e.arg(3)), e.r32(e.uc.reg_read(UC_ARM_REG_SP)),
                                       e.r32(e.uc.reg_read(UC_ARM_REG_SP) + 4) & 0xFFFFFFFF, e.cstr(e.r32(e.uc.reg_read(UC_ARM_REG_SP) + 8)))))
 e.call("chop_register", 0x24001000)
@@ -292,8 +372,8 @@ check("pad defaults (every pad cell type): ChopShop off, Wavetable off and Oscil
                 (0x140, 0), (0x141, 0), (0x142, 1), (0x164, 0), (P_COLOR, 0)] + [(i, 0) for i in NAMES], added)
 added.clear()
 e.call("seq_defaults", STORE_SEQ, 0x7A, 0)
-check("sequence defaults: stock's last add (0x7a = 0), then Color Auto and an empty name",
-      added == [(0x7A, 0), (P_COLOR, 0)] + [(i, 0) for i in NAMES], added)
+check("sequence defaults: stock's last add (0x7a = 0), EUCLID off (0x195 = 0, 2.5), then Color Auto and an empty name",
+      added == [(0x7A, 0), (0x195, 0), (P_COLOR, 0)] + [(i, 0) for i in NAMES], added)
 
 # ---- names: three words of four characters ----
 NAMEBUF = 0x24062000
@@ -333,11 +413,13 @@ SITES = {0x080A444C: "padcol_fill", 0x080A4440: "padcol_fill", 0x080B47D0: "padc
          0x08094426: "seq_defaults"}
 bad = [(hex(a), n) for a, n in SITES.items() if decode_bl(img, a) != e.sym[n] & ~1]
 check("every hook in place: the two fills, the status setter, the dots, the sequence defaults", not bad, bad)
-check("a pad's store holds 110 entries: the cell create's pad entry 0x080949e4 and FUN_08093f20's own site 0x08093f26 "
+check("padcol_frame runs once a GUI frame (wt_poll_b2) and is bank 2's", 0x08100000 <= e.sym["padcol_frame"] < 0x081E0000
+      and "padcol_frame();" in open("src/wavetable_b2.c").read())
+check("a pad's store holds 118 entries (110 + a Slicer's 8 slice Direction words): the cell create's pad entry 0x080949e4 and FUN_08093f20's own site 0x08093f26 "
       "(they must stay equal; test_stores.py: none dropped); a sequence's layer stores are 96 (the entry 0x080949e8: "
       "a layer holds 15 with its colour and name)",
-      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("6e21") and img[0x080949E4 - BASE:0x080949E6 - BASE]
-      == bytes.fromhex("6e21") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
+      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7621") and img[0x080949E4 - BASE:0x080949E6 - BASE]
+      == bytes.fromhex("7621") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
 check("the Mixer's own mute fills (solo.c) are still solo's", decode_bl(img, 0x080A43E0) == e.sym["solo_mute_fill"] & ~1)
 B2LO, B2HI = 0x08100000, 0x081E0000
 check("what only bank 2 live draws or reads is bank 2's: padcol_of (padcol_draw.c), name_get / name_set (rename.c); the "

@@ -20,7 +20,10 @@ from emu import Emu
 
 IMG = "out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin"
 e = Emu(IMG, "out/cave.elf")
+e.uc.mem_map(0x38800000, 0x1000)                 # backup SRAM (the kept conversion) and its clock / write enable
+e.uc.mem_map(0x58024000, 0x1000)
 fw = open(IMG, "rb").read()
+BLK = 0x2405FF70 + 13                            # duck.c duck_state.blk
 CLOCK, OUT, TICKS = 0x24060000, 0x24061000, 0x24061100
 fails = 0
 
@@ -31,12 +34,24 @@ def check(name, ok, detail=""):
     fails += 0 if ok else 1
 
 
-state = {"groove": 0}
+state = {"groove": 0, "reads": 0, "raw": 0}
 log = []
-e.stub(0x08093E9C, lambda: e.uc.reg_write(UC_ARM_REG_R0, state["groove"] if e.arg(1) == 0x145 else 0), value=None)
+
+
+def setting():
+    state["reads"] += e.arg(1) == 0x145
+    e.uc.reg_write(UC_ARM_REG_R0, state["groove"] if e.arg(1) == 0x145 else 0)
+
+
+e.stub(0x08093E9C, setting, value=None)
+
+
+def new_block():                   # what duck_block does at the start of every audio block
+    e.uc.mem_write(BLK, b"\x80")
 
 
 def s2raw():                       # out = sample (identity), args: out, clk, lo, hi
+    state["raw"] += 1
     e.uc.mem_write(e.arg(0), struct.pack("<II", e.arg(2), e.arg(3)))
 
 
@@ -68,14 +83,18 @@ def set_swing(v):
     e.uc.mem_write(CLOCK + 0x148, struct.pack("<f", v / 100.0))
 
 
-def t2s(t):
+def t2s(t, block=True):
+    if block:
+        new_block()
     e.uc.mem_write(TICKS, struct.pack("<q", t))
     e.call("groove_t2s", OUT, CLOCK, TICKS)
     return struct.unpack("<q", bytes(e.uc.mem_read(OUT, 8)))[0]
 
 
-def s2t(s):
-    e.call("groove_s2t", OUT, CLOCK, s & 0xFFFFFFFF, (s >> 32) & 0xFFFFFFFF)
+def s2t(s, block=True, clock=CLOCK):
+    if block:
+        new_block()
+    e.call("groove_s2t", OUT, clock, s & 0xFFFFFFFF, (s >> 32) & 0xFFFFFFFF)
     return struct.unpack("<q", bytes(e.uc.mem_read(OUT, 8)))[0]
 
 
@@ -136,6 +155,88 @@ for g, name in ((1, "MPC-60/3K"), (2, "Linn/909"), (3, "SP-1200")):
           "step points (1/64, triplets) come back at most 2 ticks short and never late (stock's own swing rounds both ways "
           "too), time never runs backwards", not bad and not back and not grid,
           (bad[:3], back[:3], grid[:3]))
+
+# --- once per block (2.5): the Groove read at the block's first conversion, kept to its end
+state.update(groove=1, reads=0)
+set_swing(62)
+new_block()
+a = t2s(240, False)
+state["groove"] = 3                                # changed while the block runs: not read again
+b, c = t2s(480, False), s2t(300, False)
+reads_in_block = state["reads"]
+d = t2s(480)                                       # the next block hears it
+check("the Groove is read once per block: three conversions, one read, the whole block on MPC; the next block reads it again (SP-1200)",
+      reads_in_block == 1 and (a, b, c) == (300, 480, 240) and d == 600 and state["reads"] == 2, (reads_in_block, a, b, c, d, state["reads"]))
+for v, name in ((4, "4"), (7, "7"), (0x101, "0x101 (its low byte is 1)"), (0xFFFFFFFF, "-1")):
+    state["groove"] = v
+    log.clear()
+    got = (t2s(1234), s2t(5678))
+    check(f"Groove {name} (out of range) is Stock, as before: both calls to stock's functions", log == [("stock_t2s", CLOCK, 1234), ("stock_s2t", CLOCK, 5678, 0)] and got == (-9, -7), (log, got))
+
+# --- the last conversion kept for the rest of the block
+for g, want in ((0, -7), (1, 240)):
+    state.update(groove=g, raw=0)
+    set_swing(62)
+    e.uc.mem_write(CLOCK + 0x200 + 0x148, struct.pack("<f", 0.62))
+    log.clear()
+    new_block()
+    first = s2t(300, False)
+    again = [s2t(300, False) for _ in range(3)]
+    work = (len(log), state["raw"])
+    other = s2t(301, False)
+    back = s2t(300, False)
+    work2 = (len(log), state["raw"])
+    clk2 = s2t(300, False, clock=CLOCK + 0x200)
+    work3 = (len(log), state["raw"])
+    nxt = s2t(300)
+    work4 = (len(log), state["raw"])
+    conv = (1, 0) if g == 0 else (0, 1)            # Stock: stock's function; MPC: the raw converter
+    check(f"{'Stock' if g == 0 else 'MPC'}: the same clock and time again in a block: the kept answer, nothing converted again; "
+          "another time, another clock or a new block converts (once each)",
+          first == want and again == [want] * 3 and work == conv and back == want and work2 == tuple(3 * x for x in conv)
+          and clk2 == want and work3 == tuple(4 * x for x in conv) and nxt == want and work4 == tuple(5 * x for x in conv),
+          (first, again, work, other, back, work2, clk2, work3, nxt, work4))
+state.update(groove=1, raw=0)
+set_swing(62)
+new_block()
+x = s2t(1 << 32 | 300, False)
+y = s2t(300, False)
+check("the kept answer is keyed on the whole 64-bit time (same low word, other high word: converted)", state["raw"] == 2, (x, y, state["raw"]))
+state["groove"] = 0
+new_block()
+log.clear()
+for v in (1000, 1000):
+    s2t(v, False)
+check("bank 1 keeps the answer where seqfix.c's clock slots end (backup SRAM 0x38800818: clock, time, Swing and tempo "
+      "words, answer at + 40)",
+      e.r32(0x38800818) & 0xFFFFFFFF == CLOCK and e.r32(0x3880081C) == 1000 and e.r32(0x38800820) == 0
+      and e.r32(0x38800824) & 0xFFFFFFFF == e.r32(CLOCK + 0x148) & 0xFFFFFFFF
+      and [e.r32(0x38800828 + 4 * k) & 0xFFFFFFFF for k in range(5)] == [e.r32(CLOCK + 8 + 4 * k) & 0xFFFFFFFF for k in range(5)]
+      and struct.unpack("<q", bytes(e.uc.mem_read(0x38800818 + 40, 8)))[0] == -7 and len(log) == 1, len(log))
+
+# --- the kept answer is keyed on the clock words it reads: inside one audio block Note Repeat converts before the engine
+# handles its messages, which rewrite the Swing (+0x148) and the tempo base (+8 .. +0x1b); the sequencer then converts the
+# same time again and must get the new answer (2.4 recomputes; test_seqrpt.py runs the real case)
+for g in (0, 1):
+    for off, name in [(0x148, "Swing (+0x148)")] + [(8 + 4 * k, f"tempo word +{8 + 4 * k:#x}") for k in range(5)]:
+        state.update(groove=g, raw=0)
+        set_swing(62)
+        e.uc.mem_write(CLOCK + 8, bytes(20))
+        log.clear()
+        new_block()
+        s2t(300, False)
+        old = bytes(e.uc.mem_read(CLOCK + off, 4))
+        e.uc.mem_write(CLOCK + off, struct.pack("<I", struct.unpack("<I", old)[0] ^ 0x00010001))
+        s2t(300, False)
+        work = len(log) + state["raw"]
+        s2t(300, False)
+        work2 = len(log) + state["raw"]
+        e.uc.mem_write(CLOCK + off, old)
+        check(f"{'Stock' if g == 0 else 'MPC'}: {name} changed between two conversions of the same time in a block: "
+              "converted again, then kept", work == 2 and work2 == 2, (work, work2))
+state.update(groove=1, raw=0)
+set_swing(62)
+e.uc.mem_write(CLOCK + 8, bytes(20))
 
 # --- the hooks and the registration in the image
 def bl_target(at):

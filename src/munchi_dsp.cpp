@@ -47,6 +47,8 @@ struct Munchi {
     long pulses;
     int last_wand, last_random, last_feedback, last_freeze, last_duck;
     float clock_mul;
+    float spread_to;            /* 2.6: Width's spread, where MUNCHI_SPREAD glides to (munchi_run) */
+    int spread_on;              /* 0 on a fresh start: the first block takes it at once, as before */
     float wl[MAXN], wr[MAXN];
 };
 
@@ -124,7 +126,11 @@ static void controls(Munchi *m, const void *store)
     unsigned clock = (unsigned)fw_setting(store, P_CLOCK), width = (unsigned)fw_setting(store, P_WIDTH);
     int duck = fw_setting(store, P_DUCK);
     m->clock_mul = clock_mul[clock < 3 ? clock : 0];
-    MUNCHI_SPREAD = width_mul[width < 4 ? width : 0];
+    m->spread_to = width_mul[width < 4 ? width : 0];
+    if (!m->spread_on) {
+        MUNCHI_SPREAD = m->spread_to;
+        m->spread_on = 1;
+    }
     if (wand != m->last_wand)
         set_main(m, daisysp::fclamp(wand * .001f, 0.f, 1.f));
     if (random != m->last_random)
@@ -213,8 +219,19 @@ void munchi_run(void *state, const void *store, float bpm, const float *il, cons
     Munchi *m = (Munchi *)state;
     controls(m, store);
     run_clock(m, bpm, n);
-    for (int i = 0; i < n; i++)
-        process48(m, il[i], ir[i], &m->wl[i], &m->wr[i]);
+    if (MUNCHI_SPREAD != m->spread_to) {
+        /* 2.6: a Width change moved both read heads at once (up to 3,840 samples: a click on the repeats); now the
+           spread glides there as the delay time does (granularDelay.h's fonepole, .001 a sample), then sits on it */
+        const float to = m->spread_to;
+        for (int i = 0; i < n; i++) {
+            float sp = MUNCHI_SPREAD;
+            fonepole(sp, to, .001f);
+            MUNCHI_SPREAD = __builtin_fabsf(sp - to) < 1e-4f ? to : sp;
+            process48(m, il[i], ir[i], &m->wl[i], &m->wr[i]);
+        }
+    } else
+        for (int i = 0; i < n; i++)
+            process48(m, il[i], ir[i], &m->wl[i], &m->wr[i]);
     *wl = m->wl;
     *wr = m->wr;
 }

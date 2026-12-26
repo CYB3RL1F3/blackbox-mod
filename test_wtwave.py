@@ -32,7 +32,9 @@ drawn by the real chain, name and Position only until it is whole); a project lo
 under way (nothing read); Position 0 / 0.1 / 99.9 / 100 %; a table overwritten under the draw (only our colours, only
 inside the widget); the bank-2 lookup of the CYBERBOX block against bank 1's on the same memory, and its constants
 against master.c / j3.h; the faint frames on every theme (src/theme_palettes.inc: palette 17 against 8, and 16 for
-comparison); bank 2 not live: no swap; no cave code run from the widget's draw; the cost of a pass.
+comparison); bank 2 not live: no swap; no cave code run from the widget's draw; the cost of a pass; the frames kept
+in J3 (2.5): warm = cold at every Position and after a Wave turn, a table peaking in its last frame (7) drawn as with
+nothing kept, a layer missing mid-fill keeps nothing.
 THE OSCILLATOR (P_OSC; its settings through wt_voice.c wt_pad_osc, its points from osc_dsp.c osc_shape_points): for
 Saw, Square at Width 5 / 25 / 50 / 95, Triangle, Sine, Noise, Saw + Sync 2.5x, Sine + FM 50 % at Ratio 2 and 3.5:
 pad_shape_points' 320 points are the ARM osc_shape_cycle's x 32767 (rounded); the plot band pixel for pixel a reference
@@ -52,7 +54,7 @@ import sys
 
 import numpy as np
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
-from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0
+from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1
 
 from emu import BASE, STACK, Emu
 
@@ -644,7 +646,7 @@ def both():
     return one, e.uc.reg_read(UC_ARM_REG_R0)
 
 
-J3_BYTES = 0x4010                                    # src/j3.h: the J3 block (0x7e0 before the Oscillator's voice slots, 0x9f0
+J3_BYTES = 0x5710                                    # src/j3.h: the J3 block (0x5700 before the title bar readout's peaks; 0x4670 before the Waveform screen's kept layers; 0x4650 before the title bar readout; 0x4210 before the SEQ source and MOD page rows; 0x4010 before the MOD sequences' 0x200; (0x7e0 before the Oscillator's voice slots, 0x9f0
                                                      # before the empty pad screen's buttons, 0xb30 before the FX sends',
                                                      # 0xc80 before FX3 / FX4, 0x3e80 before FX3 / FX4's send modulation)
 cases = {"as booted": lambda: None,
@@ -704,8 +706,26 @@ r.e.uc.hook_del(h)
 r.e.uc.ctl_flush_tb()
 CAVE_LO, CAVE_HI = 0x080F1E78, 0x08100000
 dead = ((0x08095328, 0x08095328 + 0x5E8), (0x08096754, 0x08096754 + 0x380))
-check("wtwave_draw runs no cave (or DEAD1 / DEAD2) instruction: bank 2 and stock only",
-      ran and not [a for a in ran if CAVE_LO <= a < CAVE_HI or any(lo <= a < hi for lo, hi in dead)])
+
+
+def fill_hook(rr):
+    """the cave instructions of stock's rect fill hook (dfill.c: bl @0x0808f95e -> rename_thunk.S's dispatcher ->
+    b2_live), one call on the same surface: the only cave code a stock fill under wtwave_draw may run"""
+    got = {}
+    hh = rr.e.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, _: got.__setitem__(a, 1), begin=CAVE_LO, end=CAVE_HI - 1)
+    rr.e.uc.ctl_flush_tb()
+    rr.e.uc.mem_write(SURF + 0x40, struct.pack("<6H", 0, 0, 2, 2, 0, 0))
+    if "dfill" in rr.e.sym:
+        rr.e.call(rr.e.sym["dfill"], 0x24001FAC, 0, SURF + 0x40, SURF, count=5_000_000)
+    rr.e.uc.hook_del(hh)
+    rr.e.uc.ctl_flush_tb()
+    return set(got)
+
+
+hook_cave = fill_hook(r)
+check("wtwave_draw runs no cave (or DEAD1 / DEAD2) instruction but the stock fills' hook (dfill.c): bank 2 and stock "
+      "only", ran and not [a for a in ran if (CAVE_LO <= a < CAVE_HI and a not in hook_cave) or
+                           any(lo <= a < hi for lo, hi in dead)])
 c_ours, c_stock, c_smp = cost(r, 0, 1), cost(cl, 0, 1), cost(smp_clean, 0, 1)
 info(f"instructions, partial pass of the whole view: Wavetable pad {c_ours}, stock's empty pad {c_stock} (+{c_ours - c_stock}), "
      f"stock's sample pad {c_smp}")
@@ -790,6 +810,11 @@ def ref_band_osc(rig, pts):
     return plot(bytes(buf))
 
 
+def bl_line(rig):
+    """the bottom-left knob's line (wtknob.c: "Wave: <table>" / "Shape: <shape>")"""
+    return bytes(rig.e.uc.mem_read(VIEW + 0x950 + 0xF4 + 0x31, 0x20)).split(b"\0")[0].decode()
+
+
 def ref_name(rig, name):
     """where wtwave.c puts the name: stock's 6 x 8 font (its pointer at 0x240000d0) doubled, centred, its lower left 21
     px under the widget's top -> (its pixels as (x, PNG row), its box x0, x1, row0, row1)"""
@@ -850,12 +875,13 @@ for label, rows in OSC_SETS:
     drawn = {(x, y) for y in range(y0, y1) for x in range(x0, x1) if part_o[y * W + x] == 15}
     pl = plot(part_o)
     ok = (got == 2 and pts == ref, full_o == cfull_o, part_o[:WIDGET_ROW0 * W] == cpart_o[:WIDGET_ROW0 * W],
-          pl == ref_band_osc(ro, ref), 17 not in pl and pl.count(7) > 400, drawn == px, 7 not in pos_area(part_o),
+          pl == ref_band_osc(ro, ref), 17 not in pl and pl.count(7) > 400,
+          bool(px - drawn) and bl_line(ro) == "Shape: " + name, 7 not in pos_area(part_o),
           set(widget(part_o)) <= {0, 3, 7, 8, 14, 15})
     check(f"Oscillator {label}: pad_shape_points gives the reference's 320 points (the ARM osc_shape_cycle x 32767); the "
           f"full pass and everything outside the widget stock's; the plot band pixel for pixel the reference picture (the "
-          f"one cycle, 2 px in 7, no waterfall: {pl.count(7)} px of 7, none of 17); the name {name!r} in 15, pixel for "
-          f"pixel stock's font doubled and centred; no Position", all(ok), ok)
+          f"one cycle, 2 px in 7, no waterfall: {pl.count(7)} px of 7, none of 17); the name {name!r} on the bottom-left "
+          f"knob's line, not drawn again over the plot (the top knobs are Width / Sub, wtknob.c); no Position", all(ok), ok)
 check("the reference's picture of every setting differs from every other's (the plot follows the settings)",
       len({plot(osc_wave[k][1]) for k, _ in OSC_SETS}) == len(OSC_SETS))
 
@@ -875,7 +901,8 @@ rs_.settle(3)
 re_.settle(3)
 ps_, pe_ = rs_.passes()[1], re_.passes()[1]
 check("an Oscillator pad with a sample on it (stock would draw the file's waveform there) draws the same widget as an "
-      "empty one: the Triangle, its name, no Position", widget(ps_) == widget(pe_) and widget(pe_) == widget(osc_wave["Triangle"][1]))
+      "empty one: the Triangle (its plot as at Sub 0: the top-right knob's line shows the Sub), no Position",
+      widget(ps_) == widget(pe_) and plot(pe_) == plot(osc_wave["Triangle"][1]))
 
 # live turns: Shape / Width / Sync / FM / FM Ratio change the next frame; Sub / Detune / Decay change nothing on it
 for pid, v in OSC_ROWS.items():
@@ -933,8 +960,10 @@ ro.e.uc.mem_write(DC, struct.pack("<BBHII", 0, 1, 0, SURF, 0))
 ro.e.call(sym["wtwave_draw"], WAVE, DC, count=50_000_000)
 ro.e.uc.hook_del(h)
 ro.e.uc.ctl_flush_tb()
-check("on an Oscillator pad wtwave_draw runs no cave (or DEAD1 / DEAD2) instruction",
-      ran and not [a for a in ran if CAVE_LO <= a < CAVE_HI or any(lo <= a < hi for lo, hi in dead)])
+hook_cave = fill_hook(ro)
+check("on an Oscillator pad wtwave_draw runs no cave (or DEAD1 / DEAD2) instruction but the stock fills' hook",
+      ran and not [a for a in ran if (CAVE_LO <= a < CAVE_HI and a not in hook_cave) or
+                   any(lo <= a < hi for lo, hi in dead)])
 
 # Noise holds still on the screen: frames with the audio block count, DWT CYCCNT and SysTick moved draw the same widget,
 # the one drawn for Noise above (a fixed seed: nothing that moves feeds it)
@@ -978,6 +1007,137 @@ def png(path, frames, pal=pal_stock, scale=3):
                            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
     info(path)
 
+
+# ---- 13. the layers kept (src/wtwave.c struct wview, J3 + J3_WVIEW): a warm frame works out only the cycle at the
+#          Position; its pixels are the ones a frame with nothing kept draws, at every Position and after a Wave turn ----
+J3_WVIEW = 0x4680                                    # src/j3.h: after the title bar readout (J3_MON + 0x30; 0x20 before its peaks)
+check("j3.h: J3_WVIEW right after J3_MON's 0x30, J3_WVIEW_BYTES 0x1090 (8 frames x 264 points, the key and the peak)",
+      "#define J3_WVIEW (J3_MON + J3_MON_BYTES)" in open("src/j3.h").read()
+      and "#define J3_WVIEW_BYTES 0x1090u" in open("src/j3.h").read())
+rk = Rig(wt(3, 250))
+rk.settle()
+forget = lambda: rk.e.w32(J3 + J3_WVIEW, 0)
+def calls(fn):
+    return code_hits(rk, ["pad_shape_points"], fn)["pad_shape_points"]
+forget()
+n_cold = calls(lambda: rk.draw(0, 1))
+key = rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+n_warm = calls(lambda: rk.draw(0, 1))
+check(f"a cold partial pass keeps the 8 frames (key {key:#x} = Strings' table 3 << 16 | 8 << 12 | 264 points) with 11 "
+      f"pad_shape_points calls ({n_cold}; 20 with nothing kept), a warm one makes 3 ({n_warm}: the draw's test, the info, "
+      f"the cycle at the Position)", key == (3 << 16 | 8 << 12 | 264) and n_cold == 11 and n_warm == 3, (n_cold, n_warm))
+same = []
+for pm in (0, 1, 250, 500, 571, 999, 1000):
+    rk.set(P_WT_POS, pm)
+    warm = rk.draw(0, 1)
+    forget()
+    cold = rk.draw(0, 1)
+    same.append(warm == cold and rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF == key)
+check(f"Position 0 / 0.1 / 25 / 50 / 57.1 / 99.9 / 100 %: the warm partial pass byte for byte the cold one {same}", all(same))
+rk.set(P_WT, 20)
+rk.settle()
+warm20 = rk.draw(0, 1)
+k20 = rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+forget()
+check(f"a Wave turn (Dream, table 20, drawn by the chain) keeps the new table's frames (key {k20:#x}); the picture the "
+      "cold one's", k20 == (20 << 16 | 8 << 12 | 264) and warm20 == rk.draw(0, 1))
+rk.set(P_WT, 3)
+rk.settle()
+check("back to Strings: the frames kept again for it, the picture the cold one's",
+      rk.draw(0, 1) == (forget() or rk.draw(0, 1)) and rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF == key)
+rk.e.w32(J3 + J3_WVIEW, key)
+rk.e.uc.mem_write(J3 + J3_WVIEW + 8, b"\x7f" * 64)
+check("(the test sees the kept points: the same key over altered points draws something else)",
+      rk.draw(0, 1) != (forget() or rk.draw(0, 1)))
+PSZ = next(int(l.split()[1], 16) for l in subprocess.run(["arm-none-eabi-nm", "-S", "out/cave.elf"], capture_output=True,
+            text=True, check=True).stdout.splitlines() if l.endswith(" wtwave_paint"))
+PAINT = (sym["wtwave_paint"] & ~1, (sym["wtwave_paint"] & ~1) + PSZ)   # calls from the widget's paint only
+# a layer not SHAPE_OK in the middle of a cold pass (the disk task took the table back between the info call and a
+# layer's): nothing kept, the picture the one drawn with nothing kept, never stale points under a valid key
+WAIT1 = {"armed": False, "hit": 0}
+def psp_wait(uc, a, sz, _):
+    if WAIT1["armed"] and uc.reg_read(UC_ARM_REG_R1) == 3:
+        WAIT1["armed"], WAIT1["hit"] = False, WAIT1["hit"] + 1
+        uc.reg_write(UC_ARM_REG_R0, 1)                               # SHAPE_WAIT
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+hw = rk.e.uc.hook_add(UC_HOOK_CODE, psp_wait, begin=sym["pad_shape_points"] & ~1, end=sym["pad_shape_points"] & ~1)
+rk.e.uc.ctl_flush_tb()
+rk.set(P_WT_POS, 333)
+forget()
+rk.e.uc.mem_write(J3 + J3_WVIEW + 8, b"\x7f" * (8 * 264 * 2))   # every kept point
+WAIT1["armed"] = True
+torn = rk.draw(0, 1)
+k_torn = rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+rk.e.uc.hook_del(hw)
+rk.e.uc.ctl_flush_tb()
+forget()
+check(f"layer 3 not there in a cold pass: nothing kept (key {k_torn:#x}), the picture the one with nothing kept; the "
+      "next pass keeps the frames", WAIT1["hit"] == 1 and k_torn == 0 and torn == rk.draw(0, 1)
+      and rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF == key, (WAIT1["hit"], hex(k_torn)))
+# the same with a table kept: Strings kept (warm), then Dream (table 20) whose layer 3 is never there for the widget's
+# paint (its layers 1..2 written over Strings' points), then back to Strings: the old key must not survive the torn
+# fill, or Strings would be drawn from Dream's points
+check("(Strings kept before the torn fill)", rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF == key)
+WAIT2 = {"on": False, "hit": 0}
+def psp_wait2(uc, a, sz, _):
+    if WAIT2["on"] and uc.reg_read(UC_ARM_REG_R1) == 3 and PAINT[0] <= uc.reg_read(UC_ARM_REG_LR) & ~1 < PAINT[1]:
+        WAIT2["hit"] += 1
+        uc.reg_write(UC_ARM_REG_R0, 1)                               # SHAPE_WAIT
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+hw2 = rk.e.uc.hook_add(UC_HOOK_CODE, psp_wait2, begin=sym["pad_shape_points"] & ~1, end=sym["pad_shape_points"] & ~1)
+rk.e.uc.ctl_flush_tb()
+WAIT2["on"] = True
+rk.set(P_WT, 20)
+rk.settle()
+rk.draw(0, 1)
+k_t20 = rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+WAIT2["on"] = False
+rk.set(P_WT, 3)
+rk.settle()
+back3 = rk.draw(0, 1)
+k_b3 = rk.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+rk.e.uc.hook_del(hw2)
+rk.e.uc.ctl_flush_tb()
+forget()
+check(f"Strings kept, then a Dream pass torn at layer 3: nothing kept (key {k_t20:#x}); back to Strings the picture the "
+      f"one with nothing kept and Strings kept again (key {k_b3:#x})",
+      WAIT2["hit"] >= 1 and k_t20 == 0 and back3 == rk.draw(0, 1) and k_b3 == key, (WAIT2["hit"], hex(k_t20), hex(k_b3)))
+
+# a table whose largest point is in its LAST frame (table 7: frame 8 peaks at 29548, the others up to 8820; Strings
+# and Dream peak in earlier frames): the kept peak must take every frame in. Away from Position 100 % (where the cycle
+# drawn is the last frame itself and would hide a peak left short)
+# drawn three ways: cold (fills what is kept, then draws from it), warm, and with nothing kept at all (the J3 block not
+# found by the widget's paint: the plain path, every layer asked for) - the reference, as the build without the cache
+# and tables 4 and 10: their largest |point| is NEGATIVE (4: +19,140 / -21,580; 10: +15,811 / -21,209): a peak that
+# counted only the positive points would scale the plot differently
+def peak_three_ways(t, pk_want, what):
+    rt = Rig(wt(t, 0))
+    rt.settle()
+    NOJ = {"on": False}
+    def no_j3(uc, a, sz, _):
+        if NOJ["on"] and PAINT[0] <= uc.reg_read(UC_ARM_REG_LR) & ~1 < PAINT[1]:
+            uc.reg_write(UC_ARM_REG_R0, 0)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+    rt.e.uc.hook_add(UC_HOOK_CODE, no_j3, begin=sym["j3_block_b2"] & ~1, end=sym["j3_block_b2"] & ~1)
+    rt.e.uc.ctl_flush_tb()
+    same_t = []
+    for pm in (0, 333, 500):
+        rt.set(P_WT_POS, pm)
+        NOJ["on"] = True
+        plain = rt.draw(0, 1)
+        NOJ["on"] = False
+        rt.e.w32(J3 + J3_WVIEW, 0)
+        cold = rt.draw(0, 1)
+        kt = rt.e.r32(J3 + J3_WVIEW) & 0xFFFFFFFF
+        warm = rt.draw(0, 1)
+        same_t.append(warm == cold == plain and kt == (t << 16 | 8 << 12 | 264))
+    pk = rt.e.r32(J3 + J3_WVIEW + 4)
+    check(f"table {t} ({what}): the cold and the warm partial pass byte for byte the one with nothing kept, at Position "
+          f"0 / 33.3 / 50 % {same_t}; the kept peak {pk} (want {pk_want})", all(same_t) and pk == pk_want, (same_t, pk))
+    del rt
+peak_three_ways(7, 29548, "its largest point in the last frame")
+peak_three_ways(4, 21580, "its largest |point| negative")
+peak_three_ways(10, 21209, "its largest |point| negative, the largest positive one 15,811")
 
 png("out/wtwave-strings25.png", [(full25, part25)])
 png("out/wtwave-dream60.png", [(fulld, partd)])

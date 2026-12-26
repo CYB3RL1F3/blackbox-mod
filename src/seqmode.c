@@ -14,6 +14,9 @@
  *    UNDO buffer, the cell is cleared) - and switching to PADS once more brings THOSE back.
  *  - Anything else that fills the UNDO buffer (REC, CLEAR, another cell's switch) makes it no longer match: stock.
  *  - A preset load or new preset forgets it (the buffer is not reset by a load): stock.
+ * MOD (mode 3, CYBERBOX) is a class of its own: PADS, KEYS / MIDI and MOD (stepmod.h STEPMOD_CLASS). A switch that
+ * changes the class clears and backs up as above (FUN_0809fa50's own test is patched to compare classes,
+ * patches/seqfix.py), so KEYS -> MOD -> KEYS brings the notes back and MOD values never play as notes or the reverse.
  * Only the notes are restored; the cell's settings (Step Len, Play Pad, ...) stay as they are. The restore is a
  * copy, the buffer keeps its contents, so the Sequence Grid's UNDO still does what it did.
  *
@@ -23,6 +26,7 @@
  * and the five calls to FUN_0809acec (stops every cell; only the preset load / new paths call it) -> seqmode_forget.
  */
 #include <stdint.h>
+#include "stepmod.h"
 
 #define FN(addr) ((addr) | 1u)
 
@@ -51,7 +55,7 @@ typedef void (*app_fn)(uint8_t *app);
 #define LAYER_SIZE     0x2c
 #define LAYER_LIST     0x18
 #define LAYERS         4
-#define PARAM_MODE     0xb7                               /* 0 PADS, 1 KEYS, 2 MIDI */
+#define PARAM_MODE     0xb7                               /* 0 PADS, 1 KEYS, 2 MIDI, 3 MOD (stepmod.h) */
 #define REF_ID         4
 
 void bkp_enable(void);
@@ -86,7 +90,7 @@ void seqmode_cross(uint8_t *app, const uint8_t *ref, uint32_t mode)
     uint8_t *undo = app + APP_UNDO;
     S->restore = 0;
     if (S->tag == (MAGIC | id) && *(const uint16_t *)(app + APP_UNDO_ID) == id
-        && (fw_cell_param(undo, PARAM_MODE) == 0) == (mode == 0) && !has_notes(cell) && has_notes(undo)) {
+        && STEPMOD_CLASS(fw_cell_param(undo, PARAM_MODE)) == STEPMOD_CLASS(mode) && !has_notes(cell) && has_notes(undo)) {
         S->undo = undo;
         S->restore = cell;                                /* keep the buffer as it is: it is what comes back */
         return;

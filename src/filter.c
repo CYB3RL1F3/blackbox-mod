@@ -325,26 +325,33 @@ typedef void (*kernel_fn)(float rate, const float *src, int n_src, int pos, int 
 #define fw_kernel_normal ((kernel_fn)FN(0x080619d0))
 #define fw_kernel_hq ((kernel_fn)FN(0x08061a64))
 
-/* Replace the kernel calls in FUN_08055f0c: Normal @0x0805619a / 0x080561be / 0x080561d4, HighQ @0x08056010 /
-   0x08056098 / 0x080560bc. */
-void read_normal(float rate, const float *src, int n_src, int pos, int *newpos, float *frac, float *dst, int n)
+/*
+ * Replace the kernel calls in FUN_08055f0c: Normal @0x0805619a / 0x080561be / 0x080561d4, HighQ @0x08056010 /
+ * 0x08056098 / 0x080560bc. A machine Fidelity: its reader. Otherwise the kernel stock picked (pad + 0x578, which
+ * the reader has just tested), except for a stereo voice with bank 2 live: its left call (@0x0805619a / 0x08056098,
+ * the only one whose fraction sits 0x34 above its stack arguments) resamples both channels in one pass, pair_read
+ * (pitch_dsp.c), and hands the position back inverted; the right call that follows only puts it back.
+ */
+void pair_read(float rate, const float *src, int pos, int *newpos, float **frame);
+void read_kernel(float rate, const float *src, int n_src, int pos, int *newpos, float *frac, float *dst, int n)
 {
-    uint8_t *mem;
-    const struct machine *m = pad_machine(PARK->pad, &mem);
-    if (m)
-        filt_read(m, mem, rate, src, n_src, pos, newpos, frac, dst, n);
-    else
-        fw_kernel_normal(rate, src, n_src, pos, newpos, frac, dst, n);
-}
-
-void read_hq(float rate, const float *src, int n_src, int pos, int *newpos, float *frac, float *dst, int n)
-{
-    uint8_t *mem;
-    const struct machine *m = pad_machine(PARK->pad, &mem);
-    if (m)
-        filt_read(m, mem, rate, src, n_src, pos, newpos, frac, dst, n);
-    else
-        fw_kernel_hq(rate, src, n_src, pos, newpos, frac, dst, n);
+    if (*newpos < 0) {
+        *newpos = ~*newpos;
+        return;
+    }
+    if (b2_live()) {
+        uint8_t *mem = master_block();
+        const struct machine *m = filt_machine(PARK->pad, mem);
+        if (m) {
+            filt_read(m, mem, rate, src, n_src, pos, newpos, frac, dst, n);
+            return;
+        }
+        if ((uintptr_t)frac - (uintptr_t)&frac == 0x34) {
+            pair_read(rate, src, pos, newpos, &frac);
+            return;
+        }
+    }
+    (*(const int32_t *)(PARK->pad + 0x578) ? fw_kernel_hq : fw_kernel_normal)(rate, src, n_src, pos, newpos, frac, dst, n);
 }
 
 /*

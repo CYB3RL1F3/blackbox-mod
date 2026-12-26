@@ -100,6 +100,7 @@ static const char *const mfx_names_none[MFX_COUNT] = {"Off", "---", "---", "---"
    Ids: 0x1c8..0x1cf, then 0x143, 0x146, 0x147 (0x13c..0x17b: no stock registration, nothing compares against
    these). NOT 0x1b9..0x1be: the insert's knobs are P_INS_RATE + k there (test_param_ids.py). */
 #include "tapescam.h"
+#include "monitor.h"
 #define P_TS_INPUT  0x1c8
 #define P_TS_DRIVE  0x1c9
 #define P_TS_COLOR  0x1ca
@@ -138,7 +139,7 @@ int b2_live(void);               /* cpu.c: is bank 2, where prism_block lives, t
 #define PRISM_MEM   (*(volatile uint32_t *)0x38800f70u)
 #define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
 #define PRISM_KEY   0x5052534du
-#define EXTRA_BYTES 0x3e110u      /* behind Prism's: (+ 0x10 at 0x3e100: stretch.c's pointer word, STR_PTR_OFFSET) lfo.c's state (0x1000), usbdev.c's audio ring (0x6000), filter.c's S950 bank (0x4000), insert.c's bank (0x22000), comp.c's clipper (0x100), the EQ screen's RTA (0x10000, rta.h), the filter's switch crossfade (0x1000, filter.h) */
+#define EXTRA_BYTES 0x3e110u      /* behind Prism's: (+ 0x10 at 0x3e100: stretch.c's pointer word, STR_PTR_OFFSET) lfo.c's state (0x1000), usbdev.c's audio ring (0x6000), filter.c's S950 bank (0x4000), insert.c's bank (0x22000), comp.c's clipper (0x100; the delay's High Cut state in its tail, hicut.h), the EQ screen's RTA (0x10000, rta.h), the filter's switch crossfade (0x1000, filter.h) */
 
 /* which master page the knob screen shows, and whether it is showing one (backup SRAM, next to munchi's words) */
 struct master_ui {
@@ -228,7 +229,8 @@ void master_defaults(void *store)
     fw_store_add(store, P_HICUT, 350);
     fw_store_add(store, P_LOCUT, 100);
     /* Prism as it first comes up: a little Sweet and a little Cassette; Doubler and Tape picked but at 0 */
-    static const uint16_t pr_fx[4] = {1, 0, 1, 2}, pr_amt[4] = {300, 0, 0, 250};
+    static const uint8_t pr_fx[4] = {1, 0, 1, 2};   /* bytes since 2.6 (room in bank 1 for Monitoring's default) */
+    static const uint16_t pr_amt[4] = {300, 0, 0, 250};
     for (int b = 0; b < 4; b++) {
         fw_store_add(store, P_PR_FX + b, pr_fx[b]);
         fw_store_add(store, P_PR_AMT + b, pr_amt[b]);
@@ -240,10 +242,11 @@ void master_defaults(void *store)
     /* TAPESCAM: its author's defaults exactly (Input 70 %, Tone 50 %, Output 100 %, Widen On, the rest 0 / Off / New / High).
        Measured (test_tapescam.py): a 1 kHz tone comes out at about unity, so switching it on does not jump the level;
        lows under ~150 Hz and highs over ~6 kHz are cut by its gain stage on purpose */
-    static const uint16_t ts_id[11] = {P_TS_INPUT, P_TS_DRIVE, P_TS_COLOR, P_TS_WOBBLE, P_TS_NOISE, P_TS_TONE,
-                                       P_TS_OUTPUT, P_TS_COMP, P_TS_AGE, P_TS_SPEED, P_TS_WIDEN};
-    static const uint16_t ts_def[11] = {700, 0, 0, 0, 0, 500, 1000, 0, 0, 0, 1};
-    for (int k = 0; k < 11; k++)
+    static const uint16_t ts_id[12] = {P_TS_INPUT, P_TS_DRIVE, P_TS_COLOR, P_TS_WOBBLE, P_TS_NOISE, P_TS_TONE,
+                                       P_TS_OUTPUT, P_TS_COMP, P_TS_AGE, P_TS_SPEED, P_TS_WIDEN,
+                                       P_MON};   /* and, after TAPESCAM's, Tools' Monitoring (monitor.h, 2.6) */
+    static const uint16_t ts_def[12] = {700, 0, 0, 0, 0, 500, 1000, 0, 0, 0, 1, MON_DEFAULT};
+    for (int k = 0; k < 12; k++)
         fw_store_add(store, ts_id[k], ts_def[k]);
 }
 

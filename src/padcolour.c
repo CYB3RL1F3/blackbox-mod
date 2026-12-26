@@ -66,16 +66,19 @@ void padcol_defaults(void *store)
 void seq_defaults(void *store, int param, int value)
 {
     fw_store_add(store, param, value);
+    fw_store_add(store, 0x195, 0);                  /* EUCLID (euclid.c): 0 = not, 1 / 2 = with / without guide circles */
     padcol_defaults(store);
 }
 
 /* ---- the hooks: the drawing is in bank 2 (padcol_draw.c), reached with bank 2 live; stock's call otherwise ---- */
 
 /* the shared pad-cell draw's idle and selected fills (bl FUN_0808ea22 @0x080a444c colour 1, @0x080a4440 colour 4). Only
-   a Pads or Sequence Grid cell can take a colour: its view (cell + 0x2c, the rect being cell + 4) is 0x080f0e50 or
-   0x080f0e90. Every other view's cell (Mixer, FX grid, layer grid, EXT) goes to stock's fill before b2_live is even
-   asked: 8 instructions a cell, where b2_live, padcol_fill_b2 and owner() took 36 (no bank 2) to 57. In assembly
-   because C kept the three arguments across b2_live on that path too (17 instructions, 20 bytes more). */
+   a Pads, Sequence Grid, Mixer or FX grid cell can take a colour: its view (cell + 0x2c, the rect being cell + 4) has
+   vtable 0x080f0e50, 0x080f0e90 or 0x080f0f10, or the FX grid's tick 0x080ac3b5 in its vtable's word 0 (stock's table
+   0x080f0808 or fxsend.c's / fx34.c's copy of it). Every other view's cell (layer grid, EXT) goes to stock's fill before
+   b2_live is even asked: 14 instructions a cell (8 before the Mixer and the FX grid took colours), where b2_live,
+   padcol_fill_b2 and owner() took 36 (no bank 2) to 57. In assembly because C kept the three arguments across b2_live
+   on that path too (17 instructions, 20 bytes more). */
 __attribute__((naked)) void padcol_fill(const int32_t *rect, int colour, void *canvas)
 {
     (void)rect, (void)colour, (void)canvas;
@@ -84,10 +87,16 @@ __attribute__((naked)) void padcol_fill(const int32_t *rect, int colour, void *c
         "cbz     r3, 1f\n"
         "ldr     r3, [r3]\n"                   /* its vtable, less Pads' ... */
         "ldr     ip, =0xf7f0f1b0\n"
-        "add     r3, ip\n"
-        "bics    r3, r3, #0x40\n"              /* ... 0 or the Sequence Grid's 0x40 */
+        "add     ip, r3\n"
+        "cmp     ip, #0xc0\n"                  /* ... the Mixer's 0xc0 */
+        "beq     2f\n"
+        "bics    ip, ip, #0x40\n"              /* ... 0 or the Sequence Grid's 0x40 */
+        "beq     2f\n"
+        "ldr     r3, [r3]\n"                   /* its word 0: the FX grid's tick */
+        "ldr     ip, =0x080ac3b5\n"
+        "cmp     r3, ip\n"
         "bne     1f\n"
-        "push    {r0, r1, r2, lr}\n"
+        "2: push {r0, r1, r2, lr}\n"
         "bl      b2_live\n"
         "mov     r3, r0\n"
         "pop     {r0, r1, r2, lr}\n"

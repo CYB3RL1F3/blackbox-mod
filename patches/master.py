@@ -50,6 +50,12 @@ PATCHES = [
     (0x0806889C, bytes.fromhex("94f88c3b"), bl(0x0806889C, sym["insert_run_b"])),
     # INFO on a pad parameter screen: on the Insert row, open its knob page (replaces ldrb.w r3, [r3, #0xcc6])
     (0x080A2FD6, bytes.fromhex("93f8c63c"), bl(0x080A2FD6, sym["insert_info_thunk"])),
+    # the app's set posting a value to the engine (FUN_0809fa50's shared post): bank 2 also brings the pad's insert /
+    # LFO 2-3 / Stretch entry up to date, so the edit is heard in the next block (src/insedit.c, insert_thunk.S)
+    hook(0x0809FBE2, 0x0804C59C, "ins_post"),
+    # ... and app message 0x44's post of a pad's mute (MUTE, the Mixer's Mute view, Solo): the pad's live input follows
+    # the mute in the next block (insedit.c mute: this call site only, by its return address)
+    hook(0x080A1D5E, 0x0804C59C, "ins_post"),
     # Tools Main page: Master FX takes Comp Thresh's row (Thresh is on the Compressor knob page now)
     # ... and sits ABOVE Compressor, the order the audio runs in: Master FX, Compressor (its page has the clipper)
     (0x080EED1A, struct.pack("<2H", 0xB4, 0x1D0), struct.pack("<2H", 0x1DB, 0xB4)),
@@ -78,6 +84,9 @@ PATCHES = [
     hook(0x080C145C, 0x080BFEEC, "pf_refresh"),                 # 0x66: the fold list rebuilt right after
     hook(0x080C17BA, 0x080BBBC4, "pf_pitch"),                   # BR: scale steps, re-centred detents
     hook(0x080C08B8, 0x080BD5B8, "pf_menu_add"),                # EDIT: + Fold Notes, Fold Scale (5 per column)
+    # Piano roll grid lines (stepmod.c roll_line_b2, src/rollline_thunk.S): the roll draw's three line calls go through
+    # roll_line; bank 2 live: a straight line as a span (the same pixels), else stock's line
+    *[hook(at, 0x0808EA7E, "roll_line") for at in (0x080BCB12, 0x080BCBB8, 0x080BCDF4)],
     (0x080F1688, word(0x080C0A41), word(sym["pf_view_msg"] | 1)),
     # Pitch range 1..127 (stock 24..96 = C1..C7): Keys min base, the vertical scroll widget's count (unread: kept
     # in step), the pitch knob's count, the scroll bar's range, the drag scroll's top (0x61 - rows -> 0x80 - rows)
@@ -88,9 +97,12 @@ PATCHES = [
     (0x080BD236, bytes.fromhex("c2f16102"), bytes.fromhex("c2f18002")),
     # EQ points 5-60 (src/eqx.c, src/eqx.h, src/eqx_thunk.S). Stock's DTCM pool (FUN_080443a8) ends at 0x1d800 instead
     # of 0x1f800: the 8 KB above it hold the points and their filters (it has 0xea30 in use after boot, emulated)
-    (0x080443C6, bytes.fromhex("b2f5fc3f"), bytes.fromhex("b2f5ec3f")),          # cmp.w r2, #0x1f800 -> #0x1d800
+    # 2.5: 4 KB lower again, 0x1c800: FX3 / FX4's buses (src/fx34.h FX34_BUS) sit between the pool and the points
+    (0x080443C6, bytes.fromhex("b2f5fc3f"), bytes.fromhex("b2f5e43f")),          # cmp.w r2, #0x1f800 -> #0x1c800
     # the EQ record's defaults (New, every Load, boot): the points' block starts clean
     hook(0x080946D8, 0x08093EF6, "eqx_defaults"),
     # the project loader's FX cells: <modsource>s, then the EQ record's <eqpoint>s (bank 2 live; else stock's alone)
     hook(0x08096F76, 0x08095AFC, "eqx_cell"),
+    # ... and the pad cells' (2.6): <modsource>s, then a Slicer's slice Directions (eqx.c chop_dir_load; else stock's)
+    hook(0x08096E7C, 0x08095AFC, "eqx_cell"),
 ]

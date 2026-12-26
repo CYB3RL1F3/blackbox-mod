@@ -279,6 +279,24 @@ run(1.0)
 l, r = run(1.0, lambda t: (1.0, 1.0) if t == run.t else (0.0, 0.0))
 pl = max(range(len(l)), key=lambda i: abs(l[i])); pr = max(range(len(r)), key=lambda i: abs(r[i]))
 check(f"Width Huge: L/R offsets x5 (L {pl / 48:.0f} ms, R {pr / 48:.0f} ms: 500 + 100 / 50)", abs(pl - (24000 + 4800)) < 200 and abs(pr - (24000 + 2400)) < 200, (pl, pr))
+# 2.6: a Width change while the repeats sound. Up to the 2.6 base both read heads jumped (Huge -> Normal: 3,840 / 1,920
+# samples at once), a step in the repeats; now the spread glides there (fonepole, as the delay time does). Measured: the
+# largest sample-to-sample step of the wet over the 0.1 s after the change, against the largest over 0.1 s before it.
+if ENGINE:
+    sine = lambda t: (0.5 * math.sin(2 * math.pi * 220 * t / fs),) * 2
+    store(width=3, fb=500)
+    run(1.5, sine)
+    l0, r0 = run(0.1, sine)
+    store(width=0)
+    l1, r1 = run(0.1, sine)
+    stp = lambda x: max(abs(x[i + 1] - x[i]) for i in range(len(x) - 1))
+    s0, s1 = max(stp(l0), stp(r0)), max(stp(l0[-1:] + l1), stp(r0[-1:] + r1))   # (the change lands on the block edge)
+    print(f"  Width Huge -> Normal while sounding: largest step {s1:.4f} after, {s0:.4f} before ({s1 / s0:.1f}x)")
+    check(f"Width change while the repeats sound: no step (largest {s1:.4f} <= 8x the steady {s0:.4f})", s1 <= 8 * s0, (s1, s0))
+    l2, r2 = run(0.6, sine)
+    l3, r3 = run(0.1, sine)
+    check("and the spread settles on Normal (MUNCHI_SPREAD == 1.0)", struct.unpack("<f", e.uc.mem_read(0x38800B18, 4))[0] == 1.0)
+    store(fb=0)
 store(width=0)
 
 

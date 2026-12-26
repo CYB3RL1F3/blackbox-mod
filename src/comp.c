@@ -169,9 +169,14 @@ static int out1(int *obj, void *bufs, float **l, float **r)
     return *l && *r ? n : 0;
 }
 
-/* The last stage on Out 1. */
+/* The last stage on Out 1. With bank 2 live, first compm.c's step after the compressor (2.6: a switch out of Limit
+   splices its last frames in instead of jumping 1.5 ms). */
+void comp_leave_b2(int *obj, void *bufs);
 static void clip_stage(int *obj, void *bufs)
 {
+    int live = b2_live();
+    if (live)
+        comp_leave_b2(obj, bufs);
     int type = fw_setting(SETTINGS, PARAM_CLIPPER);
     uint8_t *mem = master_block();
     if (!mem)
@@ -179,7 +184,7 @@ static void clip_stage(int *obj, void *bufs)
     struct clip_state *s = (struct clip_state *)(mem + CLIP_OFFSET);
     float *l, *r;
     int n;
-    if (type <= CLIP_OFF || type >= CLIP_TYPES || !b2_live()) {   /* clip_block is in bank 2 (3.3.y): off without it */
+    if (type <= CLIP_OFF || type >= CLIP_TYPES || !live) {   /* clip_block is in bank 2 (3.3.y): off without it */
         s->magic = 0;                                        /* starts clean when it is switched on */
         return;
     }

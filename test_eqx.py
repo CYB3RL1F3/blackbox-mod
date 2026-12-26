@@ -21,6 +21,7 @@ Checks:
     loads the same stores from a file with or without the elements, and savexml writes none.
 NOT run: the M7's cycle counts (instructions are counted), the glass, stock's touch driver, a real power cycle.
 """
+import hashlib
 import math
 import re
 import struct
@@ -56,16 +57,18 @@ O_RUN = O_SET + 2 * SET_BYTES + 5 * 4 * SLOTS + 4 * 4 * SLOTS
 
 stock = open(STOCK, "rb").read()
 img = open(IMAGE, "rb").read()
-check("patch: stock's DTCM pool ends at 0x1d800 (cmp.w r2, #0x1f800 -> #0x1d800 @0x080443c6)",
-      stock[0x43C6:0x43CA] == bytes.fromhex("b2f5fc3f") and img[0x43C6:0x43CA] == bytes.fromhex("b2f5ec3f"))
+check("patch: stock's DTCM pool ends at 0x1c800 (cmp.w r2, #0x1f800 -> #0x1c800 @0x080443c6; 2.4: 0x1d800, 2.5 puts "
+      "FX3 / FX4's buses in the 4 KB between it and this block)",
+      stock[0x43C6:0x43CA] == bytes.fromhex("b2f5fc3f") and img[0x43C6:0x43CA] == bytes.fromhex("b2f5e43f"))
 
 s = Sim(IMAGE)
 e, uc = s.e, s.uc
 sym = e.sym
 r32 = lambda a: e.r32(a) & 0xFFFFFFFF
-check("boot: stock's DTCM pool holds less than its new end (0x1d800) after boot", r32(0x24002E80) < 0x1D800,
+check("boot: stock's DTCM pool holds less than its new end (0x1c800) after boot", r32(0x24002E80) < 0x1C800,
       hex(r32(0x24002E80)))
-info(f"DTCM pool after boot: {r32(0x24002E80):#x} of 0x1d800 (stock's end 0x1f800); the block: 0x2001d800..0x2001f800")
+info(f"DTCM pool after boot: {r32(0x24002E80):#x} of 0x1c800 (stock's end 0x1f800); FX3 / FX4's buses 0x2001c800..0x2001d800; "
+     f"the block: 0x2001d800..0x2001f800")
 
 def map_range(obj):
     """[start, end) of obj's .text in out/cave.map"""
@@ -92,6 +95,9 @@ def wr(uc_, acc, addr, size, val, u):
 
 
 watch = uc.hook_add(UC_HOOK_MEM_WRITE, wr, begin=BLK, end=BLK_END - 1)
+bus_writers = set()                                         # 2.5: FX3 / FX4's buses (fx34.h FX34_BUS), below the block
+uc.hook_add(UC_HOOK_MEM_WRITE, lambda uc_, acc, a, sz, v, u: bus_writers.add(hex(uc_.reg_read(UC_ARM_REG_PC))),
+            begin=0x2001C800, end=0x2001D7FF)
 s.settle(3)
 gui = r32(0x24002E6C)
 VIEW = gui + 0x8DE50
@@ -333,6 +339,8 @@ frames(2)
 uc.hook_del(watch)
 check("the block is written only by eqx code (boot, the EQ screen, '+', '-', knobs, taps, drags, INFO)", not writers,
       sorted(writers)[:5])
+check("2.5: the 4 KB below it (FX3 / FX4's buses, no send up here) is written by nothing (the EQ screen, its edits)",
+      not bus_writers, sorted(bus_writers)[:5])
 
 # the owner's limits: "-" never below 2 points in use (a stock point it removes goes None and stops counting), "+" up
 # to 60 (a removed stock point comes back first, as a Param point at 0 dB, Q 1.0)
@@ -654,6 +662,12 @@ for total in (4, 16, 32, 60):
     costs[total] = run_stage(sym["eqx_stage"] | 1, x_l, x_r, count=True)[2]
 set_points([])
 settle_audio()
+set_points(pts56[:8])                            # 12: eight extra points in slots 1-8, the other 48 slots idle
+for _ in range(2):
+    run_stage(sym["eqx_stage"] | 1, x_l, x_r)
+costs[12] = run_stage(sym["eqx_stage"] | 1, x_l, x_r, count=True)[2]
+set_points([])
+settle_audio()
 stock_only = run_stage(STOCK_PROC, x_l, x_r, count=True)[2]
 for total, n_ in costs.items():
     per = n_ / N
@@ -665,6 +679,11 @@ check(f"CPU: no extra point costs the stage under 60 instructions a block over s
       costs[4] - stock_only)
 check("CPU: an extra point costs under 17 instructions a stereo sample (its glide and the loop's share included)",
       (costs[60] - costs[4]) / N / 56 < 17, (costs[60] - costs[4]) / N / 56)
+check("CPU: a point that has arrived skips the glide maths until the next publish: a settled extra point costs under "
+      f"15.8 instructions a stereo sample ({(costs[60] - costs[4]) / N / 56:.2f})", (costs[60] - costs[4]) / N / 56 < 15.8)
+check("CPU: the walk stops after the last slot that runs: 8 extra points in slots 1-8 cost under 15.6 instructions a "
+      f"stereo sample each, the 48 idle slots after them nothing ({(costs[12] - costs[4]) / N / 8:.2f})",
+      (costs[12] - costs[4]) / N / 8 < 15.6)
 
 # ---------------------------------------------------------------- audio: edits while playing
 tone_at = [0, 300, 0.05]                                 # the next frame, the freq it sits on (a point's), amplitude
@@ -834,6 +853,95 @@ p = pts()
 check("load: values clamped (freq 1000, gain -24000, q 1000, type 5), points past 60 dropped (56 kept)",
       len(p) == SLOTS and r32(BLK + O_USED) & 0xFF == SLOTS and all(q[1:] == (1000, -24000, 1000, 5) for q in p),
       (len(p), r32(BLK + O_USED) & 0xFF, p[:2]))
+
+# ---------------------------------------------------------------- audio: settled points (the stage's shortcuts)
+# Between publishes eqx_run skips the glide maths of a point whose coefficients have arrived and walks only up to the
+# last slot still running. A long run through the stage: 56 points (every type, some flat), edits mid-glide, a drag, a
+# point edited flat and back mid glide-out, deletes and '+' into slots still gliding out, a table published whole
+# mid-glide (a load's path), a real project load, a publish while bypassed, then a long settled stretch. Out 1 and the
+# coefficients in use / filter states after every block hashed: the digest is the one the stage before the shortcuts
+# gave (computed on it), so the sound and its timing (every glide step) are bit for bit as they were.
+SC_DIGEST = "64d898ede7df7533"
+
+sc_hash, sc_rng, sc_n = hashlib.sha256(), np.random.default_rng(11), [0]
+sc_finite = [True]
+
+
+def sc_play(nb, each=None):
+    for b in range(nb):
+        if each:
+            each(b)
+        x = (0.05 * sc_rng.standard_normal((2, N))).astype("<f4")
+        ol, orr, _ = run_stage(sym["eqx_stage"] | 1, x[0], x[1])
+        sc_hash.update(ol.tobytes() + orr.tobytes() + bytes(uc.mem_read(BLK + O_CUR, 36 * SLOTS)))
+        sc_finite[0] &= bool(np.all(np.isfinite(ol)) and np.all(np.isfinite(orr)))
+        sc_n[0] += 1
+
+
+def sc_delete(k):
+    uc.mem_write(BLK + O_PT + 16 * k + 13, b"\0")    # delete_point: the slot unused, publish(k)
+    ok, _ = s.call(sym["eqx_publish"], k, on="gui")
+    assert ok, s.b.crashes
+
+
+def sc_new(k, f, g, q, t):
+    gen = uc.mem_read(BLK + O_PT + 16 * k + 14, 1)[0]  # add_point: a new gen in the slot, publish(k)
+    uc.mem_write(BLK + O_PT + 16 * k, struct.pack("<iiiBBBB", f, g, q, t, 1, (gen + 1) & 255, 0))
+    ok, _ = s.call(sym["eqx_publish"], k, on="gui")
+    assert ok, s.b.crashes
+
+
+sc56 = [(30 + 17 * k, 0 if k % 7 == 3 else int(6000 * math.sin(k * 0.9)) or 700, 200 + (k * 53) % 700, 1 + k % 5)
+        for k in range(56)]
+set_points([])
+settle_audio()
+set_points(sc56)
+sc_play(20)
+put_point(3, 900, 12000, 600, 3)                         # edits mid-glide
+sc_play(2)
+put_point(3, 200, -9000, 300, 3)
+put_point(10, 500, 5000, 800, 2)
+sc_play(3)
+put_point(3, *sc56[3])
+sc_play(40)
+sc_play(24, lambda b: put_point(20, 300 + 25 * b, 8000 - 600 * b, 450, 3) if b % 2 == 0 else None)   # a drag
+put_point(30, 600, 0, 400, 3)                            # edited flat: it glides out ...
+sc_play(5)
+put_point(30, 600, 4000, 400, 3)                         # ... and back on before it got there
+sc_play(60)
+for k in (5, 6, 55):                                     # deletes, then '+' into slots still gliding out
+    sc_delete(k)
+sc_play(4)
+sc_delete(0)
+sc_play(1)
+sc_new(5, 500, 0, 443, 3)
+sc_play(3)
+sc_new(6, 700, 6000, 500, 4)
+sc_play(80)
+put_point(12, 800, -12000, 700, 3)                       # a whole table published mid-glide (a load's path)
+sc_play(2)
+set_points([(f + 40, -g, q, t) for f, g, q, t in sc56[:20]])
+sc_play(80)
+put_point(1, 850, 9000, 500, 3)                          # a real project load mid-glide
+sc_play(2)
+load(xml)
+sc_play(60)
+send(0x12D, 1)                                           # a publish while bypassed
+frames(4)
+put_point(2, 400, -6000, 500, 3)
+sc_play(3)
+send(0x12D, 0)
+frames(4)
+sc_play(40)
+set_points(sc56)
+sc_play(150)                                             # settled
+info(f"settled-point shortcuts: {sc_n[0]} blocks of Out 1 through the stage, digest {sc_hash.hexdigest()[:16]}")
+check(f"audio: with the settled-point shortcuts the stage is bit for bit the stage before them over {sc_n[0]} blocks "
+      "(56 points, edits mid-glide, a drag, flat and back, deletes and '+' into gliding slots, publish(-1), a real "
+      "load, a publish while bypassed, a long settled stretch): Out 1 and every coefficient / state, block by block",
+      sc_hash.hexdigest()[:16] == SC_DIGEST and sc_finite[0], sc_hash.hexdigest()[:16])
+set_points([])
+settle_audio()
 
 # without bank 2: the stores load the same with or without the elements, and savexml writes none
 s2 = Sim(IMAGE, b2live=False)

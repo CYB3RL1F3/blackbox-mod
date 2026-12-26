@@ -148,6 +148,44 @@ static float sweep(struct ins_state *s, int c, int shape, uint32_t phase, uint32
     }
 }
 
+/* One channel's samples through the stages. Inlined with constant stages / freqs / grit for each model, so the
+   stage memories and coefficients sit in registers for the block instead of being loaded and stored every sample
+   (2.5: the same operations in the same order, so every sample is the same as before; test_insert.py). */
+static inline __attribute__((always_inline)) float ph_run(float *x, int n, float *zs, float loop, const float *a0,
+                                                          const float *da0, const int stages, const int freqs,
+                                                          const int grit, float fb, float dry, float wet)
+{
+    float z[INS_STAGES], a[4], da[4];
+#pragma GCC unroll 12
+    for (int k = 0; k < stages; k++)
+        z[k] = zs[k];
+#pragma GCC unroll 4
+    for (int k = 0; k < freqs; k++) {
+        a[k] = a0[k];
+        da[k] = da0[k];
+    }
+    for (int i = 0; i < n; i++) {
+        float in = x[i], v = in + fb * loop;
+        if (grit)
+            v = sat(v * 1.3f) * (1.0f / 1.3f);
+#pragma GCC unroll 4
+        for (int k = 0; k < freqs; k++)
+            a[k] += da[k];
+#pragma GCC unroll 12
+        for (int k = 0; k < stages; k++) {
+            float ak = a[k & (freqs - 1)], y = ak * v + z[k];
+            z[k] = v - ak * y;
+            v = y;
+        }
+        loop = sat(v);
+        x[i] = dry * in + wet * v;
+    }
+#pragma GCC unroll 12
+    for (int k = 0; k < stages; k++)
+        zs[k] = z[k];
+    return loop;
+}
+
 static void phaser(struct ins_state *s, const struct ph_model *m, float **ch, int n, const float lfo[2], float dry,
                    float wet)
 {
@@ -174,22 +212,44 @@ static void phaser(struct ins_state *s, const struct ph_model *m, float **ch, in
             s->cur[c][k] = to;
         }
         float *z = s->ap[c], loop = s->loop[c];
-        for (int i = 0; i < n; i++) {
-            float in = x[i], v = in + fb * loop;
-            if (m->grit)
-                v = sat(v * 1.3f) * (1.0f / 1.3f);
-            for (int k = 0; k < freqs; k++)
-                a[k] += da[k];
-            for (int k = 0; k < m->stages; k++) {
-                float ak = a[k & (freqs - 1)], y = ak * v + z[k];
-                z[k] = v - ak * y;
-                v = y;
-            }
-            loop = sat(v);
-            x[i] = dry * in + wet * v;
-        }
+        /* every model in ph_models, by what tells them apart (a new model needs its own line here) */
+        if (m->spread)                                                        /* Vibe */
+            loop = ph_run(x, n, z, loop, a, da, 4, 4, 0, fb, dry, wet);
+        else if (m->grit)                                                     /* Ninety */
+            loop = ph_run(x, n, z, loop, a, da, 4, 1, 1, fb, dry, wet);
+        else if (m->stages == 12)                                             /* Deep */
+            loop = ph_run(x, n, z, loop, a, da, 12, 1, 0, fb, dry, wet);
+        else if (m->stages == 6)                                              /* Steps */
+            loop = ph_run(x, n, z, loop, a, da, 6, 1, 0, fb, dry, wet);
+        else                                                                  /* Pebble */
+            loop = ph_run(x, n, z, loop, a, da, 4, 1, 0, fb, dry, wet);
         s->loop[c] = loop;
     }
+}
+
+/* One channel's samples through the delay line, with the two choices that hold for the whole block (the wet
+   low-pass on or off, Tape's delayed dry path) made once instead of every sample (2.5: same operations, same
+   order, so every sample is the same as before; test_insert.py). Returns the low-pass's state, which is also what
+   feeds back. */
+static inline __attribute__((always_inline)) float fl_run(float *x, int n, float *line, uint32_t w, float loop,
+                                                          float tone, float d, float dd, float k, float fb, float dry,
+                                                          float wet, const int filt, const int through)
+{
+    for (int i = 0; i < n; i++) {
+        float in = x[i];
+        line[w & (INS_LINE - 1)] = filt ? sat(in + fb * loop) : in + fb * sat(loop);
+        d += dd;
+        int whole = (int)d;
+        float frac = d - (float)whole;
+        float y0 = line[(w - (uint32_t)whole) & (INS_LINE - 1)], y1 = line[(w - (uint32_t)whole - 1u) & (INS_LINE - 1)];
+        float y = y0 + frac * (y1 - y0);
+        tone += k * (y - tone);
+        loop = tone;
+        float direct = through ? line[(w - 192u) & (INS_LINE - 1)] : in;
+        x[i] = dry * direct + wet * tone;
+        w++;
+    }
+    return tone;
 }
 
 static void flanger(struct ins_state *s, const struct fl_model *m, float **ch, int n, const float lfo[2], float dry,
@@ -210,23 +270,14 @@ static void flanger(struct ins_state *s, const struct fl_model *m, float **ch, i
         /* the wet path's low-pass: fixed, or closing as the delay grows (a bucket brigade's clock) */
         float hz = m->tone > 0.0f ? m->tone / (1.0f + m->track * ms * 0.35f) : 0.0f;
         float k = hz > 0.0f ? clampf(2.0f * PI_F * hz / FS, 0.0f, 1.0f) : 1.0f;
-        float *line = s->line[c], loop = s->loop[c], tone = s->tone[c];
-        uint32_t w = w0;
-        for (int i = 0; i < n; i++) {
-            float in = x[i];
-            line[w & (INS_LINE - 1)] = hz > 0.0f ? sat(in + fb * loop) : in + fb * sat(loop);
-            d += dd;
-            int whole = (int)d;
-            float frac = d - (float)whole;
-            float y0 = line[(w - (uint32_t)whole) & (INS_LINE - 1)], y1 = line[(w - (uint32_t)whole - 1u) & (INS_LINE - 1)];
-            float y = y0 + frac * (y1 - y0);
-            tone += k * (y - tone);
-            loop = tone;
-            float direct = m->through ? line[(w - 192u) & (INS_LINE - 1)] : in;
-            x[i] = dry * direct + wet * tone;
-            w++;
-        }
-        s->loop[c] = loop;
+        float *line = s->line[c], tone;
+        if (hz > 0.0f)                                       /* Electra, Jet */
+            tone = m->through ? fl_run(x, n, line, w0, s->loop[c], s->tone[c], d, dd, k, fb, dry, wet, 1, 1)
+                              : fl_run(x, n, line, w0, s->loop[c], s->tone[c], d, dd, k, fb, dry, wet, 1, 0);
+        else                                                 /* Tape, Metal */
+            tone = m->through ? fl_run(x, n, line, w0, s->loop[c], s->tone[c], d, dd, k, fb, dry, wet, 0, 1)
+                              : fl_run(x, n, line, w0, s->loop[c], s->tone[c], d, dd, k, fb, dry, wet, 0, 0);
+        s->loop[c] = tone;                                   /* n > 0 here (ins_render): the last sample's */
         s->tone[c] = tone;
     }
     s->w = w0 + (uint32_t)n;
@@ -278,7 +329,9 @@ static void gate(struct ins_state *s, const struct ins_set *p, float **ch, int n
     s->open = (uint8_t)open;
 }
 
-void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n)
+/* One block of the effect p describes, on its state s: 2.5's ins_render, unchanged and on its own, so it compiles to
+   the same code at the same cost (test_insfast.py). ins_render's steady path and both halves of a switch call it. */
+static __attribute__((noinline)) void run_fx(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n)
 {
     if (n <= 0 || p->type == INS_OFF || p->type >= INS_TYPES)
         return;
@@ -326,4 +379,191 @@ void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r
     else
         flanger(s, &fl_models[p->model < FL_MODELS ? p->model : 0], ch, n, lfo, dry, wet);
     s->primed = 1;
+}
+
+/*
+ * THE SWITCH (2.6). Up to 2.5 a change of type or model zeroed the state in bank 1 (insert.c) and the new effect
+ * started cold in the next block: a step of 10-30x the signal's own at every switch, the Gate starting shut (a 1 ms
+ * cut with its default Attack, the whole Attack with a long one) and the Transient reading its first block as a hit
+ * (+7 dB for a millisecond). Now, in the block of the change:
+ *   1. what ran (if anything) plays its last block into the scratch, on a copy of the input, with its own state and
+ *      settings (its type and model are the state's; Mix is the one it was using);
+ *   2. the state is cleared for what runs, which starts settled: the Gate open (it closes by its own Release if the
+ *      pad is below Thresh), the Transient primed from the input (transient.c);
+ *   3. what runs (if anything) plays the block in place, then the block is faded from the scratch to it over an
+ *      S-curve, (t t)(3 - 2t), the filter's switch weight (filter_dsp.c).
+ * Off on either side is the dry input. What runs gets exactly the input and the clean state the old reset gave it
+ * (the Gate's and the Transient's starting values aside). A block with no change runs run_fx alone: the bytes of 2.5.
+ * Only a switch an EDIT made while the pad sounded is faded (insedit.c sets fade / edit_at; the pad renders within
+ * INS_LIVE_BLOCKS of it): any other switch (a project load, the first note after one, an edit while the pad was
+ * quiet, whose next note then starts from silence) is 2.5's clean start to the bit, so a note's onset keeps its Gate
+ * attack and its Transient hit. Without the scratch (no master block) a switch is the clean start too. The
+ * Transient's Model is a switch as well while its followers belong to a model (TS_MAGIC).
+ */
+#if defined(__ARM_ARCH_7EM__)
+/* the unit: the filter's switch scratch (filter.h XF_OFFSET, 2 x 512 floats in master.c's block). Only ever used
+   inside one call: filter_dsp.c's filt_block (the voices) and this run one after the other on the audio task. */
+#define PRISM_MEM   (*(volatile uint32_t *)0x38800f70u)      /* master.c's block, as fx34.c finds it */
+#define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
+#define PRISM_KEY   0x5052534du
+#define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)      /* bit 28: the backup SRAM's clock (master_block sets it) */
+#define INS_AT      (0x56800u + 0xb000u)                     /* insert.c's bank */
+#define XF_AT       (0x56800u + 0x3d100u)                    /* filter.h XF_OFFSET */
+_Static_assert(2 * INS_XF_FRAMES * 4 == 0x1000, "filter.h's XF_FRAMES (512) x 2 floats");
+static float *ins_scratch(const struct ins_state *s)
+{
+    if (!(RCC_AHB4ENR & (1u << 28)))
+        return 0;
+    uint32_t m = PRISM_MEM, a = (uint32_t)s;
+    if ((m ^ PRISM_KEY) != PRISM_CHECK || m < 0xc0000000u || m > 0xc4000000u - XF_AT - 0x1000u)
+        return 0;
+    return a >= m + INS_AT && a < m + INS_AT + 0x21800u ? (float *)(m + XF_AT) : 0;   /* a pad's state: the bank */
+}
+/* the switch was an edit's, made while the pad sounded (insedit.c marks it): fade it */
+static int ins_live(const struct ins_state *s)
+{
+    return s->fade && (uint16_t)((uint16_t)INS_AUDIO_BLOCKS - s->edit_at) <= INS_LIVE_BLOCKS;
+}
+#else
+static float host_xf[2 * INS_XF_FRAMES];                    /* the Mac build (host/render_insert.py) */
+static float *ins_scratch(const struct ins_state *s)
+{
+    (void)s;
+    return host_xf;
+}
+static int ins_live(const struct ins_state *s)              /* no edits there: every switch is a clean start */
+{
+    (void)s;
+    return 0;
+}
+#endif
+
+/* A Flanger's first block after a switch: its line is empty, so the delayed copy (and Tape's delayed dry path) would
+   start on a step d frames in, after the switch's fade is over. So what goes into the line is faded in across the
+   block: run_fx is handed the input under a ramp, and the direct dry path (Electra, Jet, Metal: the input itself) is
+   given the rest back after it. d, dr: room for that rest (the scratch's spare halves). run_fx stays as it is. */
+static void flanger_first(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n, float *d, float *dr)
+{
+    const float gk = 1.0f / (float)n;
+    float g = 0.0f;
+    for (int i = 0; i < n; i++) {
+        g += gk;
+        float a = l[i] * g;
+        d[i] = l[i] - a;
+        l[i] = a;
+        if (r) {
+            float b = r[i] * g;
+            dr[i] = r[i] - b;
+            r[i] = b;
+        }
+    }
+    run_fx(s, p, l, r, n);
+    if (fl_models[p->model < FL_MODELS ? p->model : 0].through)
+        return;                                              /* Tape: its dry path is the line's too */
+    float m = clampf(s->mix, 0.0f, 1.0f), edge = m < 0.5f ? 2.0f * m : 2.0f * (1.0f - m);   /* run_fx's dry gain */
+    float dry = (m < 0.5f ? 1.0f : edge) * (1.0f - 0.4f * edge);
+    for (int i = 0; i < n; i++) {
+        l[i] += dry * d[i];
+        if (r)
+            r[i] += dry * dr[i];
+    }
+}
+
+typedef uint32_t __attribute__((may_alias)) word_t;         /* a state / settings word (no memset / memcpy in bank 2) */
+_Static_assert(__builtin_offsetof(struct ins_state, fade) == 3 && __builtin_offsetof(struct ins_state, edit_at) == 54 &&
+               __builtin_offsetof(struct ins_state, ts) == 216 && sizeof(struct ins_state) == 8444,
+               "insedit.c and the tests find these here");
+
+static __attribute__((noinline)) void ins_switch(struct ins_state *s, const struct ins_set *p, float *l, float *r,
+                                                  int n, unsigned type, unsigned ran);
+
+void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n)
+{
+    if (n <= 0)
+        return;
+    const unsigned type = p->type < INS_TYPES ? p->type : INS_OFF, ran = s->type;
+    if (type == ran) {
+        if (type == INS_OFF) {
+            if (p->model)
+                ((struct ins_set *)p)->model = 0;           /* a fade-out mark with nothing to fade (insedit.c) */
+            return;
+        }
+        if (s->model == p->model) {
+            if (type != INS_TRANS || !s->fade) {
+                run_fx(s, p, l, r, n);                       /* no change: the steady path */
+                return;
+            }
+            /* a Transient an edit touched: its Model changed under live followers (a switch), or not (ts_block
+               re-reads a Model changed with no edit, as before; the mark is dropped once the edit is old) */
+            if (s->ts.magic != TS_MAGIC || s->ts.model == (p->ts.model < TS_MODELS ? p->ts.model : TS_DIFFER) ||
+                !ins_live(s)) {
+                if (!ins_live(s))
+                    s->fade = 0;
+                run_fx(s, p, l, r, n);
+                return;
+            }
+        }
+    }
+    ins_switch(s, p, l, r, n, type, ran);
+}
+
+/* the switch (above), apart: the steady path keeps a small frame on the audio task's stack */
+static void ins_switch(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n, unsigned type,
+                       unsigned ran)
+{
+    const int live = ins_live(s);                            /* else: 2.5's clean start, to the bit */
+    float *x = live && n <= INS_XF_FRAMES ? ins_scratch(s) : 0, *xr = 0;
+    if (x) {                                                 /* 1. what ran, into the scratch (Off: the dry input) */
+        xr = r ? x + INS_XF_FRAMES : 0;
+        for (int i = 0; i < n; i++) {
+            x[i] = l[i];
+            if (r)
+                xr[i] = r[i];
+        }
+        if (ran != INS_OFF && ran < INS_TYPES) {
+            struct ins_set o;                                /* its settings: the pad's, with its own type / model */
+            const word_t *from = (const word_t *)p;
+            word_t *to = (word_t *)&o;
+            for (unsigned i = 0; i < sizeof o / 4; i++)
+                to[i] = from[i];
+            o.type = (uint8_t)ran;
+            o.model = s->model;
+            o.ts.model = s->ts.model;
+            o.mix = ran == INS_GATE ? 1.0f : type == INS_GATE ? s->mix : p->mix;   /* insert.c: the Gate's is 1, and it
+                                                                                 is the Gate's that p holds now */
+            run_fx(s, &o, x, xr, n);
+        }
+    }
+    s->fade = 0;
+    if (type != INS_OFF) {                                   /* 2. a clean state for what runs */
+        word_t *w = (word_t *)s;
+        for (unsigned i = 0; i < sizeof *s / 4; i++)
+            w[i] = 0;
+        s->model = p->model;
+        if (!live)
+            ;                                                /* (2.5: from rest) */
+        else if (type == INS_GATE) {
+            s->gain = 1.0f;                                  /* open: shut only by the pad going quiet */
+            s->open = 1;
+        } else if (type == INS_TRANS)
+            s->ts.magic = TS_PRIME;                          /* primed from this block (transient.c) */
+    }
+    s->type = (uint8_t)type;
+    if (type == INS_OFF && p->model)
+        ((struct ins_set *)p)->model = 0;                   /* the fade-out mark: an Off pad's word is 0 again */
+    if (type == INS_FLANGER && x && n <= INS_XF_FRAMES / 2)
+        flanger_first(s, p, l, r, n, x + INS_XF_FRAMES / 2, xr ? xr + INS_XF_FRAMES / 2 : 0);
+    else if (type != INS_OFF)
+        run_fx(s, p, l, r, n);                               /* 3. what runs, in place (to Off: l / r stay dry) */
+    if (!x)
+        return;
+    const float step = 1.0f / (float)n;                      /* then from the scratch to it */
+    float t = 0.0f;
+    for (int i = 0; i < n; i++) {
+        t += step;
+        float w = t * t * (3.0f - 2.0f * t);
+        l[i] = x[i] + w * (l[i] - x[i]);
+        if (r)
+            r[i] = xr[i] + w * (r[i] - xr[i]);
+    }
 }

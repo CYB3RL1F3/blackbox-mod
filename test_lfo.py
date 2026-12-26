@@ -2,7 +2,7 @@
 
 Real firmware runs for the settings lookup, the pad's slot list (FUN_08056810), the voice attach (FUN_0805623c) and
 the parameter read. Stubbed: the registrars, the store add, the tab-bar switch, the label setter, the voice start.
-NOT checked: that the pad screen shows the LFO+ tab and its eight knobs, that a pad store of 110 entries boots, preset
+NOT checked: that the pad screen shows the LFO+ tab and its eight knobs, that a pad store of 118 entries boots, preset
 save / load of the eight settings and of the lfo2 / lfo3 routings, how the modulation sounds.
 """
 import struct
@@ -45,7 +45,7 @@ def f32(a):
 
 e.uc.mem_map(0x38800000, 0x1000)
 e.uc.mem_map(0x58024000, 0x1000)
-e.uc.mem_map(0xC0000000, 0x90000)
+e.uc.mem_map(0xC0000000, 0xA0000)            # master.c's block up to its J3 word (seqsrc.c reads it: the class B setup goes through it with bank 2)
 BLOCKMEM, LFOS = 0xC0000000, 0xC0000000 + 0x56800
 APP_PADS = 0x24020088 + 0x1840
 ARR = 0x24072000
@@ -77,12 +77,13 @@ check("...then the pad's insert: Off, Pebble, Electra, the six shared knobs, the
                     (0x18B, 0), (0x192, 0), (0x193, 1000), (0x163, 9), (0x165, 0),
                     (0x13D, 0), (0x13E, 50), (0x13F, 0), (0x140, 0), (0x141, 0), (0x142, 1), (0x164, 0),
                     (0x181, 0), (0x185, 0), (0x187, 0), (0x18A, 0)], added[9:])
-check("a pad's settings store holds 110 entries (stock 64, JOEBOX 2 96; a Sample pad uses all 110 with Wavetable (and "
-      "its Unison), Oscillator, colour and name; test_stores.py proves none is dropped): the cell create's pad entry "
+check("a pad's settings store holds 118 entries (stock 64, JOEBOX 2 96, CYBERBOX 110; a Sample pad uses 110 with "
+      "Wavetable (and its Unison), Oscillator, colour and name, the 8 left hold a Slicer's slice Directions; "
+      "test_stores.py proves none is dropped): the cell create's pad entry "
       "0x080949e4 and FUN_08093f20's own site 0x08093f26, which must stay equal (stock copies stores unchecked); the "
       "stores no pad's settings reach are 96, JOEBOX 2's, through the entry 0x080949e8 (test_storecopy.py)",
-      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("6e21") and img[0x080949E4 - BASE:0x080949E6 - BASE]
-      == bytes.fromhex("6e21") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
+      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7621") and img[0x080949E4 - BASE:0x080949E6 - BASE]
+      == bytes.fromhex("7621") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
 check("page 3 of the Sample and Multisample pad pages lists the eight knobs",
       words(img, 0x080EFCF0, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EFB88, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])
 check("...and so does page 3 of the Clip and Slicer pad pages", words(img, 0x080EF948 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EF7E0 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])

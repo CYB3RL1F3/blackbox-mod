@@ -88,6 +88,14 @@ def build(kind, lists):
     os.makedirs(os.path.join(d, "firmware"))
     for sub in ("src", "patches"):
         shutil.copytree(sub, os.path.join(d, sub), ignore=shutil.ignore_patterns("__pycache__"))
+    if lists:   # the layout before the move is only measured: since V2.3 it no longer fits the installer's CAVE, so it is
+                # linked up to what the Blackbox physically has: the end of flash bank 1 (0x08100000, where bank 2 starts).
+                # The shipped and dev builds keep the installer's CAVE (0xDE7B, test_imagesize.py).
+        ld = os.path.join(d, "src", "cave.ld.in")
+        s, n = re.subn(r"(CAVE\s+\(rx\)\s*:\s*ORIGIN = 0x[0-9a-fA-F]+, LENGTH = )(0x[0-9a-fA-F]+)",
+                       lambda m: m.group(1) + hex(CAVE_HI - int(re.search(r"ORIGIN = (0x[0-9a-fA-F]+)", m.group(1)).group(1), 16)), open(ld).read())
+        assert n == 1
+        open(ld, "w").write(s)
     shutil.copy2("patch.py", d)
     shutil.copy2("firmware/BLACKBOX-3.1.9.bin", os.path.join(d, "firmware"))
     sh = open("build.sh").read()

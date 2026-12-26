@@ -343,22 +343,28 @@ check(f"every pad mode: Sample, Clip, Granular, Slicer and New Rec set up and re
 
 
 # --- what it costs: the instructions of one corner's draw (the GUI task, not the audio's)
-def cost(scr, n, t):
+GLYPH2X = 0x0808EEBE                         # FUN_0808ee54's bl of the doubled-glyph draw: one run a glyph at size 0x10
+
+
+def cost(scr, n, t, glyphs=False):
     scr.paint(CYAN)
     scr.text(n, t)
-    count = [0]
+    count, g = [0], [0]
     h = scr.m.uc.hook_add(UC_HOOK_CODE, lambda *a: count.__setitem__(0, count[0] + 1))
+    hg = scr.m.uc.hook_add(UC_HOOK_CODE, lambda *a: g.__setitem__(0, g[0] + 1), begin=GLYPH2X, end=GLYPH2X)
     scr.m.uc.ctl_flush_tb()                  # the draw's code is translated already: without this the hook never runs
     scr.draw(n)
     scr.m.uc.hook_del(h)
+    scr.m.uc.hook_del(hg)
     scr.m.uc.ctl_flush_tb()
-    return count[0]
+    return (count[0], g[0]) if glyphs else count[0]
 
 
-c_ours, c_stock = cost(lc, "TL", "Start 12345678"), cost(st_lc, "TL", "Start 12345678")
-check(f"one corner's draw, 14 characters: {c_ours} instructions against stock's {c_stock} (x{c_ours / c_stock:.1f}: five "
-      "passes - at size 0x10 the four diagonal copies cover what eight did; the pixel checks above hold it)",
-      4 * c_stock < c_ours < 6 * c_stock, (c_ours, c_stock))
+(c_ours, g_ours), (c_stock, g_stock) = cost(lc, "TL", "Start 12345678", True), cost(st_lc, "TL", "Start 12345678", True)
+check(f"one corner's draw, 14 characters: five passes - {g_ours} glyph draws against stock's {g_stock} (at size 0x10 the "
+      f"four diagonal copies cover what eight did; the pixel checks above hold it) - in {c_ours} instructions against "
+      f"stock's {c_stock} (x{c_ours / c_stock:.1f}: the glyphs through pixels.c, test_pixels.py; x5 before it)",
+      g_stock > 0 and g_ours == 5 * g_stock and c_stock < c_ours < 6 * c_stock, (g_ours, g_stock, c_ours, c_stock))
 for scr in (lc, st_lc):                      # any other text size: all eight copies (the corners cover them only for 2 x 2)
     scr.m.uc.mem_write(scr.at["TL"] + LINE + 0x54, b"\x08")
 c9, c9_stock = cost(lc, "TL", "Start 12345678"), cost(st_lc, "TL", "Start 12345678")

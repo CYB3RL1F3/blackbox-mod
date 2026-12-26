@@ -14,6 +14,9 @@
 #define B2_END     0x000E0000u   /* the end of sector 6. SECTOR 7 (0x081E0000) IS THE UNIT'S FACTORY CALIBRATION */
 #define B2_SECTOR  0x00020000u
 #define B2_CLAIM   0x43324242u   /* "BB2C" */
+/* B2_ID from a literal word (ldr =): for some ids GCC builds the value from B2_MAGIC with up to three adds instead
+   (4 B more for each check), so the cave's size followed the id. The same value, 6 B whatever the id. */
+#define B2_ID_LIT() ({ uint32_t id_; __asm__("ldr %0, =%c1" : "=r"(id_) : "i"(B2_ID)); id_; })
 
 /* cpu_state.b2chk */
 #define B2_PAIR        0x03u     /* 0 not checked yet, B2_PAIRED, B2_UNPAIRED (3 = two tasks disagreed: not paired) */
@@ -56,12 +59,7 @@ _Static_assert(0x388003d0u + 4u <= 0x38800400u, "the bank 2 words run into comp.
 
 void bkp_enable(void);           /* od.c: backup SRAM clock on, backup-domain writes allowed */
 
-static inline void bkp_put(volatile uint32_t *at, uint32_t value)
-{
-    *at = value;
-    *(volatile uint32_t *)0xe000ef68u = (uint32_t)at;    /* DCCMVAC: write this cache line out to the SRAM */
-    __asm__ volatile("dsb\n isb");
-}
+void bkp_put(volatile uint32_t *at, uint32_t value);   /* cpu.c: the store, the cache line written out, dsb, isb */
 
 extern const volatile uint32_t b2_expect_sum;   /* cpu.c: the sum of the payload this image was linked with */
 
@@ -72,5 +70,7 @@ int b2_live(void);               /* cpu.c: may bank 2 be executed - checks the p
 int b2_rescan(void);             /* cpu.c: bank 2 was just rewritten - scan it again; nonzero = now paired */
 int b2_present(void);            /* cpu.c: is this image's payload in bank 2 - for use BEFORE the meter is up */
 void b2_forget(void);            /* cpu.c: drop b2_present's kept "yes" (bank 2 is being written) */
+char b2_mark(void);              /* cpu.c: the mark up in B2_MARK - 'S', 'N' or 'C' (its second character) - or 0 */
+unsigned b2_tries(void);         /* b2load.c: the loader's try count for this payload (0 for another payload's) */
 
 #endif

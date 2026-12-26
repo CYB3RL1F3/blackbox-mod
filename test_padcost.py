@@ -236,13 +236,13 @@ e.meter_up()
 got, lk, _ = draw(3, 3, PATTERNS["runs"], poison=0)
 check("...bank 2 back: its colour", got == model(3, 3, PATTERNS["runs"], 16, 0, 6) and len(lk) == 1, (got[:3], lk))
 
-# ---- the cell fills: only a Pads or Sequence Grid cell asks b2_live ----
+# ---- the cell fills: only a Pads, Sequence Grid, Mixer or FX grid cell asks b2_live ----
 CELL, RECT = 0x24058000, 0x24057F00
 e.call(0x080A4A0C, CELL)
 e.uc.mem_write(RECT, struct.pack("<4i", 65, 56, 63, 54))
 e.call(0x080A4292, CELL, RECT)
 PARENT = 0x24057000
-for vt, name in ((VT_MIXER, "Mixer"), (VT_FXGRID, "FX grid (FUN_080abf48)"), (VT_EXT, "EXT strip (FUN_080b8644)"), (0, "none")):
+for vt, name in ((VT_EXT, "EXT strip (FUN_080b8644)"), (0, "none")):
     e.w32(PARENT, vt)
     e.w32(CELL + 0x2C, PARENT if vt else 0)
     fills.clear()
@@ -251,9 +251,9 @@ for vt, name in ((VT_MIXER, "Mixer"), (VT_FXGRID, "FX grid (FUN_080abf48)"), (VT
     e.call("padcol_fill", CELL + 4, 4, CANVAS)
     count["on"] = False
     check(f"a {name} cell's fill: stock's fill with stock's colour in {count['mod']} instructions, b2_live not asked "
-          f"(it was: some 36 / 57 more a cell)", [f[2] for f in fills] == [4] and not b2_asked and count["mod"] <= 8,
+          f"(it was: some 36 / 57 more a cell)", [f[2] for f in fills] == [4] and not b2_asked and count["mod"] <= 14,
           (fills, b2_asked, count["mod"]))
-for vt, name in ((VT_PADS, "Pads"), (VT_GRID, "Sequence Grid")):
+for vt, name in ((VT_PADS, "Pads"), (VT_GRID, "Sequence Grid"), (VT_MIXER, "Mixer"), (VT_FXGRID, "FX grid (FUN_080abf48)")):
     e.w32(PARENT, vt)
     e.w32(CELL + 0x2C, PARENT)
     b2_asked.clear()

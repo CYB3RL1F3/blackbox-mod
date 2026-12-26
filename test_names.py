@@ -263,8 +263,24 @@ check("THE HEADERS (Waveform screen, pad params, GUI + 0x2a040 / 0x1b640 / 0x164
       got == expect, got)
 check("...where stock showed the file's name (and a blank for the empty pad)", got_stock == expect_stock, got_stock)
 diff = [k for k, _, _, _ in SHOTS if after[k][0] != before[k][0]]
+
+
+def no_readout(px):
+    """both passes without the title bar's loop box (x 256..318, PNG rows 4..15): monitor.c's live CPU / RAM figures,
+    which move between the two runs (a Wavetable pad's tables come and go from the heap)"""
+    px = bytearray(px)
+    for p in range(2):
+        for y in range(4, 16):
+            o = p * W * H + y * W
+            px[o + 256:o + 319] = bytes(63)
+    return bytes(px)
+
+
+pads_diff = [i for i, (a, b) in enumerate(zip(after["Pads"][0], before["Pads"][0])) if a != b]
 check("...and every one of the nine screens drawn differs from stock's; the Pads screen is the same as before (its own "
-      "hook)", len(diff) == 9 and after["Pads"][0] == before["Pads"][0], [k for k, *_ in SHOTS if k not in diff])
+      "hook) but for the title bar's CPU / RAM readout", len(diff) == 9 and no_readout(after["Pads"][0]) ==
+      no_readout(before["Pads"][0]), ([k for k, *_ in SHOTS if k not in diff], len(pads_diff),
+                                      sorted({(i % (W * H)) % W for i in pads_diff})[:3], sorted({(i % (W * H)) // W for i in pads_diff})))
 u.s.card.files["long.wav"] = fwrig.wav16(9600, seed=5)
 theirs = u.swap(0, 1, STOCK)                  # a named pad ("Big Snare"), stock's wiring
 ours = u.swap(0, 0, IMG)                      # a named pad ("Bassline"), this build's

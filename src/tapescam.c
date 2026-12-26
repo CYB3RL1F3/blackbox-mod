@@ -30,6 +30,13 @@
  *    or better); test_tapescam.py holds the whole effect against his own code compiled on the Mac.
  *  - Processing runs in 128-frame chunks, his control-update granularity on Move.
  *  - Float in, float out (the Blackbox's mix bus, full scale 1.0): no int16 round trip.
+ *  - Speed (2.5): each stage's loop keeps its state in locals (the buffers could alias the instance's floats, so every
+ *    store forced the state to be read again), the left and right channels run one after the other where they do not
+ *    mix, and the input gain, Tone + Comp and Width + Output share a pass each. Same operations in the same order on
+ *    the same values, sample for sample: every output bit is unchanged (test_tapescam.py pins the outputs). The
+ *    compiler fuses a multiply into the add that uses it only within one basic block, so where the move to locals
+ *    changed which multiplies it could fuse, three spots keep his loop's rounding by hand (the wow / flutter phase
+ *    steps, his noise mix's 0.45 * depth, the saturation's filter input).
  */
 #pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")   /* bank 2 has room; speed matters here */
 #include <stdint.h>
@@ -218,7 +225,7 @@ static float GS_BiquadProcess(GS_Biquad *bq, float x) {
     return y;
 }
 
-static float WF_InterpolateCubic(const float *buf, int size, float index) {
+static inline __attribute__((always_inline)) float WF_InterpolateCubic(const float *buf, int size, float index) {
     unsigned idx1 = (unsigned)index;                     /* index >= 0 here: the cast is floor; size is 2^11 */
     float frac = index - (float)idx1;
     unsigned m = (unsigned)size - 1u;
@@ -272,6 +279,11 @@ static inline float Tone_ProcessBiquad(ToneBiquad *bq, float x) {
 }
 
 typedef struct {
+    int active, stage, stage_samples, attack_samples, hold_samples, release_samples;
+    float min_gain, env;
+} TS_Dropout;
+
+typedef struct {
     uint32_t magic;
     struct tapescam_params last;     /* what the setters were last run with */
 
@@ -311,10 +323,7 @@ typedef struct {
           wf_flutterJitL, wf_flutterJitR, wf_depthMultiplier, wf_wowRandomness, wf_flutterTurbulence;
     float hiss_stereoBlend, wf_stereoBlend;
 
-    struct {
-        int active, stage, stage_samples, attack_samples, hold_samples, release_samples;
-        float min_gain, env;
-    } dropout_state[2];
+    TS_Dropout dropout_state[2];
     float dropout_rate_hz, dropout_depth_min_db, dropout_depth_max_db, dropout_dur_min_ms, dropout_dur_max_ms,
           dropout_cluster_prob, dropout_mono_link, dropout_min_rest_sec, dropout_rest_samples, dropout_cluster_window;
 
@@ -383,35 +392,30 @@ static void v2_GS_AdjustHeadroom(tapescam_instance_t *inst, float headroomDb) {
     inst->gs_headroomAdjDb = Clamp(headroomDb, -12.0f, 6.0f);
 }
 
-static float v2_GS_ApplyClipping(tapescam_instance_t *inst, float x, float softness) {
-    float drive = 1.0f + inst->gs_driveNorm * inst->gs_characterDriveScale;
-    float v = x * drive;
-    v = tanhf(v * softness);
-    float asymBase = 0.01f + 0.03f * inst->gs_character;
-    v += asymBase * v * v * (v >= 0.0f ? 1.0f : -1.0f);
-    return v;
-}
-
-static void v2_GS_Process(tapescam_instance_t *inst, float *left, float *right, int size) {
-    for (int i = 0; i < size; i++) {
-        float stage1InL = left[i] * inst->gs_trimGainLin;
-        float stage1InR = right[i] * inst->gs_trimGainLin;
-        float stage1OutL = v2_GS_ApplyClipping(inst, stage1InL, inst->gs_stage1Softness);
-        float stage1OutR = v2_GS_ApplyClipping(inst, stage1InR, inst->gs_stage1Softness);
-        float preEqL = GS_BiquadProcess(&inst->gs_preLP[0], GS_BiquadProcess(&inst->gs_preHP[0], stage1OutL));
-        float preEqR = GS_BiquadProcess(&inst->gs_preLP[1], GS_BiquadProcess(&inst->gs_preHP[1], stage1OutR));
-        float stage2InL = preEqL * inst->gs_channelGainLin;
-        float stage2InR = preEqR * inst->gs_channelGainLin;
-        float stage2OutL = v2_GS_ApplyClipping(inst, stage2InL, inst->gs_stage2Softness);
-        float stage2OutR = v2_GS_ApplyClipping(inst, stage2InR, inst->gs_stage2Softness);
-        float asym0 = inst->gs_stage2Asymmetry;
-        float asym1 = -inst->gs_stage2Asymmetry;
-        stage2OutL += asym0 * stage2OutL * stage2OutL;
-        stage2OutR += asym1 * stage2OutR * stage2OutR;
-        float postL = GS_BiquadProcess(&inst->gs_postLP[0], stage2OutL);
-        float postR = GS_BiquadProcess(&inst->gs_postLP[1], stage2OutR);
-        left[i] = Clamp(postL * inst->gs_masterVolLin, -0.98f, 0.98f);
-        right[i] = Clamp(postR * inst->gs_masterVolLin, -0.98f, 0.98f);
+/* input gain (his chunk loop's) + his v2_GS_Process; the channels do not mix here, so one after the other */
+static void v2_GS_Process(tapescam_instance_t *inst, float *left, float *right, int size, float inputGain) {
+    const float trim = inst->gs_trimGainLin, chan = inst->gs_channelGainLin, vol = inst->gs_masterVolLin;
+    const float soft1 = inst->gs_stage1Softness, soft2 = inst->gs_stage2Softness, asym = inst->gs_stage2Asymmetry;
+    const float drive = 1.0f + inst->gs_driveNorm * inst->gs_characterDriveScale;
+    const float asymBase = 0.01f + 0.03f * inst->gs_character;
+    for (int ch = 0; ch < 2; ch++) {
+        float *x = ch ? right : left;
+        GS_Biquad hp = inst->gs_preHP[ch], lp = inst->gs_preLP[ch], post = inst->gs_postLP[ch];
+        const float asym2 = ch ? -asym : asym;
+        for (int i = 0; i < size; i++) {
+            /* his v2_GS_ApplyClipping, stage 1 then stage 2 */
+            float v = x[i] * inputGain * trim * drive;
+            v = tanhf(v * soft1);
+            v += asymBase * v * v * (v >= 0.0f ? 1.0f : -1.0f);
+            float w = GS_BiquadProcess(&lp, GS_BiquadProcess(&hp, v)) * chan * drive;
+            w = tanhf(w * soft2);
+            w += asymBase * w * w * (w >= 0.0f ? 1.0f : -1.0f);
+            w += asym2 * w * w;
+            x[i] = Clamp(GS_BiquadProcess(&post, w) * vol, -0.98f, 0.98f);
+        }
+        inst->gs_preHP[ch] = hp;
+        inst->gs_preLP[ch] = lp;
+        inst->gs_postLP[ch] = post;
     }
 }
 
@@ -456,21 +460,28 @@ static void v2_TapeSat_Process(tapescam_instance_t *inst, float *left, float *ri
     float satAmount = inst->sat_factor;
     if (satAmount < 0.01f) return;
     float drive = 1.0f + satAmount * 2.5f;
-    for (int i = 0; i < size; i++) {
-        left[i] = tanhf(left[i] * drive);
-        right[i] = tanhf(right[i] * drive);
-        left[i] = GS_BiquadProcess(&inst->sat_hfRolloff[0], left[i]);
-        right[i] = GS_BiquadProcess(&inst->sat_hfRolloff[1], right[i]);
+    for (int ch = 0; ch < 2; ch++) {
+        float *x = ch ? right : left;
+        GS_Biquad f = inst->sat_hfRolloff[ch];
+        for (int i = 0; i < size; i++) {
+            float v = tanhf(x[i] * drive);
+            /* opaque: his loop stored this and read it back, so the filter's first multiply-add stayed fused; seen
+               through, the compiler moves that multiply into tanh's branches and rounds it apart (another sound) */
+            __asm__("" : "+t"(v));
+            x[i] = GS_BiquadProcess(&f, v);
+        }
+        inst->sat_hfRolloff[ch] = f;
     }
 }
 
-static float v2_WF_NextRand(tapescam_instance_t *inst) {
-    inst->randState = inst->randState * 1664525u + 1013904223u;
-    return (float)inst->randState * 2.3283064365386963e-10f;
+/* his v2_WF_NextRand / v2_WF_NextRandCentered, on a local copy of randState */
+static inline float ts_rand(uint32_t *rs) {
+    *rs = *rs * 1664525u + 1013904223u;
+    return (float)*rs * 2.3283064365386963e-10f;
 }
 
-static float v2_WF_NextRandCentered(tapescam_instance_t *inst) {
-    return v2_WF_NextRand(inst) * 2.0f - 1.0f;
+static inline float ts_rand_centered(uint32_t *rs) {
+    return ts_rand(rs) * 2.0f - 1.0f;
 }
 
 static void v2_WF_Init(tapescam_instance_t *inst, float sampleRate) {
@@ -553,22 +564,22 @@ static void v2_WF_UpdateControls(tapescam_instance_t *inst) {
     inst->wf_flutterAmount = depthBlendFlutter * inst->wf_activationRamp;
 }
 
-static void v2_WF_Process(tapescam_instance_t *inst, float *inL, float *inR, float *outL, float *outR, int size,
-                          float sampleRate) {
+static void v2_WF_Process(tapescam_instance_t *inst, float *left, float *right, int size, float sampleRate) {
     float wowAmt = inst->wf_wowAmount * inst->wf_depthMultiplier * inst->mod_wowDepthScale;
     float flutterAmt = inst->wf_flutterAmount * inst->wf_depthMultiplier * inst->mod_flutterDepthScale;
     float invSr = 1.0f / sampleRate;
+    float *bufL = inst->delayBufL, *bufR = inst->delayBufR;
+    int w = inst->writeIndex;
     int hasBaselineDrift = (inst->wf_ageDriftAlpha > 0.0f || inst->wf_flutterDriftAlpha > 0.0f);
     int bypassDelay = (!hasBaselineDrift && inst->wf_activationRamp < 1.0e-4f && wowAmt <= 1.0e-5f && flutterAmt <= 1.0e-5f);
     if (bypassDelay) {
         for (int i = 0; i < size; i++) {
-            outL[i] = inL[i];
-            outR[i] = inR[i];
-            inst->delayBufL[inst->writeIndex] = inL[i];
-            inst->delayBufR[inst->writeIndex] = inR[i];
-            inst->writeIndex++;
-            if (inst->writeIndex >= kMaxDelaySamples) inst->writeIndex = 0;
+            bufL[w] = left[i];
+            bufR[w] = right[i];
+            w++;
+            if (w >= kMaxDelaySamples) w = 0;
         }
+        inst->writeIndex = w;
         return;
     }
     float crossfadeAlpha = 0.004f;
@@ -578,79 +589,113 @@ static void v2_WF_Process(tapescam_instance_t *inst, float *inL, float *inR, flo
     float maxDevSec = 0.0042f;
     float wowRandomness = inst->wf_wowRandomness;
     float flutterTurbulence = inst->wf_flutterTurbulence;
+    /* what his loop reads from the instance but never writes in it */
+    const float activationRamp = inst->wf_activationRamp, ageDriftAlpha = inst->wf_ageDriftAlpha,
+                ageDepth = inst->wf_baseAgeDriftDepth, flutterDriftAlpha = inst->wf_flutterDriftAlpha,
+                flutterDepth = inst->wf_baseSpeedFlutterDepth, wowRate = inst->wf_wowRateHz,
+                flutterRate = inst->wf_flutterRateHz, slew = inst->wf_slewAlpha, baseL = inst->wf_baseDelaySamplesL,
+                baseR = inst->wf_baseDelaySamplesR;
+    float depthSlow = sqrtf(fmaxf(inst->wf_depthShape, 0.0f));
+    /* 0.45 * depthSlow rounded on its own, as his loop had it (its two sums sat in different blocks there, so the
+       compiler could not fuse them; here they would be, and a few noise mixes would round differently) */
+    float depthSlow45 = 0.45f * depthSlow;
+    __asm__("" : "+t"(depthSlow45));
+    /* and what it carries from sample to sample */
+    uint32_t rs = inst->randState;
+    float wowNL = inst->wf_wowNoiseStateL, wowNR = inst->wf_wowNoiseStateR, fltNL = inst->wf_flutterNoiseStateL,
+          fltNR = inst->wf_flutterNoiseStateR, driftL = inst->wf_driftL, driftR = inst->wf_driftR,
+          jitL = inst->wf_flutterJitL, jitR = inst->wf_flutterJitR, wowPhL = inst->wf_wowPhaseL,
+          wowPhR = inst->wf_wowPhaseR, fltPhL = inst->wf_fltPhaseL, fltPhR = inst->wf_fltPhaseR,
+          readL = inst->wf_readStateL, readR = inst->wf_readStateR;
     for (int i = 0; i < size; i++) {
-        float xL = inL[i], xR = inR[i];
-        float targetCrossfade = (inst->wf_activationRamp > 0.001f || hasBaselineDrift) ? 1.0f : inst->wf_activationRamp;
+        float xL = left[i], xR = right[i];
+        float targetCrossfade = (activationRamp > 0.001f || hasBaselineDrift) ? 1.0f : activationRamp;
         crossfadeGain += (targetCrossfade - crossfadeGain) * crossfadeAlpha;
         float wowNoiseAlpha = 0.00018f * (1.0f + wowRandomness);
         float flutterNoiseAlpha = 0.00025f * (1.0f + flutterTurbulence);
-        inst->wf_wowNoiseStateL += (v2_WF_NextRandCentered(inst) - inst->wf_wowNoiseStateL) * wowNoiseAlpha;
-        inst->wf_wowNoiseStateR += (v2_WF_NextRandCentered(inst) - inst->wf_wowNoiseStateR) * wowNoiseAlpha;
-        inst->wf_flutterNoiseStateL += (v2_WF_NextRandCentered(inst) - inst->wf_flutterNoiseStateL) * flutterNoiseAlpha;
-        inst->wf_flutterNoiseStateR += (v2_WF_NextRandCentered(inst) - inst->wf_flutterNoiseStateR) * flutterNoiseAlpha;
-        if (inst->wf_ageDriftAlpha > 0.0f) {
-            float targetL = v2_WF_NextRandCentered(inst) * inst->wf_baseAgeDriftDepth;
-            float targetR = targetL + 0.12f * v2_WF_NextRandCentered(inst) * inst->wf_baseAgeDriftDepth;
-            inst->wf_driftL += (targetL - inst->wf_driftL) * inst->wf_ageDriftAlpha;
-            inst->wf_driftR += (targetR - inst->wf_driftR) * inst->wf_ageDriftAlpha;
+        wowNL += (ts_rand_centered(&rs) - wowNL) * wowNoiseAlpha;
+        wowNR += (ts_rand_centered(&rs) - wowNR) * wowNoiseAlpha;
+        fltNL += (ts_rand_centered(&rs) - fltNL) * flutterNoiseAlpha;
+        fltNR += (ts_rand_centered(&rs) - fltNR) * flutterNoiseAlpha;
+        if (ageDriftAlpha > 0.0f) {
+            float targetL = ts_rand_centered(&rs) * ageDepth;
+            float targetR = targetL + 0.12f * ts_rand_centered(&rs) * ageDepth;
+            driftL += (targetL - driftL) * ageDriftAlpha;
+            driftR += (targetR - driftR) * ageDriftAlpha;
         } else {
-            inst->wf_driftL *= 0.9996f;
-            inst->wf_driftR *= 0.9996f;
+            driftL *= 0.9996f;
+            driftR *= 0.9996f;
         }
-        if (inst->wf_flutterDriftAlpha > 0.0f) {
-            float targetL = v2_WF_NextRandCentered(inst) * inst->wf_baseSpeedFlutterDepth;
-            float targetR = targetL + 0.08f * v2_WF_NextRandCentered(inst) * inst->wf_baseSpeedFlutterDepth;
-            inst->wf_flutterJitL += (targetL - inst->wf_flutterJitL) * inst->wf_flutterDriftAlpha;
-            inst->wf_flutterJitR += (targetR - inst->wf_flutterJitR) * inst->wf_flutterDriftAlpha;
+        if (flutterDriftAlpha > 0.0f) {
+            float targetL = ts_rand_centered(&rs) * flutterDepth;
+            float targetR = targetL + 0.08f * ts_rand_centered(&rs) * flutterDepth;
+            jitL += (targetL - jitL) * flutterDriftAlpha;
+            jitR += (targetR - jitR) * flutterDriftAlpha;
         } else {
-            inst->wf_flutterJitL *= 0.9996f;
-            inst->wf_flutterJitR *= 0.9996f;
+            jitL *= 0.9996f;
+            jitR *= 0.9996f;
         }
-        inst->wf_wowPhaseL += inst->wf_wowRateHz * invSr;
-        if (inst->wf_wowPhaseL >= 1.0f) inst->wf_wowPhaseL -= 1.0f;
-        inst->wf_fltPhaseL += inst->wf_flutterRateHz * invSr;
-        if (inst->wf_fltPhaseL >= 1.0f) inst->wf_fltPhaseL -= 1.0f;
-        inst->wf_wowPhaseR += inst->wf_wowRateHz * 1.03f * invSr;
-        if (inst->wf_wowPhaseR >= 1.0f) inst->wf_wowPhaseR -= 1.0f;
-        inst->wf_fltPhaseR += inst->wf_flutterRateHz * 0.97f * invSr;
-        if (inst->wf_fltPhaseR >= 1.0f) inst->wf_fltPhaseR -= 1.0f;
-        float depthSlow = sqrtf(fmaxf(inst->wf_depthShape, 0.0f));
-        float wowNoiseMix = Clamp(wowRandomness * (0.10f + 0.45f * depthSlow), 0.0f, 0.65f);
-        float flutterNoiseMix = Clamp(flutterTurbulence * (0.12f + 0.45f * depthSlow), 0.0f, 0.7f);
-        float wowShapeL = (1.0f - wowNoiseMix) * ts_sin_turn(inst->wf_wowPhaseL) + wowNoiseMix * inst->wf_wowNoiseStateL;
-        float flutterShapeL = (1.0f - flutterNoiseMix) * ts_sin_turn(inst->wf_fltPhaseL) + flutterNoiseMix * inst->wf_flutterNoiseStateL;
-        float wowShapeR = (1.0f - wowNoiseMix) * ts_sin_turn(inst->wf_wowPhaseR) + wowNoiseMix * inst->wf_wowNoiseStateR;
-        float flutterShapeR = (1.0f - flutterNoiseMix) * ts_sin_turn(inst->wf_fltPhaseR) + flutterNoiseMix * inst->wf_flutterNoiseStateR;
+        /* his rate * (1 / sample rate) is added fused (one rounding), as the compiler built it from his loop */
+        wowPhL = __builtin_fmaf(wowRate, invSr, wowPhL);
+        if (wowPhL >= 1.0f) wowPhL -= 1.0f;
+        fltPhL = __builtin_fmaf(flutterRate, invSr, fltPhL);
+        if (fltPhL >= 1.0f) fltPhL -= 1.0f;
+        wowPhR = __builtin_fmaf(wowRate * 1.03f, invSr, wowPhR);
+        if (wowPhR >= 1.0f) wowPhR -= 1.0f;
+        fltPhR = __builtin_fmaf(flutterRate * 0.97f, invSr, fltPhR);
+        if (fltPhR >= 1.0f) fltPhR -= 1.0f;
+        float wowNoiseMix = Clamp(wowRandomness * (0.10f + depthSlow45), 0.0f, 0.65f);
+        float flutterNoiseMix = Clamp(flutterTurbulence * (0.12f + depthSlow45), 0.0f, 0.7f);
+        float wowShapeL = (1.0f - wowNoiseMix) * ts_sin_turn(wowPhL) + wowNoiseMix * wowNL;
+        float flutterShapeL = (1.0f - flutterNoiseMix) * ts_sin_turn(fltPhL) + flutterNoiseMix * fltNL;
+        float wowShapeR = (1.0f - wowNoiseMix) * ts_sin_turn(wowPhR) + wowNoiseMix * wowNR;
+        float flutterShapeR = (1.0f - flutterNoiseMix) * ts_sin_turn(fltPhR) + flutterNoiseMix * fltNR;
         float wowDepthL = maxWowDepthSec * wowAmt;
         float wowDepthR = maxWowDepthSec * wowAmt * 1.03f;
         float flutterDepthL = maxFlutterDepthSec * flutterAmt;
         float flutterDepthR = maxFlutterDepthSec * flutterAmt * 0.97f;
-        float devSecL = inst->wf_driftL + inst->wf_flutterJitL + wowDepthL * wowShapeL + flutterDepthL * flutterShapeL;
-        float devSecR = inst->wf_driftR + inst->wf_flutterJitR + wowDepthR * wowShapeR + flutterDepthR * flutterShapeR;
+        float devSecL = driftL + jitL + wowDepthL * wowShapeL + flutterDepthL * flutterShapeL;
+        float devSecR = driftR + jitR + wowDepthR * wowShapeR + flutterDepthR * flutterShapeR;
         float devSamplesL = devSecL * sampleRate;
         float devSamplesR = devSecR * sampleRate;
         float maxDevSamples = maxDevSec * sampleRate;
         devSamplesL = Clamp(devSamplesL, -maxDevSamples, maxDevSamples);
         devSamplesR = Clamp(devSamplesR, -maxDevSamples, maxDevSamples);
-        float targetSamplesL = fmaxf(inst->wf_baseDelaySamplesL + devSamplesL, 0.0002f * sampleRate);
-        float targetSamplesR = fmaxf(inst->wf_baseDelaySamplesR + devSamplesR, 0.0002f * sampleRate);
-        inst->wf_readStateL = inst->wf_slewAlpha * inst->wf_readStateL + (1.0f - inst->wf_slewAlpha) * targetSamplesL;
-        inst->wf_readStateR = inst->wf_slewAlpha * inst->wf_readStateR + (1.0f - inst->wf_slewAlpha) * targetSamplesR;
-        float readIndexL = (float)inst->writeIndex - inst->wf_readStateL;
-        float readIndexR = (float)inst->writeIndex - inst->wf_readStateR;
+        float targetSamplesL = fmaxf(baseL + devSamplesL, 0.0002f * sampleRate);
+        float targetSamplesR = fmaxf(baseR + devSamplesR, 0.0002f * sampleRate);
+        readL = slew * readL + (1.0f - slew) * targetSamplesL;
+        readR = slew * readR + (1.0f - slew) * targetSamplesR;
+        float readIndexL = (float)w - readL;
+        float readIndexR = (float)w - readR;
         if (readIndexL < 0.0f) readIndexL += (float)kMaxDelaySamples;
         if (readIndexR < 0.0f) readIndexR += (float)kMaxDelaySamples;
-        float delayedL = WF_InterpolateCubic(inst->delayBufL, kMaxDelaySamples, readIndexL);
-        float delayedR = WF_InterpolateCubic(inst->delayBufR, kMaxDelaySamples, readIndexR);
-        inst->delayBufL[inst->writeIndex] = xL;
-        inst->delayBufR[inst->writeIndex] = xR;
-        inst->writeIndex++;
-        if (inst->writeIndex >= kMaxDelaySamples) inst->writeIndex = 0;
+        float delayedL = WF_InterpolateCubic(bufL, kMaxDelaySamples, readIndexL);
+        float delayedR = WF_InterpolateCubic(bufR, kMaxDelaySamples, readIndexR);
+        bufL[w] = xL;
+        bufR[w] = xR;
+        w++;
+        if (w >= kMaxDelaySamples) w = 0;
         float wet = crossfadeGain, dry = 1.0f - wet;
-        outL[i] = dry * xL + wet * delayedL;
-        outR[i] = dry * xR + wet * delayedR;
+        left[i] = dry * xL + wet * delayedL;
+        right[i] = dry * xR + wet * delayedR;
     }
     inst->wf_crossfadeGain = crossfadeGain;
+    inst->randState = rs;
+    inst->wf_wowNoiseStateL = wowNL;
+    inst->wf_wowNoiseStateR = wowNR;
+    inst->wf_flutterNoiseStateL = fltNL;
+    inst->wf_flutterNoiseStateR = fltNR;
+    inst->wf_driftL = driftL;
+    inst->wf_driftR = driftR;
+    inst->wf_flutterJitL = jitL;
+    inst->wf_flutterJitR = jitR;
+    inst->wf_wowPhaseL = wowPhL;
+    inst->wf_wowPhaseR = wowPhR;
+    inst->wf_fltPhaseL = fltPhL;
+    inst->wf_fltPhaseR = fltPhR;
+    inst->wf_readStateL = readL;
+    inst->wf_readStateR = readR;
+    inst->writeIndex = w;
 }
 
 static void v2_Tone_Init(tapescam_instance_t *inst) {
@@ -680,15 +725,6 @@ static void v2_Tone_UpdateControls(tapescam_instance_t *inst, float sampleRate) 
     Tone_ComputeShelf(&inst->tone_highShelfR, inst->tone_trebleGainDb, 6000.0f, 1, sampleRate);
 }
 
-static void v2_Tone_Process(tapescam_instance_t *inst, float *bufL, float *bufR, int size) {
-    for (int i = 0; i < size; i++) {
-        float y = Tone_ProcessBiquad(&inst->tone_lowShelfL, bufL[i]);
-        bufL[i] = Tone_ProcessBiquad(&inst->tone_highShelfL, y);
-        y = Tone_ProcessBiquad(&inst->tone_lowShelfR, bufR[i]);
-        bufR[i] = Tone_ProcessBiquad(&inst->tone_highShelfR, y);
-    }
-}
-
 static void v2_Hiss_Init(tapescam_instance_t *inst) {
     inst->hiss_targetAmount = 0.0f;
     inst->hiss_smoothedAmount = 0.0f;
@@ -716,8 +752,7 @@ static void v2_Hiss_UpdateControls(tapescam_instance_t *inst) {
     inst->hiss_noiseColorFactor = amt;
 }
 
-static float v2_Hiss_ProcessPink(tapescam_instance_t *inst, int ch, float white) {
-    float *s = inst->hiss_pinkState[ch];
+static inline float v2_Hiss_ProcessPink(float *s, float white) {
     s[0] = 0.99886f * s[0] + white * 0.0555179f;
     s[1] = 0.99332f * s[1] + white * 0.0750759f;
     s[2] = 0.96900f * s[2] + white * 0.1538520f;
@@ -734,20 +769,31 @@ static void v2_Hiss_Process(tapescam_instance_t *inst, float *left, float *right
     float colorFactor = inst->hiss_noiseColorFactor;
     float level = inst->hiss_levelLin;
     float blend = inst->hiss_stereoBlend;
+    uint32_t rs = inst->randState;
+    float pinkL[7], pinkR[7];
+    for (int k = 0; k < 7; k++) {
+        pinkL[k] = inst->hiss_pinkState[0][k];
+        pinkR[k] = inst->hiss_pinkState[1][k];
+    }
     for (int i = 0; i < size; i++) {
-        float whiteL = v2_WF_NextRandCentered(inst);
-        float whiteR = v2_WF_NextRandCentered(inst);
+        float whiteL = ts_rand_centered(&rs);
+        float whiteR = ts_rand_centered(&rs);
         float noiseL = whiteL;
         float noiseR = whiteR;
         if (colorFactor >= 0.001f) {
-            noiseL = (1.0f - colorFactor) * whiteL + colorFactor * v2_Hiss_ProcessPink(inst, 0, whiteL);
-            noiseR = (1.0f - colorFactor) * whiteR + colorFactor * v2_Hiss_ProcessPink(inst, 1, whiteR);
+            noiseL = (1.0f - colorFactor) * whiteL + colorFactor * v2_Hiss_ProcessPink(pinkL, whiteL);
+            noiseR = (1.0f - colorFactor) * whiteR + colorFactor * v2_Hiss_ProcessPink(pinkR, whiteR);
         }
         float monoNoise = 0.5f * (noiseL + noiseR);
         noiseL = monoNoise + blend * (noiseL - monoNoise);
         noiseR = monoNoise + blend * (noiseR - monoNoise);
         left[i] += noiseL * level;
         right[i] += noiseR * level;
+    }
+    inst->randState = rs;
+    for (int k = 0; k < 7; k++) {
+        inst->hiss_pinkState[0][k] = pinkL[k];
+        inst->hiss_pinkState[1][k] = pinkR[k];
     }
 }
 
@@ -773,43 +819,52 @@ static void v2_Comp_Init(tapescam_instance_t *inst, float sampleRate) {
     v2_Comp_SetMode(inst, 0, sampleRate);
 }
 
-static void v2_Comp_Process(tapescam_instance_t *inst, float *left, float *right, int size) {
-    if (inst->comp_mode == 0) return;
-    for (int i = 0; i < size; i++) {
-        float inL = left[i];
-        float inR = right[i];
-        float absL = fabsf(inL);
-        float absR = fabsf(inR);
-        float envCoeffL = (absL > inst->comp_envelopeL) ? inst->comp_attackCoeff : inst->comp_releaseCoeff;
-        float envCoeffR = (absR > inst->comp_envelopeR) ? inst->comp_attackCoeff : inst->comp_releaseCoeff;
-        inst->comp_envelopeL = envCoeffL * inst->comp_envelopeL + (1.0f - envCoeffL) * absL;
-        inst->comp_envelopeR = envCoeffR * inst->comp_envelopeR + (1.0f - envCoeffR) * absR;
-        float targetGainL, targetGainR;
-        if (inst->comp_envelopeL < inst->comp_threshold) {
-            float reduction = inst->comp_threshold - inst->comp_envelopeL;
-            float normalizedReduction = reduction / inst->comp_threshold;
-            targetGainL = (1.0f + (inst->comp_maxBoost - 1.0f) * normalizedReduction) * inst->comp_makeupGain;
-        } else {
-            targetGainL = inst->comp_makeupGain;
+/* his v2_Tone_Process, then his v2_Comp_Process (when on), in one pass; neither mixes the channels, so one channel
+   after the other */
+static void v2_ToneComp_Process(tapescam_instance_t *inst, float *left, float *right, int size) {
+    const int comp = inst->comp_mode;
+    const float attack = inst->comp_attackCoeff, release = inst->comp_releaseCoeff, threshold = inst->comp_threshold,
+                maxBoost = inst->comp_maxBoost, makeup = inst->comp_makeupGain;
+    const float maxAllowedGain = comp == 2 ? 15.0f : 8.0f;
+    for (int ch = 0; ch < 2; ch++) {
+        float *x = ch ? right : left;
+        ToneBiquad lo = ch ? inst->tone_lowShelfR : inst->tone_lowShelfL;
+        ToneBiquad hi = ch ? inst->tone_highShelfR : inst->tone_highShelfL;
+        float env = ch ? inst->comp_envelopeR : inst->comp_envelopeL;
+        float gain = ch ? inst->comp_smoothedGainR : inst->comp_smoothedGainL;
+        for (int i = 0; i < size; i++) {
+            float in = Tone_ProcessBiquad(&hi, Tone_ProcessBiquad(&lo, x[i]));
+            if (comp != 0) {
+                float a = fabsf(in);
+                float envCoeff = (a > env) ? attack : release;
+                env = envCoeff * env + (1.0f - envCoeff) * a;
+                float targetGain;
+                if (env < threshold) {
+                    float reduction = threshold - env;
+                    float normalizedReduction = reduction / threshold;
+                    targetGain = (1.0f + (maxBoost - 1.0f) * normalizedReduction) * makeup;
+                } else {
+                    targetGain = makeup;
+                }
+                float smoothCoeff = (targetGain < gain) ? 0.2f : 0.000125f;
+                gain += (targetGain - gain) * smoothCoeff;
+                float cappedGain = fminf(gain, maxAllowedGain);
+                float maxGain = a > 0.001f ? 0.9f / a : cappedGain;
+                in = in * fminf(cappedGain, maxGain);
+            }
+            x[i] = in;
         }
-        if (inst->comp_envelopeR < inst->comp_threshold) {
-            float reduction = inst->comp_threshold - inst->comp_envelopeR;
-            float normalizedReduction = reduction / inst->comp_threshold;
-            targetGainR = (1.0f + (inst->comp_maxBoost - 1.0f) * normalizedReduction) * inst->comp_makeupGain;
+        if (ch) {
+            inst->tone_lowShelfR = lo;
+            inst->tone_highShelfR = hi;
+            inst->comp_envelopeR = env;
+            inst->comp_smoothedGainR = gain;
         } else {
-            targetGainR = inst->comp_makeupGain;
+            inst->tone_lowShelfL = lo;
+            inst->tone_highShelfL = hi;
+            inst->comp_envelopeL = env;
+            inst->comp_smoothedGainL = gain;
         }
-        float smoothCoeffL = (targetGainL < inst->comp_smoothedGainL) ? 0.2f : 0.000125f;
-        float smoothCoeffR = (targetGainR < inst->comp_smoothedGainR) ? 0.2f : 0.000125f;
-        inst->comp_smoothedGainL += (targetGainL - inst->comp_smoothedGainL) * smoothCoeffL;
-        inst->comp_smoothedGainR += (targetGainR - inst->comp_smoothedGainR) * smoothCoeffR;
-        float maxAllowedGain = inst->comp_mode == 2 ? 15.0f : 8.0f;
-        float cappedGainL = fminf(inst->comp_smoothedGainL, maxAllowedGain);
-        float cappedGainR = fminf(inst->comp_smoothedGainR, maxAllowedGain);
-        float maxGainL = absL > 0.001f ? 0.9f / absL : cappedGainL;
-        float maxGainR = absR > 0.001f ? 0.9f / absR : cappedGainR;
-        left[i] = inL * fminf(cappedGainL, maxGainL);
-        right[i] = inR * fminf(cappedGainR, maxGainR);
     }
 }
 
@@ -858,86 +913,97 @@ static void v2_Dropout_SetParamsForAge(tapescam_instance_t *inst, int age) {
     inst->dropout_cluster_window = 0.0f;
 }
 
-static void v2_Dropout_TriggerEvent(tapescam_instance_t *inst, int ch) {
-    float depthDb = inst->dropout_depth_min_db + v2_WF_NextRand(inst) * (inst->dropout_depth_max_db - inst->dropout_depth_min_db);
+/* his TriggerEvent / AdvanceState / Process, on local copies of the two channels' states and of randState */
+static void v2_Dropout_TriggerEvent(const tapescam_instance_t *inst, uint32_t *rs, TS_Dropout *d) {
+    float depthDb = inst->dropout_depth_min_db + ts_rand(rs) * (inst->dropout_depth_max_db - inst->dropout_depth_min_db);
     float minGain = dBToLin(depthDb);
-    float durMs = inst->dropout_dur_min_ms + v2_WF_NextRand(inst) * (inst->dropout_dur_max_ms - inst->dropout_dur_min_ms);
+    float durMs = inst->dropout_dur_min_ms + ts_rand(rs) * (inst->dropout_dur_max_ms - inst->dropout_dur_min_ms);
     int totalSamples = (int)(durMs * 0.001f * SAMPLE_RATE);
     int attackSamples = totalSamples / 5;
     int holdSamples = totalSamples / 2;
     int releaseSamples = totalSamples - attackSamples - holdSamples;
-    inst->dropout_state[ch].active = 1;
-    inst->dropout_state[ch].stage = 0;
-    inst->dropout_state[ch].stage_samples = 0;
-    inst->dropout_state[ch].attack_samples = attackSamples;
-    inst->dropout_state[ch].hold_samples = holdSamples;
-    inst->dropout_state[ch].release_samples = releaseSamples;
-    inst->dropout_state[ch].min_gain = minGain;
-    inst->dropout_state[ch].env = 1.0f;
+    d->active = 1;
+    d->stage = 0;
+    d->stage_samples = 0;
+    d->attack_samples = attackSamples;
+    d->hold_samples = holdSamples;
+    d->release_samples = releaseSamples;
+    d->min_gain = minGain;
+    d->env = 1.0f;
 }
 
-static float v2_Dropout_AdvanceState(tapescam_instance_t *inst, int ch) {
-    if (!inst->dropout_state[ch].active)
+static inline float v2_Dropout_AdvanceState(TS_Dropout *d) {
+    if (!d->active)
         return 1.0f;
-    float env = inst->dropout_state[ch].env;
-    float minGain = inst->dropout_state[ch].min_gain;
-    int stage = inst->dropout_state[ch].stage;
-    inst->dropout_state[ch].stage_samples++;
+    float env = d->env;
+    float minGain = d->min_gain;
+    int stage = d->stage;
+    d->stage_samples++;
     if (stage == 0) {
-        if (inst->dropout_state[ch].attack_samples > 0) {
-            float t = (float)inst->dropout_state[ch].stage_samples / (float)inst->dropout_state[ch].attack_samples;
+        if (d->attack_samples > 0) {
+            float t = (float)d->stage_samples / (float)d->attack_samples;
             env = 1.0f - t * (1.0f - minGain);
         }
-        if (inst->dropout_state[ch].stage_samples >= inst->dropout_state[ch].attack_samples) {
-            inst->dropout_state[ch].stage = 1;
-            inst->dropout_state[ch].stage_samples = 0;
+        if (d->stage_samples >= d->attack_samples) {
+            d->stage = 1;
+            d->stage_samples = 0;
             env = minGain;
         }
     } else if (stage == 1) {
         env = minGain;
-        if (inst->dropout_state[ch].stage_samples >= inst->dropout_state[ch].hold_samples) {
-            inst->dropout_state[ch].stage = 2;
-            inst->dropout_state[ch].stage_samples = 0;
+        if (d->stage_samples >= d->hold_samples) {
+            d->stage = 2;
+            d->stage_samples = 0;
         }
     } else {
-        if (inst->dropout_state[ch].release_samples > 0) {
-            float t = (float)inst->dropout_state[ch].stage_samples / (float)inst->dropout_state[ch].release_samples;
+        if (d->release_samples > 0) {
+            float t = (float)d->stage_samples / (float)d->release_samples;
             env = minGain + t * (1.0f - minGain);
         }
-        if (inst->dropout_state[ch].stage_samples >= inst->dropout_state[ch].release_samples) {
-            inst->dropout_state[ch].active = 0;
+        if (d->stage_samples >= d->release_samples) {
+            d->active = 0;
             env = 1.0f;
         }
     }
-    inst->dropout_state[ch].env = env;
+    d->env = env;
     return env;
 }
 
 static void v2_Dropout_Process(tapescam_instance_t *inst, float *left, float *right, int size) {
     if (inst->dropout_rate_hz <= 0.0f) return;
     float triggerProb = inst->dropout_rate_hz / SAMPLE_RATE;
+    const float clusterProb = inst->dropout_cluster_prob, monoLink = inst->dropout_mono_link,
+                minRest = inst->dropout_min_rest_sec;
+    float rest = inst->dropout_rest_samples, window = inst->dropout_cluster_window;
+    uint32_t rs = inst->randState;
+    TS_Dropout d0 = inst->dropout_state[0], d1 = inst->dropout_state[1];
     for (int i = 0; i < size; i++) {
-        if (inst->dropout_rest_samples > 0.0f)
-            inst->dropout_rest_samples -= 1.0f;
-        if (inst->dropout_cluster_window > 0.0f)
-            inst->dropout_cluster_window -= 1.0f;
-        if (inst->dropout_rest_samples <= 0.0f && !inst->dropout_state[0].active && !inst->dropout_state[1].active) {
+        if (rest > 0.0f)
+            rest -= 1.0f;
+        if (window > 0.0f)
+            window -= 1.0f;
+        if (rest <= 0.0f && !d0.active && !d1.active) {
             float effectiveProb = triggerProb;
-            if (inst->dropout_cluster_window > 0.0f)
-                effectiveProb *= (1.0f + inst->dropout_cluster_prob * 10.0f);
-            if (v2_WF_NextRand(inst) < effectiveProb) {
-                v2_Dropout_TriggerEvent(inst, 0);
-                if (v2_WF_NextRand(inst) < inst->dropout_mono_link)
-                    v2_Dropout_TriggerEvent(inst, 1);
-                inst->dropout_rest_samples = inst->dropout_min_rest_sec * SAMPLE_RATE;
-                inst->dropout_cluster_window = 0.3f * SAMPLE_RATE;
+            if (window > 0.0f)
+                effectiveProb *= (1.0f + clusterProb * 10.0f);
+            if (ts_rand(&rs) < effectiveProb) {
+                v2_Dropout_TriggerEvent(inst, &rs, &d0);
+                if (ts_rand(&rs) < monoLink)
+                    v2_Dropout_TriggerEvent(inst, &rs, &d1);
+                rest = minRest * SAMPLE_RATE;
+                window = 0.3f * SAMPLE_RATE;
             }
         }
-        float gainL = v2_Dropout_AdvanceState(inst, 0);
-        float gainR = v2_Dropout_AdvanceState(inst, 1);
+        float gainL = v2_Dropout_AdvanceState(&d0);
+        float gainR = v2_Dropout_AdvanceState(&d1);
         left[i] *= gainL;
         right[i] *= gainR;
     }
+    inst->dropout_rest_samples = rest;
+    inst->dropout_cluster_window = window;
+    inst->randState = rs;
+    inst->dropout_state[0] = d0;
+    inst->dropout_state[1] = d1;
 }
 
 static void v2_ApplyAgeSpeedModifiers(tapescam_instance_t *inst) {
@@ -970,18 +1036,6 @@ static void v2_ApplyAgeSpeedModifiers(tapescam_instance_t *inst) {
     v2_WF_SetBaselineMotion(inst, ageNorm, inst->param_wobble * speedDriftAmount);
     inst->hiss_stereoBlend = inst->param_widen ? 1.0f : 0.0f;
     inst->wf_stereoBlend = inst->param_widen ? 1.0f : 0.0f;
-}
-
-static void v2_Width_Process(tapescam_instance_t *inst, float *left, float *right, int size) {
-    if (!inst->param_widen) return;
-    const float width = 1.35f;
-    for (int i = 0; i < size; i++) {
-        float mid = 0.5f * (left[i] + right[i]);
-        float side = 0.5f * (left[i] - right[i]);
-        side *= width;
-        left[i] = mid + side;
-        right[i] = mid - side;
-    }
 }
 
 /* ============================================================================ the Blackbox side */
@@ -1102,26 +1156,32 @@ void tapescam_block(uint8_t *mem, const struct tapescam_params *p, float *l, flo
     apply(inst, p);
     while (n > 0) {
         int chunk = n > CHUNK ? CHUNK : n;
-        float inputGain = inst->param_input;
-        for (int i = 0; i < chunk; i++) {
-            l[i] *= inputGain;
-            r[i] *= inputGain;
-        }
+        /* his chunk: input gain, the four control updates (they do not read the signal), then the stages in his order */
         v2_TapeSat_UpdateControls(inst);
         v2_WF_UpdateControls(inst);
         v2_Tone_UpdateControls(inst, SAMPLE_RATE);
         v2_Hiss_UpdateControls(inst);
-        v2_GS_Process(inst, l, r, chunk);
+        v2_GS_Process(inst, l, r, chunk, inst->param_input);
         v2_TapeSat_Process(inst, l, r, chunk);
-        v2_WF_Process(inst, l, r, l, r, chunk, SAMPLE_RATE);
+        v2_WF_Process(inst, l, r, chunk, SAMPLE_RATE);
         v2_Hiss_Process(inst, l, r, chunk);
         v2_Dropout_Process(inst, l, r, chunk);
-        v2_Tone_Process(inst, l, r, chunk);
-        v2_Comp_Process(inst, l, r, chunk);
-        v2_Width_Process(inst, l, r, chunk);
+        v2_ToneComp_Process(inst, l, r, chunk);
+        /* his v2_Width_Process (Widen On), then Output and the final tanh, in one pass */
+        const int widen = inst->param_widen;
+        const float outLevel = inst->param_outputLevelLin;
         for (int i = 0; i < chunk; i++) {
-            float out_l = tanhf(l[i] * inst->param_outputLevelLin * 0.95f);
-            float out_r = tanhf(r[i] * inst->param_outputLevelLin * 0.95f);
+            float a = l[i], b = r[i];
+            if (widen) {
+                const float width = 1.35f;
+                float mid = 0.5f * (a + b);
+                float side = 0.5f * (a - b);
+                side *= width;
+                a = mid + side;
+                b = mid - side;
+            }
+            float out_l = tanhf(a * outLevel * 0.95f);
+            float out_r = tanhf(b * outLevel * 0.95f);
             l[i] = Clamp(out_l, -1.0f, 1.0f);
             r[i] = Clamp(out_r, -1.0f, 1.0f);
         }

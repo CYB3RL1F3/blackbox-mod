@@ -63,6 +63,7 @@ typedef uint32_t (*vfn)(void *obj);
 #define fw_wdg_stamp ((stamp_fn)FN(0x080469c4))
 #define fw_param_name ((name_fn)FN(0x0808e33c)) /* setting id -> xml name (the registry), 0 if none */
 #define fw_src_name ((name_fn)FN(0x0808e3d0))   /* modulation source code -> xml name */
+const char *sx_src_name(uint32_t code);         /* ... with SEQ's "seq<N>g<G>" (rename_thunk.S -> seqpage.c) */
 #define fw_enum_name ((name_fn)FN(0x0808e45c))  /* jack / output code -> xml name */
 #define fw_mod_get ((get_fn)FN(0x08094a30))     /* cell's modulation slot i -> 12-byte record */
 #define fw_slice_get ((get_fn)FN(0x08093c9e))   /* slice list i -> u32 */
@@ -327,7 +328,7 @@ static void modsources(void *prn, uint8_t *cell)
         }
         else
         {
-            s = fw_src_name(m.src);
+            s = sx_src_name(m.src);
             if (s)
                 attr_str(prn, S_SRC, s);
         }
@@ -378,6 +379,8 @@ static void sequence(void *prn, uint8_t *seq, int row, int column, int layer, in
                 attr_int(prn, S_VELOCITY, ev.velocity);
             if (ev.cond)
                 attr_int(prn, S_COND, ev.cond);
+            if (value2)
+                attr_int(prn, S_VALUE2, value2);   /* a ratchet's hit count (ratchet.h); stock's reader keeps it (seqfix.py) */
             break;
         case 2:
             attr_str(prn, S_TYPE, S_AUTO);

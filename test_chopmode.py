@@ -370,7 +370,10 @@ def entries_now():
     return [struct.unpack("<HHi", bytes(e.uc.mem_read(ARR + 8 * k, 8)))[::2] for k in range(n)]
 
 
-EMPTY = [(0x8B, 0), (0x14D, 0), (0x18B, 0), (0x13D, 0), (0x13E, 50), (0xDF, 1), (0x93, 0)]
+EMPTY = [(0x8B, 0), (0x14D, 0), (0x18B, 0), (0x13D, 0), (0x13E, 50), (0xDF, 1), (0x93, 0),
+         (0x192, 0), (0x193, 1000), (0x163, 9), (0x165, 0), (0x164, 0), (0x13F, 0), (0x140, 0), (0x141, 0), (0x142, 1)]
+# (the second line: the rest of chop_defaults' rows, which every pad cell carries from its birth; a store that has lost
+#  one gets it back when the pad is made Oscillator / Wavetable: test_wtheal.py)
 res = {}
 again_sets = []
 for kind, pos in ((0x4C, 8), (0x4C, 7), (3, 8)):

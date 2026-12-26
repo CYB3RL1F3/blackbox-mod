@@ -108,7 +108,9 @@ struct fstate {                  /* at filter object +4..+0x48; the stock coeffi
     float g, r, drive;           /* smoothed: SVF frequency coefficient, damping of the resonant stage, drive 0..1 */
     float s1[2][2], s2[2][2];    /* integrator states [stage][channel] */
     float phase, held[2];        /* crunch: hold phase and held sample per channel */
-    uint32_t on;                 /* what ran last block: 0 off (Filter at 0), 1 low-pass, 2 high-pass (3.3.z) */
+    uint32_t on;                 /* what ran last block: 0 off (Filter at 0), 1 low-pass, 2 high-pass (3.3.z);
+                                    2.6: | ON_WAIT while its side swap waits a block, | ON_PRIO once the knob came
+                                    back before it swapped: its next side swap does not wait */
     float next;                  /* 3.3.k: the source position the voice's next block should start at (hold_anchor) */
 };
 _Static_assert(sizeof(struct fstate) <= 0x44, "filter object +4..+0x48");
@@ -271,51 +273,21 @@ static void crunch(struct fstate *st, float **ch, int n, float rate)
     st->held[1] = held1;
 }
 
-/* Soft clip, unity gain at zero, flat at |x| = 1.5 t, ceiling t: t * (u - 4/27 u^3), u = x / t. */
+/*
+ * Soft clip, unity gain at zero, flat at |x| = 1.5 t, ceiling t: t * (u - 4/27 u^3), u = x / t.
+ * 2.5: spelled out as 2.4's compiler built it, so the fused loop below gives the very same bits: above the top the
+ * polynomial was folded at compile time (two roundings, no multiply-add), at or below the bottom it ran (with one).
+ * SEAL keeps the compiler from folding that one too.
+ */
+#define SEAL(v) __asm__("" : "+t"(v))
 static inline __attribute__((always_inline)) float soft(float x, float inv_t, float t)
 {
     float u = x * inv_t;
-    u = u > 1.5f ? 1.5f : u < -1.5f ? -1.5f : u;
+    if (u > 1.5f)
+        return t * 1.5f * (1.0f - 0.148148f * 1.5f * 1.5f);
+    u = u < -1.5f ? -1.5f : u;
+    SEAL(u);
     return t * u * (1.0f - 0.148148f * u * u);
-}
-
-/*
- * stmlib Svf::Process<FILTER_MODE_LOW_PASS / HIGH_PASS> for one channel with coefficients fixed for the block.
- * CLIP: soft-limit the band-pass integrator (the resonant loop); only used on the resonant stage while driven.
- */
-#define SVF_LOOP(OUT, NEXT_S1)                                                                                     \
-    for (int i = 0; i < n; i++) {                                                                                  \
-        float hp = (x[i] - rg * s1 - s2) * h;                                                                      \
-        float bp = g * hp + s1;                                                                                    \
-        s1 = NEXT_S1;                                                                                              \
-        float lp = g * bp + s2;                                                                                    \
-        s2 = g * bp + lp;                                                                                          \
-        x[i] = OUT;                                                                                                \
-    }
-
-static void svf(float *x, int n, float g, float r, float *s1p, float *s2p, int highpass, float limit)
-{
-    float h = 1.0f / (1.0f + r * g + g * g), rg = r + g, s1 = *s1p, s2 = *s2p;
-    if (limit > 0.0f) {
-        float inv = 1.0f / limit;
-        if (highpass)
-            SVF_LOOP(hp, soft(g * hp + bp, inv, limit))
-        else
-            SVF_LOOP(lp, soft(g * hp + bp, inv, limit))
-    } else if (highpass) {
-        SVF_LOOP(hp, g * hp + bp)
-    } else {
-        SVF_LOOP(lp, g * hp + bp)
-    }
-    *s1p = s1;
-    *s2p = s2;
-}
-
-static void drive_in(float *x, int n, float amount)
-{
-    float pre = 1.0f + 3.0f * amount;
-    for (int i = 0; i < n; i++)
-        x[i] = soft(x[i] * pre, 1.0f, 1.0f);
 }
 
 /*
@@ -391,19 +363,311 @@ static void adc_drive(float **ch, int n, float d)
     }
 }
 
-/* drive, then the two state-variable stages, in place, with the smoothed coefficients in st */
+/* n floats from s to d (word-aligned buffers): four a pass, two at a load / store (no libc here) */
+typedef uint64_t u64w __attribute__((may_alias, aligned(4)));
+static inline void copy_block(float *d, const float *s, int n)
+{
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        u64w x = *(const u64w *)(s + i), y = *(const u64w *)(s + i + 2);
+        *(u64w *)(d + i) = x;
+        *(u64w *)(d + i + 2) = y;
+    }
+    for (; i < n; i++)
+        d[i] = s[i];
+}
+
+/*
+ * Drive, then the two state-variable stages (stmlib Svf::Process<FILTER_MODE_LOW_PASS / HIGH_PASS>, coefficients fixed
+ * for the block), in place, with the smoothed coefficients in st. 2.5: one pass a sample through all three (up to 2.4 a
+ * pass each, the sample stored and loaded again between them), the two channels side by side. Each sample sees the
+ * very same float operations in the same order as 2.4's three passes, so the result is the same bit for bit
+ * (test_filter.py: a digest taken on 2.4). SEAL keeps the compiler from fusing a stage's output into the next stage's
+ * first multiply-add (one rounding fewer = a different result): in 2.4 the value went through memory there. It emits
+ * nothing. The resonant stage's band-pass integrator is soft-limited while driven.
+ */
+#define FMA(a, b, c) __builtin_fmaf(a, b, c)   /* a b + c, one rounding: what 2.4's compiler made of these (it shares
+                                                  the multiply instead when two of them sit side by side, as here) */
+#define STAGE(X, S1, S2, G, RG, H, HPF, NEXT_S1)                                                                   \
+    do {                                                                                                           \
+        float hp = (X - RG * S1 - S2) * H;                                                                         \
+        float bp = G * hp + S1;                                                                                    \
+        S1 = NEXT_S1;                                                                                              \
+        float lp = G * bp + S2;                                                                                    \
+        S2 = G * bp + lp;                                                                                          \
+        X = HPF ? hp : lp;                                                                                         \
+    } while (0)
+
+static inline __attribute__((always_inline)) float chain_c(float x, float g, float rg1, float h1, float rg2, float h2,
+                                                            float pre, float inv, float limit, float *s, int drv, int hpf,
+                                                            int clip)
+{
+    if (drv && clip) {
+        x = soft(x * pre, 1.0f, 1.0f);
+        SEAL(x);
+    }
+    STAGE(x, s[0], s[1], g, rg1, h1, hpf, g * hp + bp);
+    SEAL(x);
+    if (drv)
+        STAGE(x, s[2], s[3], g, rg2, h2, hpf, soft(g * hp + bp, inv, limit));
+    else
+        STAGE(x, s[2], s[3], g, rg2, h2, hpf, g * hp + bp);
+    return x;
+}
+#define chain(x, g, rg1, h1, rg2, h2, pre, inv, limit, s, drv, hpf) chain_c(x, g, rg1, h1, rg2, h2, pre, inv, limit, s, drv, hpf, 1)
+
+/*
+ * a, b: the two channels (b 0: one); sa, sb: each one's states, stage 1 s1 s2, stage 2 s1 s2.
+ * 2.6: the kernels (filt_kern.inc, generated, bank 2): chain()'s float operations in its order, two frames a pass, the two
+ * channels interleaved, the soft clip's ends a compare-and-select (vcmpe + vselgt keep chain()'s tests: u > 1.5 -> 1.5,
+ * then u < -1.5 -> -1.5; a NaN fails both and stays NaN, +-inf clamps). So the very same bits (test_filter.py,
+ * test_loops.py digests). Every run() block (one or two channels, clean or driven, low- or high-pass) and the switch
+ * block's X_OUT (no fade) run them. The switch block's X_IN / X_SELF stay the C loop (fused_x): a kernel plus a fade
+ * pass of its own costs more than the C loop with the fade inline (test_loops.py: no switch block above the base's
+ * instructions). Family v = 3 (x00d1: no clip, driven) is no longer picked.
+ */
+#include "filt_kern.inc"
+typedef void (*fk_fn)(float *src_a, float *src_b, int n, void *k);
+struct fk { float c[12]; float s[8]; float *dst[2]; };
+_Static_assert(sizeof(struct fk) == 88, "gen_fk2.py: dst at +80");
+/* v: 0 = in place (clip as drv), 1 = src -> dst (clip as drv), 2 = clip + store back (drv), 3 = no clip (drv) */
+static fk_fn fk_pick(int v, int drv, int hpf, int st)
+{
+    static const fk_fn t[4][2][2][2] = {   /* [v][drv][hpf][st] */
+        {{{(fk_fn)fk_id0h0mo, (fk_fn)fk_id0h0st}, {(fk_fn)fk_id0h1mo, (fk_fn)fk_id0h1st}},
+         {{(fk_fn)fk_id1h0mo, (fk_fn)fk_id1h0st}, {(fk_fn)fk_id1h1mo, (fk_fn)fk_id1h1st}}},
+        {{{(fk_fn)fk_x00d0h0mo, (fk_fn)fk_x00d0h0st}, {(fk_fn)fk_x00d0h1mo, (fk_fn)fk_x00d0h1st}},
+         {{(fk_fn)fk_x10d1h0mo, (fk_fn)fk_x10d1h0st}, {(fk_fn)fk_x10d1h1mo, (fk_fn)fk_x10d1h1st}}},
+        {{{0, 0}, {0, 0}}, {{(fk_fn)fk_x11d1h0mo, (fk_fn)fk_x11d1h0st}, {(fk_fn)fk_x11d1h1mo, (fk_fn)fk_x11d1h1st}}},
+        {{{0, 0}, {0, 0}}, {{(fk_fn)fk_x00d1h0mo, (fk_fn)fk_x00d1h0st}, {(fk_fn)fk_x00d1h1mo, (fk_fn)fk_x00d1h1st}}},
+    };
+    return t[v][drv][hpf][st];
+}
+
+static inline __attribute__((always_inline)) void kern(int v, float *a, float *b, float *da, float *db, int n, float g,
+                                                        float r, float pre, float *sa, float *sb, int drv, int hpf,
+                                                        float limit)
+{
+    float h1 = 1.0f / FMA(g, g, FMA(R_BUTTERWORTH, g, 1.0f)), rg1 = R_BUTTERWORTH + g;   /* 1 + r g + g g, as 2.4 */
+    float h2 = 1.0f / FMA(g, g, FMA(r, g, 1.0f)), rg2 = r + g, inv = drv ? 1.0f / limit : 0.0f;
+    if (n <= 0)
+        return;
+    struct fk k = {{pre, 1.5f, -1.5f, 0.148148f, rg1, h1, g, rg2, h2, inv, limit, 1.0f},
+                   {sa[0], sa[1], sa[2], sa[3], 0, 0, 0, 0}, {da, db}};
+    if (b)
+        k.s[4] = sb[0], k.s[5] = sb[1], k.s[6] = sb[2], k.s[7] = sb[3];
+    fk_pick(v, drv, hpf, b != 0)(a, b, n, &k);
+    sa[0] = k.s[0], sa[1] = k.s[1], sa[2] = k.s[2], sa[3] = k.s[3];
+    if (b)
+        sb[0] = k.s[4], sb[1] = k.s[5], sb[2] = k.s[6], sb[3] = k.s[7];
+}
+
+static inline __attribute__((always_inline)) void fused(float *a, float *b, int n, float g, float r, float pre,
+                                                         float *sa, float *sb, int drv, int hpf, float limit)
+{
+    kern(0, a, b, a, b, n, g, r, pre, sa, sb, drv, hpf, limit);
+}
+
 static void run(struct fstate *st, float **ch, int n, int hp)
 {
     /* resonant stage ceiling: off below noon (clean, linear), from 4 down to 1 as drive rises */
-    float limit = st->drive > 0.001f ? 4.0f - 3.0f * st->drive : 0.0f;
+    int drv = st->drive > 0.001f;
+    float limit = drv ? FMA(-3.0f, st->drive, 4.0f) : 0.0f, pre = FMA(3.0f, st->drive, 1.0f);   /* 2.4's roundings */
+    float *a = ch[0], *b = ch[1], s[2][4];
     for (int c = 0; c < 2; c++) {
-        if (!ch[c])
-            continue;
-        if (st->drive > 0.001f)
-            drive_in(ch[c], n, st->drive);
-        svf(ch[c], n, st->g, R_BUTTERWORTH, &st->s1[0][c], &st->s2[0][c], hp, 0.0f);
-        svf(ch[c], n, st->g, st->r, &st->s1[1][c], &st->s2[1][c], hp, limit);
+        s[c][0] = st->s1[0][c];
+        s[c][1] = st->s2[0][c];
+        s[c][2] = st->s1[1][c];
+        s[c][3] = st->s2[1][c];
     }
+    float *sa = s[0], *sb = s[1];
+    if (!a || a == b) {                                  /* one channel (or both on one buffer: in turn, as 2.4) */
+        if (a)
+            hp ? drv ? fused(a, 0, n, st->g, st->r, pre, sa, 0, 1, 1, limit) : fused(a, 0, n, st->g, st->r, pre, sa, 0, 0, 1, 0.0f)
+               : drv ? fused(a, 0, n, st->g, st->r, pre, sa, 0, 1, 0, limit) : fused(a, 0, n, st->g, st->r, pre, sa, 0, 0, 0, 0.0f);
+        a = b;
+        b = 0;
+        sa = sb;
+    }
+    if (a)
+        hp ? drv ? fused(a, b, n, st->g, st->r, pre, sa, sb, 1, 1, limit) : fused(a, b, n, st->g, st->r, pre, sa, sb, 0, 1, 0.0f)
+           : drv ? fused(a, b, n, st->g, st->r, pre, sa, sb, 1, 0, limit) : fused(a, b, n, st->g, st->r, pre, sa, sb, 0, 0, 0.0f);
+    for (int c = 0; c < 2; c++) {
+        st->s1[0][c] = s[c][0];
+        st->s2[0][c] = s[c][1];
+        st->s1[1][c] = s[c][2];
+        st->s2[1][c] = s[c][3];
+    }
+}
+
+/*
+ * 2.6: the switch block (filt_block's crossfade, below) of a 128-frame block, in two passes instead of four. Up to 2.5
+ * the block copied the dry signal to the scratch, ran what ran in place, ran what runs on the copy, then faded in a
+ * fourth pass. Now what ran (if anything) writes into the scratch, and what runs takes ch, fades from the scratch (or,
+ * off -> on, from its own input) and writes the result back. Per sample the very same float operations, so the very
+ * same bits (test_filter.py):
+ *  - the weight: 2.5's t += 1/128, (t t)(3 - 2t) is exact at every step (t = k / 128: k^2 (384 - 2k) / 2^21 fits a
+ *    float), so a table holds the very same values (xw, folded at compile time);
+ *  - a driven pair with the same drive (pre), both stages fed the very same soft-clipped input: what ran clips it once
+ *    and leaves it in ch, what runs takes it from there (2.5 clipped the same values twice).
+ * kind: X_OUT what ran, into o; X_IN what runs, faded from o; X_SELF what runs, faded from the dry input.
+ */
+#define XW_N 128
+#define XW(k) ((float)((k) * (k)) * (1.0f / 16384.0f) * ((float)(384 - 2 * (k)) * (1.0f / 128.0f)))
+#define XW8(k) XW(k), XW(k + 1), XW(k + 2), XW(k + 3), XW(k + 4), XW(k + 5), XW(k + 6), XW(k + 7)
+static const float xw[XW_N] = {XW8(1), XW8(9), XW8(17), XW8(25), XW8(33), XW8(41), XW8(49), XW8(57), XW8(65), XW8(73),
+                               XW8(81), XW8(89), XW8(97), XW8(105), XW8(113), XW8(121)};
+#define X_OUT  0
+#define X_IN   1
+#define X_SELF 2
+static inline __attribute__((always_inline)) float xfade(float y, float o, float w)
+{
+    SEAL(y);                                             /* 2.5 stored y and loaded it: keep it a rounded float */
+    return FMA(y - o, w, o);                             /* a += w (da - a), as 2.5's fade loop: one multiply-add */
+}
+
+/* shared: X_OUT stores the clipped input back into a / b, X_IN starts from it (drv only). uk: X_OUT runs the kernel
+   (run_xo). The C loop below is 2.5's, every kind (run_x: X_IN / X_SELF; its X_OUT arm is left as it was so that run_x
+   compiles to the very same code as before the kernels: same instructions, same count) */
+static inline __attribute__((always_inline)) void fused_x(float *a, float *b, float *oa, float *ob, float g, float r,
+                                                           float pre, float *sa, float *sb, int drv, int hpf,
+                                                           float limit, int kind, int shared, int z, int uk)
+{
+    if (uk && kind == X_OUT) {                           /* no fade: the kernel, into o (shared: the clipped input back) */
+        kern(drv && shared ? 2 : 1, a, b, oa, ob, XW_N, g, r, pre, sa, sb, drv, hpf, limit);
+        return;
+    }
+    int i0 = kind == X_SELF ? z : 0;                     /* only from off: X_OUT / X_IN always start at frame 0 */
+    float h1 = 1.0f / FMA(g, g, FMA(R_BUTTERWORTH, g, 1.0f)), rg1 = R_BUTTERWORTH + g;
+    float h2 = 1.0f / FMA(g, g, FMA(r, g, 1.0f)), rg2 = r + g, inv = drv ? 1.0f / limit : 0.0f;
+    int clip = !shared;                                  /* shared: X_OUT clips below, once; X_IN takes that */
+    float u[4] = {sa[0], sa[1], sa[2], sa[3]}, v[4];
+    if (b) {
+        v[0] = sb[0], v[1] = sb[1], v[2] = sb[2], v[3] = sb[3];
+        for (int i = i0; i < XW_N; i++) {
+            float x = a[i], y = b[i];
+            if (shared && kind == X_OUT) {
+                x = soft(x * pre, 1.0f, 1.0f);
+                SEAL(x);
+                y = soft(y * pre, 1.0f, 1.0f);
+                SEAL(y);
+                a[i] = x;
+                b[i] = y;
+            }
+            float p = chain_c(x, g, rg1, h1, rg2, h2, pre, inv, limit, u, drv, hpf, clip);
+            float q = chain_c(y, g, rg1, h1, rg2, h2, pre, inv, limit, v, drv, hpf, clip);
+            if (kind == X_OUT) {
+                oa[i] = p;
+                ob[i] = q;
+                continue;
+            }
+            float w = xw[i];
+            a[i] = xfade(p, kind == X_SELF ? x : oa[i], w);
+            b[i] = xfade(q, kind == X_SELF ? y : ob[i], w);
+        }
+        sb[0] = v[0], sb[1] = v[1], sb[2] = v[2], sb[3] = v[3];
+    } else
+        for (int i = i0; i < XW_N; i++) {
+            float x = a[i];
+            if (shared && kind == X_OUT) {
+                x = soft(x * pre, 1.0f, 1.0f);
+                SEAL(x);
+                a[i] = x;
+            }
+            float p = chain_c(x, g, rg1, h1, rg2, h2, pre, inv, limit, u, drv, hpf, clip);
+            if (kind == X_OUT) {
+                oa[i] = p;
+                continue;
+            }
+            a[i] = xfade(p, kind == X_SELF ? x : oa[i], xw[i]);
+        }
+    sa[0] = u[0], sa[1] = u[1], sa[2] = u[2], sa[3] = u[3];
+}
+
+#define FX(k, sh, zz) (hp ? drv ? fused_x(a, b, oa, ob, st->g, st->r, pre, sa, sb, 1, 1, limit, k, sh, zz, uk)        \
+                            : fused_x(a, b, oa, ob, st->g, st->r, pre, sa, sb, 0, 1, 0.0f, k, 0, zz, uk)            \
+                         : drv ? fused_x(a, b, oa, ob, st->g, st->r, pre, sa, sb, 1, 0, limit, k, sh, zz, uk)       \
+                               : fused_x(a, b, oa, ob, st->g, st->r, pre, sa, sb, 0, 0, 0.0f, k, 0, zz, uk))
+
+/* run(), for the switch block: 128 frames, ch[0] set and not ch[1] (filt_block checks); o = the scratch. X_SELF (from
+   off, never shared) takes in shared its first frame z instead: the +0 lead-in before it is left as it is (filt_block) */
+static inline __attribute__((always_inline)) void run_xk(struct fstate *st, float **ch, float **o, int hp, int kind,
+                                                          int shared, int uk)
+{
+    int drv = st->drive > 0.001f;
+    float limit = drv ? FMA(-3.0f, st->drive, 4.0f) : 0.0f, pre = FMA(3.0f, st->drive, 1.0f);
+    float *a = ch[0], *b = ch[1], *oa = o[0], *ob = o[1], s[2][4];
+    for (int c = 0; c < 2; c++) {
+        s[c][0] = st->s1[0][c];
+        s[c][1] = st->s2[0][c];
+        s[c][2] = st->s1[1][c];
+        s[c][3] = st->s2[1][c];
+    }
+    float *sa = s[0], *sb = s[1];
+    if (kind == X_OUT)
+        shared ? FX(X_OUT, 1, 0) : FX(X_OUT, 0, 0);
+    else if (kind == X_IN)
+        shared ? FX(X_IN, 1, 0) : FX(X_IN, 0, 0);
+    else
+        FX(X_SELF, 0, shared);                           /* shared = z here */
+    for (int c = 0; c < 2; c++) {
+        st->s1[0][c] = s[c][0];
+        st->s2[0][c] = s[c][1];
+        st->s1[1][c] = s[c][2];
+        st->s2[1][c] = s[c][3];
+    }
+}
+
+/* X_OUT (the kernels: no fade, they win) in a function of its own, so the kernel block (struct fk) stays out of run_x's
+   frame and run_x (X_IN / X_SELF, the fade inline) is 2.5's code: no switch block costs more than before the kernels
+   (test_loops.py, every switch case). Neither is inlined into filt_block. */
+static __attribute__((noipa)) void run_xo(struct fstate *st, float **ch, float **o, int hp, int kind, int shared)
+{
+    (void)kind;                                          /* X_OUT: run_x's arguments, so filt_block's calls are as before */
+    run_xk(st, ch, o, hp, X_OUT, shared, 1);
+}
+
+static __attribute__((noipa)) void run_x(struct fstate *st, float **ch, float **o, int hp, int kind, int shared)
+{
+    run_xk(st, ch, o, hp, kind, shared, 0);
+}
+
+/*
+ * 2.6 (a sound change the owner approved): THE CENTRE CROSSING SPREAD OVER TWO BLOCKS. A side swap (low-pass <-> high-pass:
+ * the Filter knob, or its LFO, crossing the centre) runs both filters and crossfades, about twice a voice's filter work,
+ * and when several voices swap together (a chord, Poly, pads on one LFO) one block carried all of them. Now, of the side
+ * swaps asked for in a block, the 1st, 3rd, 5th ... swap there and the 2nd, 4th ... in the next block: a voice that waits
+ * runs what ran for that one block more (its coefficients held: the knob's value now belongs to the other side) and
+ * swaps in the next block whatever comes then; if the knob is back on its side by then, it just carries on. So a crossing
+ * is complete within 2 blocks (5.3 ms instead of 2.67 ms), each voice's crossfade is still one block, and no voice waits
+ * twice. Off <-> on never waits, a voice alone never waits, and a voice that does not swap sides is untouched.
+ * A voice whose wait was cut short by the knob coming back keeps its turn (ON_PRIO) until it swaps or goes off: its next
+ * side swap never waits, so a knob that crosses on every block cannot leave the same voice (always the 2nd to ask) on
+ * the wrong side; under any knob, a voice is never on the wrong side two blocks without swapping in between.
+ * The block: duck.c's duck_state.last, the engine's sample clock (duck_block writes it once a block, before the engine
+ * renders). A voice that asks again under the same clock (a rig without it) starts a new count too.
+ */
+#define XB_OFFSET (S9_OFFSET + 0x3750u)                   /* free: after PS_OFFSET's 40 B, below meter.c's 0x3760 */
+#define XB_CLOCK  (*(volatile const uint32_t *)0x2405ff74u)
+#define ON_WAIT   0x100u                                  /* fstate.on: this voice's side swap waited a block */
+#define ON_PRIO   0x200u                                  /* fstate.on: its wait was cancelled; the next swap goes */
+struct xb_state {
+    uint32_t stamp;                                       /* the clock of the block being counted */
+    const uint8_t *first;                                 /* the first voice that asked in it */
+    uint32_t asked;                                       /* side swaps asked for in it */
+};
+_Static_assert(0x3720 + 40 <= 0x3750 && 0x3750 + sizeof(struct xb_state) <= 0x3760, "between PS_OFFSET and meter.c");
+
+static int xb_wait(uint8_t *mem, const uint8_t *obj)
+{
+    volatile struct xb_state *x = (volatile struct xb_state *)(mem + XB_OFFSET);
+    uint32_t now = XB_CLOCK;
+    if (x->stamp != now || x->first == obj || !x->asked) {     /* a new block (or nothing counted yet) */
+        x->stamp = now;
+        x->first = obj;
+        x->asked = 0;
+    }
+    return (int)(x->asked++ & 1u);
 }
 
 /* The per-voice filter: filter_process (filter.c) with bank 2 live. pad = the pad object the voice belongs to. */
@@ -493,7 +757,8 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
      * swapped one output for the other. Measured on a 110 Hz sine: steps 3x and 80x the sine's own. Now a switch is
      * one block's crossfade from what ran to what runs, and a low-pass starts from the input's own level.
      */
-    int mode = knob == 0.0f ? 0 : knob > 0.0f ? 2 : 1, was = st->on <= 2 ? (int)st->on : 0;
+    unsigned on = st->on & 0xffu;                                /* without ON_WAIT / ON_PRIO */
+    int mode = knob == 0.0f ? 0 : knob > 0.0f ? 2 : 1, was = on <= 2 ? (int)on : 0;
     float g = 0.0f, r = 0.0f, drive = 0.0f;
     if (mode) {
         float hz = fw_cutoff_hz(knob < 0.0f ? knob + 1.0f : knob);
@@ -513,6 +778,8 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
         r = 1.0f / q;
     }
     if (mode == was) {                                           /* the usual block: the same side as last time */
+        if (st->on & ON_WAIT)                                    /* back on its side before its swap: it keeps its */
+            st->on = on | ON_PRIO;                               /* turn (ON_PRIO stays until it swaps or goes off) */
         if (!mode)
             return;
         st->g += SMOOTH * (g - st->g);
@@ -521,14 +788,54 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
         run(st, ch, n, mode == 2);
         return;
     }
+    if (was && mode && mem && !(st->on & (ON_WAIT | ON_PRIO)) && xb_wait(mem, obj)) {   /* a side swap that waits a block */
+        st->on = on | ON_WAIT;
+        run(st, ch, n, was == 2);                                /* what ran, its coefficients held */
+        return;
+    }
+    /* From off (a voice's first block, mostly): the leading frames that are exactly +0 in every channel (a note that
+       starts inside the block) are left as they are. The filter starts from zero states (a low-pass's at x0 = +0), and
+       zero in with zero states gives exactly +0 out and keeps every state exactly +0 (each product has a +0 factor and
+       a finite, positive one); the fade of +0 into +0 is +0. So the frames from z on see the very states and fade
+       weights they saw before, and the frames before z keep their +0: the same bits, without the work. Both switch
+       paths below use it (run_x's X_SELF starts at frame z; the general path skips z frames). */
+    int z = 0;
+    if (!was) {
+        const uint32_t *u0 = (const uint32_t *)ch[0], *u1 = (const uint32_t *)ch[1];
+        if (u1)
+            while (z < n && !(u0[z] | u1[z]))
+                z++;
+        else
+            while (z < n && !u0[z])
+                z++;
+    }
     float *xf = mem && n <= XF_FRAMES ? (float *)(mem + XF_OFFSET) : 0;
+    if (xf && mode && n == XW_N && ch[0] != ch[1]) {             /* 2.6: two passes (run_x); the rest as before */
+        float *o[2] = {xf, ch[1] ? xf + XF_FRAMES : 0};
+        float x0[2] = {ch[0][0], ch[1] ? ch[1][0] : 0.0f};       /* the dry input's first frame, for the low-pass */
+        int shared = was && st->drive > 0.001f && drive > 0.001f &&
+                     FMA(3.0f, st->drive, 1.0f) == FMA(3.0f, drive, 1.0f);   /* both clip the input the same */
+        if (was)
+            run_xo(st, ch, o, was == 2, X_OUT, shared);          /* what ran, into the scratch */
+        st->g = g;
+        st->r = r;
+        st->drive = drive;
+        for (int c = 0; c < 2; c++) {
+            float lp = mode == 1 ? x0[c] : 0.0f;
+            st->s1[0][c] = st->s1[1][c] = 0.0f;
+            st->s2[0][c] = st->s2[1][c] = lp;
+        }
+        run_x(st, ch, o, mode == 2, was ? X_IN : X_SELF, was ? shared : z);   /* what runs, faded from what ran (or the
+                                                                                   dry, from frame z) */
+        st->on = (uint32_t)mode;
+        return;
+    }
     float *dry[2] = {0, 0};
     if (xf)
         for (int c = 0; c < 2; c++)
             if (ch[c]) {
                 dry[c] = xf + c * XF_FRAMES;
-                for (int i = 0; i < n; i++)
-                    dry[c][i] = ch[c][i];
+                copy_block(dry[c] + z, ch[c] + z, n - z);
             }
     if (was && xf)
         run(st, ch, n, was == 2);                                /* what ran: its own states carry on, into ch (if it
@@ -539,25 +846,41 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
         st->drive = drive;
         float **in = xf ? dry : ch;
         for (int c = 0; c < 2; c++) {
-            float x0 = in[c] ? in[c][0] : 0.0f, lp = mode == 1 ? x0 : 0.0f;
+            float x0 = in[c] && !z ? in[c][0] : 0.0f, lp = mode == 1 ? x0 : 0.0f;   /* z > 0: frame 0 is +0 */
             st->s1[0][c] = st->s1[1][c] = 0.0f;
             st->s2[0][c] = st->s2[1][c] = lp;                    /* a low-pass's state at rest on the input level */
         }
-        run(st, in, n, mode == 2);
+        if (z < n) {
+            float *inz[2] = {in[0] ? in[0] + z : 0, in[1] ? in[1] + z : 0};
+            run(st, inz, n - z, mode == 2);
+        }
     }
     st->on = (uint32_t)mode;
     if (!xf)
         return;                                                  /* no scratch block: switched without the fade */
-    float step = 1.0f / (float)n;
-    for (int c = 0; c < 2; c++) {                                /* ch = what ran -> (dry or what runs), S-curve: */
-        if (!ch[c])                                              /* no corner at either end (a straight fade left one) */
-            continue;
-        float t = 0.0f;
-        for (int i = 0; i < n; i++) {
-            t += step;
-            ch[c][i] += t * t * (3.0f - 2.0f * t) * (dry[c][i] - ch[c][i]);
-        }
+    float step = 1.0f / (float)n, t = 0.0f;                   /* ch = what ran -> (dry or what runs), S-curve: */
+    float *a = ch[0], *b = ch[1], *da = dry[0], *db = dry[1];    /* no corner at either end (a straight fade left one) */
+    if (!a) {                                                    /* (one channel: it is in a, as before) */
+        a = b;
+        da = db;
+        b = 0;
     }
+    if (!a)
+        return;
+    for (int i = 0; i < z; i++)                                  /* the skipped frames' steps: the same t from z on */
+        t += step;
+    if (b)                                                       /* the weight once a sample for both: the very same */
+        for (int i = z; i < n; i++) {                            /* float operations, so the very same result */
+            t += step;
+            float w = t * t * (3.0f - 2.0f * t);
+            a[i] += w * (da[i] - a[i]);
+            b[i] += w * (db[i] - b[i]);
+        }
+    else
+        for (int i = z; i < n; i++) {
+            t += step;
+            a[i] += t * t * (3.0f - 2.0f * t) * (da[i] - a[i]);
+        }
 }
 
 
@@ -632,6 +955,20 @@ static void machine_read(const struct machine *m, uint8_t *mem, float rate, cons
     *newpos = idx;                       /* the stock kernels return (pointer - src) + 1, pointer = src + idx - 1 */
 }
 
+
+/* The CPU guard's view (wt_voice.c, before this voice's filter runs): 0 the filter of the voice whose filter object
+   is obj is bypassed this block (Filter at 0, and was), 1 it runs, 2 it switches (off <-> on, or sides: that block runs
+   both and crossfades; 2.6: or a side swap waits a block, running what ran). filt_block's own test, from the same values; nothing written but the modulated value's cache,
+   which filt_block's own read writes again with the same inputs. */
+int filt_runs(uint8_t *obj)
+{
+    const struct fstate *st = (const struct fstate *)(obj + 4);
+    uint8_t *params = *(uint8_t **)(obj + OBJ_PARAMS);
+    float knob = params ? fw_param(params + 8) : 0.0f;
+    unsigned on = st->on & 0xffu;                                /* without ON_WAIT / ON_PRIO (a waiting voice runs) */
+    int mode = knob == 0.0f ? 0 : knob > 0.0f ? 2 : 1, was = st->magic == MAGIC && on <= 2 ? (int)on : 0;
+    return mode != was ? 2 : mode != 0;
+}
 
 /* ---- what filter.c calls (with bank 2 live) ---- */
 

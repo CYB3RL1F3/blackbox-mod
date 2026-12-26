@@ -802,5 +802,171 @@ check("bank 2 live (unchanged): the same notes run 12 blocks, stock's filter is 
       and all(rates[v] == live["reads"][v] for v in live["reads"]) and live["peak"] > 1_000_000,
       (live["live"], live["ran"], live["crashes"][-2:], len(live["filt"]), live["reads"], rates))
 
+# 2.5: the filter runs drive, stage 1 and stage 2 in one pass a sample, the two channels side by side (filter_dsp.c run).
+# The same bits as 2.4's three passes, on random input through every path: low-pass / high-pass, drive off / on (and the
+# soft clip's top and bottom), the switch crossfade with and without its scratch block, stereo, one channel, a right channel
+# alone, both channels on one buffer, block lengths 1..256, fresh objects; a digest of every block's output and filter state,
+# taken on 2.4's build (the same script there). And what one steady block costs (128 frames, stereo, driven).
+import hashlib, random                                                # noqa: E402
+from unicorn import UC_HOOK_BLOCK                                     # noqa: E402
+from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs   # noqa: E402
+_md, _nc, _cnt = Cs(CS_ARCH_ARM, CS_MODE_THUMB + CS_MODE_MCLASS), {}, [0]
+
+
+def _onb(u, a, sz, _):
+    k = _nc.get((a, sz))
+    if k is None:
+        k = _nc[(a, sz)] = sum(1 for _ in _md.disasm_lite(bytes(u.mem_read(a, sz)), a)) or 1
+    _cnt[0] += k
+
+
+e.uc.hook_add(UC_HOOK_BLOCK, _onb)
+e.uc.ctl_flush_tb()                                                  # blocks translated before the hook count too
+set_interp(0)
+e.w32(PAD + 0x18, PAD_ROW << 8 | PAD_COL)
+rng, dig, steady = random.Random(25), hashlib.sha256(), {}
+for trial in range(300):
+    if trial % 40 == 0:
+        e.uc.mem_write(OBJ + 4, b"\xa5" * 0x80)
+        sdram(rng.random() < 0.7)
+    n = rng.choice([128, 128, 128, 64, 1, 7, 33, 256])
+    layout = rng.choice(["st", "st", "st", "mono", "right", "same"])
+    knob = rng.choice([0.0, rng.uniform(-1, 1), rng.uniform(-1, 1), -rng.random(), rng.random(), 1.0, -1.0, 1e-3])
+    res = rng.choice([0.0, 0.3, 0.5, 0.51, 1.0, rng.random(), rng.uniform(0.5, 1.0)])
+    values[PARAMS + 8], values[PARAMS + 0x44] = knob, res
+    amp = rng.choice([0.01, 0.5, 1.0, 4.0, 40.0])
+    L = [rng.uniform(-amp, amp) for _ in range(n)]
+    R = [rng.uniform(-amp, amp) for _ in range(n)]
+    e.uc.mem_write(LBUF, struct.pack(f"<{n}f", *L))
+    e.uc.mem_write(RBUF, struct.pack(f"<{n}f", *R))
+    lp, rp = {"st": (LBUF, RBUF), "mono": (LBUF, 0), "right": (0, RBUF), "same": (LBUF, LBUF)}[layout]
+    e.uc.mem_write(BUF, struct.pack("<IIIIBB", n, n, lp, rp, 0, int(rp != 0)))
+    e.call("filter_process", OBJ, BUF, PAD, 0, count=20_000_000)
+    dig.update(bytes(e.uc.mem_read(LBUF, 4 * n)) + bytes(e.uc.mem_read(RBUF, 4 * n)) + bytes(e.uc.mem_read(OBJ, 0x80)))
+for k, res in (("clean", 0.3), ("driven", 1.0)):                     # low-pass, the same side as last block
+    values[PARAMS + 8], values[PARAMS + 0x44] = -0.5, res
+    for b in range(4):
+        e.uc.mem_write(LBUF, struct.pack("<128f", *[0.4 * math.sin(2 * math.pi * 220 * (b * 128 + i) / 48000) for i in range(128)]))
+        e.uc.mem_write(RBUF, struct.pack("<128f", *[0.4 * math.sin(2 * math.pi * 330 * (b * 128 + i) / 48000) for i in range(128)]))
+        e.uc.mem_write(BUF, struct.pack("<IIIIBB", 128, 128, LBUF, RBUF, 0, 1))
+        _cnt[0] = 0
+        e.call("filter_process", OBJ, BUF, PAD, 0, count=20_000_000)
+    steady[k] = _cnt[0]
+DIGEST_24 = "5f7b8f3157e848ad"
+print(f"     random blocks digest {dig.hexdigest()[:16]}; one steady block: clean {steady['clean']:,}, driven "
+      f"{steady['driven']:,} instructions (2.4: 6,6xx / 14,3xx)")
+check("2.5 fused loop: 300 random blocks through every path give 2.4's output and filter states bit for bit (digest "
+      "taken on 2.4)", dig.hexdigest()[:16] == DIGEST_24, dig.hexdigest()[:16])
+check("2.5 fused loop: a steady 128-frame stereo block costs at most 5,900 instructions clean and 12,000 driven (2.4: "
+      "6,6xx and 14,3xx)", steady["clean"] <= 5900 and steady["driven"] <= 12000, steady)
+
+
+
+# 2.6: the steady kernels (filter_dsp.c fused, under run) in inline asm, the two channels interleaved, the soft clip's
+# ends a compare-and-select. The same bits as 2.5's C loop on two more sets, both under the unit's FZ+DN (FPSCR bits 24-25,
+# set by stock's reset handler; Unicorn starts without them):
+#  (a) the resonant stage's soft limit at both ends, low-pass and high-pass, stereo and one channel, clean and driven: Res
+#      up to full, tones at the cutoff and squares, several blocks on one side (2.5's random set above never reached the
+#      limit in low-pass, so a kernel that dropped it there passed);
+#  (b) inputs that are not a number, infinite or at least 1e30, and the blocks after them (states gone to NaN or inf),
+#      through every path: a NaN or an inf that reaches the soft clip must come out as 2.5's did (NaN stays NaN).
+# Digests taken on 2.5's C loop (the same script there). And what a steady driven stereo block costs now.
+from unicorn.arm_const import UC_ARM_REG_FPSCR                         # noqa: E402
+_fpscr0 = e.uc.reg_read(UC_ARM_REG_FPSCR)
+e.uc.reg_write(UC_ARM_REG_FPSCR, _fpscr0 | 0x03000000)
+set_interp(0)
+e.w32(PAD + 0x18, PAD_ROW << 8 | PAD_COL)
+sdram(True)
+
+
+def _blk(L, R, layout):
+    n = len(L)
+    if n:
+        e.uc.mem_write(LBUF, struct.pack(f"<{n}f", *L))
+        e.uc.mem_write(RBUF, struct.pack(f"<{n}f", *R))
+    lp, rp = {"st": (LBUF, RBUF), "mono": (LBUF, 0), "right": (0, RBUF), "same": (LBUF, LBUF)}[layout]
+    e.uc.mem_write(BUF, struct.pack("<IIIIBB", n, n, lp, rp, 0, int(rp != 0)))
+    e.call("filter_process", OBJ, BUF, PAD, 0, count=20_000_000)
+    return bytes(e.uc.mem_read(LBUF, 4 * n)) + bytes(e.uc.mem_read(RBUF, 4 * n)) + bytes(e.uc.mem_read(OBJ, 0x80))
+
+
+dig_a, reached = hashlib.sha256(), 0
+for hp in (0, 1):
+    for layout in ("st", "mono", "right"):
+        for res in (1.0, 0.95, 0.85, 0.7, 0.55, 0.5):
+            for knob_mag in ((0.95, 0.8, 0.5) if hp else (0.05, 0.15, 0.5)):   # the limit is reached at high cutoffs
+                for sig in ("tone", "square", "noise"):
+                    knob = knob_mag if hp else -knob_mag
+                    hz = curve(0x08060640, knob + 1 if knob < 0 else knob)
+                    e.uc.mem_write(OBJ + 4, b"\xa5" * 0x80)
+                    values[PARAMS + 8], values[PARAMS + 0x44] = knob, res
+                    for b in range(6):
+                        if sig == "tone":
+                            L = [f32(0.9 * math.sin(2 * math.pi * hz * (b * 128 + i) / 48000)) for i in range(128)]
+                            R = [f32(-0.9 * math.sin(2 * math.pi * hz * 1.01 * (b * 128 + i) / 48000 + 1.0)) for i in range(128)]
+                        elif sig == "noise":
+                            nr = random.Random(b * 7919 + int(hz))
+                            L = [f32(nr.uniform(-1.5, 1.5)) for i in range(128)]
+                            R = [f32(nr.uniform(-1.5, 1.5)) for i in range(128)]
+                        else:
+                            p = max(2, int(24000 / max(hz, 30.0)))
+                            L = [1.2 if ((b * 128 + i) // p) % 2 else -1.2 for i in range(128)]
+                            R = [-1.0 if ((b * 128 + i) // (p + 1)) % 2 else 1.0 for i in range(128)]
+                        dig_a.update(_blk(L, R, layout))
+                    s3 = struct.unpack("<2f", e.uc.mem_read(OBJ + 4 + 0x10 + 8, 8))     # stage-2 s1 of both channels
+                    d = drive_of(res)
+                    lim = 4 - 3 * d if d > 0.001 else None
+                    reached += bool(lim and max(abs(v) for v in s3[:2]) > 0.9 * lim)
+
+rng26, dig_b = random.Random(26), hashlib.sha256()
+SPECIAL = [float("nan"), float("inf"), float("-inf"), 3e38, -3e38, 1e30, -1e30, 1e37]
+for trial in range(400):
+    if trial % 25 == 0:
+        e.uc.mem_write(OBJ + 4, b"\xa5" * 0x80)
+        sdram(rng26.random() < 0.8)
+    n = rng26.choice([128, 128, 128, 64, 1, 7, 33, 256])
+    layout = rng26.choice(["st", "st", "mono", "right", "same"])
+    if rng26.random() < 0.5:
+        values[PARAMS + 8] = rng26.choice([0.0, rng26.uniform(-1, 1), -0.5, 0.5, 1e-3, -1e-3, 1.0, -1.0])
+        values[PARAMS + 0x44] = rng26.choice([0.0, 0.3, 0.5, 0.51, 0.75, 1.0, rng26.uniform(0.5, 1.0)])
+    amp = rng26.choice([0.01, 0.5, 1.0, 40.0])
+    L = [f32(rng26.uniform(-amp, amp)) for _ in range(n)]
+    R = [f32(rng26.uniform(-amp, amp)) for _ in range(n)]
+    if n and rng26.random() < 0.35:                               # a special value somewhere (the blocks after carry it)
+        for _ in range(rng26.choice([1, 1, 2, 5])):
+            (L if rng26.random() < 0.6 else R)[rng26.randrange(n)] = rng26.choice(SPECIAL)
+    if n and rng26.random() < 0.05:
+        L = [rng26.choice(SPECIAL + [0.0]) for _ in range(n)]
+    dig_b.update(_blk(L, R, layout))
+e.uc.reg_write(UC_ARM_REG_FPSCR, _fpscr0)
+_blocks = [0]
+_hb = e.uc.hook_add(UC_HOOK_BLOCK, lambda u, a, sz, _: _blocks.__setitem__(0, _blocks[0] + 1))
+e.uc.ctl_flush_tb()
+e.uc.mem_write(OBJ + 4, b"\xa5" * 0x80)
+values[PARAMS + 8], values[PARAMS + 0x44] = -0.5, 1.0                  # low-pass, driven, the same side as last block
+for b in range(4):
+    e.uc.mem_write(LBUF, struct.pack("<128f", *[0.4 * math.sin(2 * math.pi * 220 * (b * 128 + i) / 48000) for i in range(128)]))
+    e.uc.mem_write(RBUF, struct.pack("<128f", *[0.4 * math.sin(2 * math.pi * 330 * (b * 128 + i) / 48000) for i in range(128)]))
+    e.uc.mem_write(BUF, struct.pack("<IIIIBB", 128, 128, LBUF, RBUF, 0, 1))
+    _cnt[0] = _blocks[0] = 0
+    e.call("filter_process", OBJ, BUF, PAD, 0, count=20_000_000)
+e.uc.hook_del(_hb)
+drv26 = (_cnt[0], _blocks[0])
+DIGEST_26A, DIGEST_26B = "6c37e9d828b2b6bd", "c131faf4a0f2ad66"
+print(f"     2.6 sets: resonant limit {dig_a.hexdigest()[:16]} ({reached} of 324 runs end near the limit), NaN / inf / huge "
+      f"{dig_b.hexdigest()[:16]}; steady driven stereo block {drv26[0]:,} instructions in {drv26[1]} code blocks")
+check("2.6 asm kernels: the resonant stage's soft limit at both ends (low-pass and high-pass, stereo, left only, right "
+      "only, clean and driven, Res up to full, high cutoffs, tones, squares and noise, 1,944 blocks) gives 2.5's output and "
+      "filter states bit for bit (digest taken on 2.5)", dig_a.hexdigest()[:16] == DIGEST_26A and reached >= 20,
+      (dig_a.hexdigest()[:16], reached))
+check("2.6 asm kernels: 400 blocks with NaN, +-inf and >= 1e30 inputs (and the blocks after them) under FZ+DN give 2.5's "
+      "output and filter states bit for bit: a NaN that reaches the soft clip stays NaN (digest taken on 2.5)",
+      dig_b.hexdigest()[:16] == DIGEST_26B, dig_b.hexdigest()[:16])
+# The gain is cycles (the two channels' dependency chains interleaved, no branch per soft clip: the scratch cycle model
+# gives 15,4xx core cycles against 20,4xx); in instructions it shows as fewer, and as one code block a frame.
+check("2.6 asm kernels: a steady driven stereo block runs one code block a frame (no branch in the soft clips: <= 260 code "
+      "blocks with the call's own; 2.5: 964) and at most 11,300 instructions (2.5: 11,367); clean stays at most 5,900",
+      drv26[1] <= 260 and drv26[0] <= 11300 and steady["clean"] <= 5900, (drv26, steady))
+
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

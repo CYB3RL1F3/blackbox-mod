@@ -19,7 +19,6 @@
 #include <stdint.h>
 
 #include "fx2.h"
-#include "hicut.h"
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
@@ -79,19 +78,17 @@ void fx2_defaults_last(void *store, int param, int value)
     fw_store_add(store, P_MOD, 300);
     fw_store_add(store, P_EARLY, 500);
     fw_store_add(store, P_WIDTH, 1000);
-    fxout_defaults(store);
-    fw_store_add(store, P_HICUT, HICUT_OFF);   /* the High Cut (fx2_room.c), last: the Plate page's empty 8th slot, bottom
-                                                  right. In the store with bank 2 or without (registered either way,
-                                                  chopmode.c), so a project keeps its value; shown only with bank 2 live */
+    fxout_defaults(store);                     /* ... and the High Cut (fx2_room.c), last */
 }
 
-static void clear(float *state)
+static void clear(float *state, int lines)
 {
-    for (int i = 0; i < 12; i++) {
-        float *b = BUF(state, i);
+    for (int i = 0; lines && i < 12; i++) {
+        float *b = BUF(state, i);                       /* 8 floats a pass, two at a store (every length is 8 x k) */
         if (b)
-            for (int k = 0; k < bufs[i].len; k++)
-                b[k] = 0.0f;
+            for (float *e = b + bufs[i].len; b < e; b += 8)
+                __asm__ volatile("strd %1, %1, [%0]\n\tstrd %1, %1, [%0, #8]\n\t"
+                                 "strd %1, %1, [%0, #16]\n\tstrd %1, %1, [%0, #24]" ::"r"(b), "r"(0) : "memory");
     }
     S->er_pos = 0;
     for (int k = 0; k < 4; k++)
@@ -107,6 +104,7 @@ static void clear(float *state)
 
 #define FX2_OBJ (*(uint8_t *volatile *)0x38800b00u)    /* set by fx2_core_thunk: the reverb object (r4 there) */
 void rv_core(float *state, const float *in, float *outl, float *outr, int n);   /* hicut_thunk.S: the shared dispatcher */
+int fx_type(const void *store, unsigned param);   /* fxtype_thunk.S: stock's settings lookup, or bank 2's fx_type_b2 */
 
 /* Replaces the core call in the reverb's process method (bl @0x0806318e), via fx2_core_thunk. */
 #ifdef CPU_PROF
@@ -121,14 +119,20 @@ void fx2_core(float *state, const float *in, float *outl, float *outr, int n)
         unsigned row = (*(uint32_t *)(obj + OBJ_ID) >> 8) & 0xff;
         if (row < 5) {
             store = (const void *)(APP_FX + row * 0x18u);
-            alg = (unsigned)fw_setting(store, PARAM_TYPE);
+            alg = (unsigned)fx_type(store, PARAM_TYPE);  /* fxtype_thunk.S: with bank 2 live, the Type the lines hold
+                                                            (rv_core_b2 makes a switch: fade, clear, start) */
         }
     }
     if (alg >= ALGS || (alg == ALG_ROOM && !b2_live()))
         alg = ALG_PLATE;         /* Room lives in bank 2: without it, the plate (never a call into erased flash) */
     bkp_enable();
-    if (S->magic != MAGIC || S->alg != alg) {
-        clear(state);
+    /* The 12 lines are cleared only when the magic is already ours (an algorithm change this boot). A magic that is
+       not ours means no core has run this boot (only this function sets it, and it does so before its first core
+       call), so every line still holds the zeros FUN_08074d1c wrote at construction: clearing them again cost one
+       block +53k instructions and ~192 KB of SDRAM writes. The small state below is reset as before. */
+    uint32_t magic = S->magic;
+    if (magic != MAGIC || S->alg != alg) {
+        clear(state, magic == MAGIC);
         S->alg = alg;
         S->magic = MAGIC;
     }

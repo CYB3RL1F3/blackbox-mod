@@ -115,7 +115,7 @@ int b2_present(void);                              /* cpu.c: app build only (cho
 int j3_setting(uint32_t id);                       /* j3_xml.c: one of CYBERBOX's own settings */
 int b2_live(void);                                 /* cpu.c: the cached verdict, any task */
 void chop_rows_register(void *table);              /* chopmode_b2.c (bank 2) */
-int chop_rows_page(void *list, const void *cell);
+int chop_rows_page(void *list, const void *cell);   /* cell 0: a page other than 1 */
 int chop_mode_b2(uint8_t *app, void *ref, uint8_t *cell, int want, int pos, int extra);
 void chop_sel_b2(uint8_t *cell, int want);
 #define MODE_SLICER 2
@@ -404,14 +404,21 @@ static void rows_to_front(uint32_t *list, unsigned k)
     }
 }
 
-/* the pad view's page builder (BL @0x080b8956): ChopShop's POS page gets Chop and Roll, at the TOP */
+/* the pad view's page builder (BL @0x080b8956): ChopShop's POS page gets Chop and Roll, at the TOP. Also the Tools
+   view's (BL @0x080c523a, 2.6): its address 0x40 gives fw_cell's dummy cell, which counts as no cell, so without
+   bank 2 the page is stock's whatever the dummy holds; with bank 2 chop_rows_page sees every page, a cell only on a
+   pad's page 1 (0 elsewhere: the Tools Main page gets Monitoring there, monitor.c) */
 int chop_pages(uint8_t *app, void *ref, void *list, int page)
 {
     int r = fw_pages(app, ref, list, page);
     uint8_t *cell = fw_cell(app, ref);
-    if (r && page == 1 && b2_live() && chop_rows_page(list, cell))
+    if (page != 1 || ((uint32_t)(cell - app) >> 8) == 0x8cu)
+        cell = 0;    /* another page, or fw_cell's dummy (app + 0x8cf8, for an address outside the pads: the Tools
+                        view's; the only cell fw_cell gives in app + 0x8c00..0x8cff, a pad starts at app + 0x1840 ..
+                        0x1bd0): no cell for chop_rows_page, and is_chop(0) is 0 */
+    if (r && b2_live() && chop_rows_page(list, cell))
         return r; /* Oscillator / Wavetable: its own POS page (chopmode_b2.c) */
-    if (r && page == 1 && is_chop(cell))
+    if (r && is_chop(cell))
     {
         unsigned before = *(uint32_t *)list;
         fw_row_add(list, P_CHOP, fw_setting(cell, P_CHOP));

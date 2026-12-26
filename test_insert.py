@@ -280,29 +280,38 @@ for thunk, cls in (("insert_live_a", "Sample / Multisample"), ("insert_live_b", 
     e.uc.mem_write(p5 + 0x28, b"\x01")
     check("...and stock's own byte, when set, still comes back as it was", enter(thunk, p5)[0] == 1)
 zeros = np.zeros(N, np.float32)
-buffer(zeros, zeros)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+BLOCKS = 0x2400A58C
+
+
+def run_in(thunk, p, sp_words, regs=None, fill=None):
+    """The engine steps its block count (insert.h INS_AUDIO_BLOCKS, 0x2400a58c) once a block, and since 2.6 a line's
+    first block fades in (bank 2, insedit.c ins_input; that block is test_liveinfade.py's). The checks that use this are
+    about the blocks after it: one block starts the line, then the block they read, each from the buffer given."""
+    for _ in range(2):
+        e.w32(BLOCKS, (e.r32(BLOCKS) + 1) & 0xFFFFFFFF)
+        buffer(*fill)
+        enter(thunk, p, sp_words, regs)
+
+
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(zeros, zeros))
 gl, gr = audio()
 check("Input In 1+2: the live input lands in the pad's own mix, both channels",
       np.allclose(gl, inl, atol=1e-6) and np.allclose(gr, inr, atol=1e-6), (gl[:3], inl[:3]))
 store(5, ins=0, live=1)
 scan()
-buffer(zeros, zeros)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(zeros, zeros))
 gl, gr = audio()
 check("Input In 1: the left input goes to both sides of the pad",
       np.allclose(gl, inl, atol=1e-6) and np.allclose(gr, inl, atol=1e-6))
 store(5, ins=0, live=2)
 scan()
-buffer(zeros, zeros)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(zeros, zeros))
 gl, gr = audio()
 check("Input In 2: the right input goes to both sides", np.allclose(gl, inr, atol=1e-6) and np.allclose(gr, inr, atol=1e-6))
 voices = (0.2 * rng.uniform(-1, 1, N)).astype(np.float32)
 store(5, ins=0, live=3)
 scan()
-buffer(voices, voices)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(voices, voices))
 check("the input is ADDED to whatever the pad's voices rendered, not swapped for it",
       np.allclose(audio()[0], voices + inl, atol=1e-6))
 store(5, ins=1, ph=0, rate=400, depth=900, manual=500, fb=500, spread=0, mix=500, live=3)
@@ -322,8 +331,7 @@ store(5, ins=0, live=3)
 scan()
 pb = pad(5)
 e.uc.mem_write(pb + 0xB8C, b"\x01")
-buffer(zeros, zeros)
-enter("insert_run_b", pb, {0x14: BUF}, {UC_ARM_REG_R10: 0x24077000})
+run_in("insert_run_b", pb, {0x14: BUF}, {UC_ARM_REG_R10: 0x24077000}, fill=(zeros, zeros))
 check("Clip / Slicer: the live input reaches that pad's mix too",
       np.allclose(audio()[0], inl, atol=1e-6) and np.allclose(audio()[1], inr, atol=1e-6))
 memory(False)
@@ -365,8 +373,7 @@ for what, obj in (("a channel pointer that is not RAM", struct.pack("<IIIIBB", N
     enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
     check(f"Input on, {what}: nothing is added and nothing faults", np.allclose(audio()[0], voices))
 e.uc.mem_write(INBUS, struct.pack("<IIIIBB", N, N, INL, 0, 0, 0))
-buffer(zeros, zeros)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(zeros, zeros))
 check("a mono input bus: its one channel goes to both sides", np.allclose(audio()[0], inl, atol=1e-6) and np.allclose(audio()[1], inl, atol=1e-6))
 e.uc.mem_write(INBUS, struct.pack("<IIIIBB", N, N, INL, INR, 0, 1))
 # --- a muted pad carries no input (reported on 3.2.x: "Mute does not silence the line")
@@ -381,8 +388,7 @@ check("pad 6 muted with Input on: the input is not added, and the pad is not kep
 e.uc.mem_write(MUTED5 + 0x18, b"\x01")                         # its neighbour muted instead
 e.uc.mem_write(MUTED5, b"\x00")
 scan()
-buffer(zeros, zeros)
-enter("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1})
+run_in("insert_run_a", pad(5), {0x18: BUF, 0x1C: 1}, fill=(zeros, zeros))
 check("...unmuted again (and the pad beside it muted): the input is back", np.allclose(audio()[0], inl, atol=1e-6)
       and enter("insert_live_a", pad(5))[0] == 1)
 e.uc.mem_write(MUTED5 + 0x18, b"\x00")

@@ -85,7 +85,8 @@ PRESET = b"0:/Projects/Boot/preset.xml"
 
 STOCK_FREE = 2_146_304          # research 12-20 (fullboot.py): stock takes 64,962,560 B by the end of the GUI init
 JB2_OVER_STOCK = 1_081_104      # JOEBOX 2: 66,043,664 B taken, 1,065,200 free
-J3_BUDGET = 24_576              # CYBERBOX's own: the 69 stores a pad's settings reach at 110, not 96 (+7,728 B) + the
+J3_BUDGET = 30_416              # V2.5: + 4,240 B in the J3 block (the Waveform screen's kept layers 0x1090, src/wtwave.c). V2.3: 24,576 + 1,600 B in the J3 block (MOD sequences 0x200 src/stepmod.h, SEQ source states
+                                # 0x3d0 src/seqsrc.c, MOD page rows 0x70 src/seqpage.c). CYBERBOX's own: the 69 stores a pad's settings reach at 110, not 96 (+7,728 B) + the
                                 # J3 block (16,400 B: 0x4010, with the FX sends' 0x2e0 and FX3 / FX4's buses, state and
                                 # flanger line, 0x3200: src/fx34.c) = 24,128 B. Until the RAM fix (12-21) every cell store was
                                 # 110 (+48,720 B; the other 366 went back to 96: patches/duck.py), and this was 53,248
@@ -96,7 +97,7 @@ NOTE = '<seqevent step="0" type="note" strtks="0" pitch="60" lencount="1" lentks
 # every cell that has them; j3_xml.c leaves these out at their defaults. LFO 1 is stock's (a Sample pad's), and an
 # empty pad has none, as in stock and JOEBOX 2 (only an empty Oscillator / Wavetable pad gets it: none here).
 J3_ATTRS = ("color", "name1", "name2", "name3", "wtwave", "wtpos", "wtsweep", "wtdecay", "wtdetune", "oscshape",
-            "oscwidth", "oscsub", "oscsync", "oscfm", "oscfmratio", "wtunison")
+            "oscwidth", "oscsub", "oscsync", "oscfm", "oscfmratio", "wtunison", "euclid")   # euclid: 2.5
 
 # where main is, for the report: the stage that starts at each address
 MAIN_MARKS = {0x08044188: "main: HAL / clocks / MPU / caches / peripherals", 0x08044232: "display init FUN_08041a12",
@@ -402,6 +403,16 @@ if jb3_ok and jb3.run(jb3.e.sym["j3_block"], RET, jb3.task_stack(GUI_TASK), 10_0
 check(f"CYBERBOX takes its J3 block once at boot: one permanent allocation from j3_alloc "
       f"({', '.join(f'{n:,} B at {at}' for _, n, at in j3_takes)}), the block j3_block() returns",
       len(j3_takes) == 1 and j3_at == int(j3_takes[0][2], 16), (j3_takes, j3_at and hex(j3_at)))
+# FUN_08070bf4's sample-stream buffers: 615 x 2 x 32 KB from the permanent allocator (bl @0x08070c26 / @0x08070c3c),
+# after the J3 block. That allocator rounds to 16 bytes, so the J3 block's size decides their phase: stock and 2.4 had
+# them on 32-byte boundaries, 2.5's J3 (0x5700) at 16 mod 32; j3.h keeps J3_BYTES at 16 mod 32
+for name in ("stock", "CYBERBOX"):
+    bt = boots[name][0]
+    bufs = [at for _, site, n, at in bt.perm if site in (0x08070C26, 0x08070C3C) and n == 0x8000]
+    mods = collections.Counter(at % 32 for at in bufs)
+    check(f"{name}: the 1,230 sample-stream buffers (FUN_08070bf4) all start on a 32-byte boundary "
+          f"({bufs and hex(bufs[0])} .. {bufs and hex(bufs[-1])}; address mod 32: {dict(mods)})",
+          len(bufs) == 1230 and set(mods) == {0}, (len(bufs), dict(mods)))
 
 # ----------------------------------------------------------------------------------- project loads after the boot
 if jb3_ok:

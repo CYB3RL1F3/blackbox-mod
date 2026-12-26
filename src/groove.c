@@ -23,6 +23,15 @@
  * computes it from the straight time, research/SWING_RE.md "the trap"; a swung note can start up to one block early,
  * as on stock).
  * CPU: a few dozen instructions per call, a handful of calls per playing sequence per block: ~0 %.
+ * Once per block (2.5): the Groove setting is read at the block's first conversion and kept for the rest of it, and
+ * the last sample-time conversion is kept with its arguments: every playing sequence asks for the same one (the
+ * player once per due note, seq_play once more), so a block converts it once. Both are dropped at the start of every
+ * audio block (duck_block marks duck_state.blk new before Note Repeat's tick and the engine's tick). The Groove cannot
+ * change inside a block: the audio task is the highest-priority task and the Groove is set by the screen task. The clock
+ * words a conversion reads CAN change inside a block: Note Repeat (repeat_tick, before the engine's tick) and the
+ * recorder convert before the engine handles its messages, and those messages rewrite the Swing (+0x148) and the tempo
+ * base (+8 .. +0x1b) before the sequencer converts. So the kept conversion is keyed on those six words as well as on
+ * its arguments: a conversion is reused only when everything it reads is unchanged, exactly as 2.4 would recompute it.
  */
 #include <stdint.h>
 
@@ -46,6 +55,21 @@ typedef int (*setting_fn)(const void *store, int param);
 #define fw_setting       ((setting_fn)FN(0x08093e9c))
 
 #define SETTINGS     ((const void *)(0x24020088u + 0x8c90u))     /* app: global settings store */
+#define BLK      (*(volatile uint8_t *)(0x2405ff70u + 13))   /* duck.c duck_state.blk: bits 0-1 this block's Groove, */
+#define BLK_MEMO 4u                                           /* MEMO holds this block's last conversion, */
+#define BLK_NEW  0x80u                                        /* nothing read yet (duck_block, every block) */
+struct memo {
+    const uint8_t *clock;
+    uint32_t lo;
+    int32_t hi;
+    uint32_t swing;                  /* the clock words the conversion read: + 0x148 (Swing) */
+    uint32_t ck[6];                  /* + 8 .. + 0x1b (5 words: tempo base), 1 pad */
+    int64_t out;
+};
+#define MEMO ((volatile struct memo *)0x38800818u)  /* backup SRAM, after seqfix.c's clock slots (seqfix.c checks it) */
+_Static_assert(sizeof(struct memo) == 48, "MEMO is 0x38800818 .. 0x38800847");
+_Static_assert(0x38800818u + sizeof(struct memo) <= 0x38800908u, "MEMO runs into usbdev.c's MIDI queue");
+void bkp_enable(void);
 #define PARAM_GROOVE 0x145   /* not 0x1bb: that is the insert's Manual (P_INS_RATE + 2) */
 #define CLOCK_SWING  0x148                                         /* clock: float swing = value / 100 */
 
@@ -120,10 +144,18 @@ static int32_t unwarp(int32_t r, int32_t w, int32_t d)
     return t;
 }
 
+/* The Groove, read once per block; anything out of range is Stock, as it always was */
 static const struct grid *active(void)
 {
-    unsigned k = (unsigned)fw_setting(SETTINGS, PARAM_GROOVE);
-    return k > G_STOCK && k < GROOVES ? &grids[k] : 0;
+    unsigned k = BLK;
+    if (k & BLK_NEW) {
+        k = (unsigned)fw_setting(SETTINGS, PARAM_GROOVE);
+        if (k >= GROOVES)
+            k = G_STOCK;
+        BLK = (uint8_t)k;
+    }
+    k &= 3u;
+    return k ? &grids[k] : 0;
 }
 
 static int fits(int64_t v)
@@ -135,13 +167,30 @@ static int fits(int64_t v)
 int64_t *groove_s2t(int64_t *out, uint8_t *clock, uint32_t lo, int32_t hi)
 {
     const struct grid *g = active();
-    if (!g)
-        return fw_stock_s2t(out, clock, lo, hi);
+    volatile struct memo *m = MEMO;
+    bkp_enable();
+    const volatile uint32_t *c = (const volatile uint32_t *)(clock + 8);
+    uint32_t sw = *(const volatile uint32_t *)(clock + CLOCK_SWING);
+    if ((BLK & BLK_MEMO) && m->clock == clock && m->lo == lo && m->hi == hi && m->swing == sw && m->ck[0] == c[0]
+        && m->ck[1] == c[1] && m->ck[2] == c[2] && m->ck[3] == c[3] && m->ck[4] == c[4]) {
+        *out = m->out;                                 /* this block's last conversion: same arguments, same clock */
+        return out;
+    }
     int64_t raw;
-    fw_s2raw(&raw, clock + 8, lo, hi);
-    if (!fits(raw))
-        return fw_stock_s2t(out, clock, lo, hi);
-    *out = unwarp((int32_t)raw, g->window, landing(g, clock));
+    if (g)
+        fw_s2raw(&raw, clock + 8, lo, hi);
+    if (!g || !fits(raw))
+        fw_stock_s2t(out, clock, lo, hi);
+    else
+        *out = unwarp((int32_t)raw, g->window, landing(g, clock));
+    m->clock = clock;
+    m->lo = lo;
+    m->hi = hi;
+    m->swing = sw;
+    for (int i = 0; i < 5; i++)
+        m->ck[i] = c[i];
+    m->out = *out;
+    BLK |= BLK_MEMO;
     return out;
 }
 

@@ -1,4 +1,5 @@
-"""The Waveform screen's bottom knobs on a Wavetable / Oscillator pad (src/wtknob.c, bank 2; src/wtknob_thunk.S on the
+"""The Waveform screen's four knobs on a Wavetable / Oscillator pad (bottom: Wave / Pos, Shape / FM; top: Sweep / Decay,
+Width / Sub) (src/wtknob.c, bank 2; src/wtknob_thunk.S on the
 view's vtable + 0x34; clipsel.c sel_zoom) under Unicorn, on the built image, with test_wtwave.py's rig (its Rig class,
 run from its own source: the Waveform view built and opened by stock's code, the real wt_poll chain drawing the tables).
 
@@ -33,6 +34,7 @@ VIEW, MSG, SCRATCH, APP, TAG_REF, TAG_MSG, PAD, REF = (_g[k] for k in ("VIEW", "
 W, H, BASE, HEAP_TOP = _g["W"], _g["H"], _g["BASE"], _g["HEAP_TOP"]
 plot, widget, ref_band, table_data = _g["plot"], _g["widget"], _g["ref_band"], _g["table_data"]
 P_MODE, P_WT, P_WT_POS, P_OSC, P_FM, P_MULTISAM = 0x8B, 0x18B, 0x192, 0x13D, 0x141, 0xEA
+P_SWEEP, P_DECAY, P_WIDTH, P_SUB = 0x193, 0x163, 0x13E, 0x13F    # the top knobs' rows (Wavetable; Oscillator)
 TL, BL, TR, BR = (VIEW + 0x670 + i * 0x2E0 for i in (0, 1, 2, 3))
 fails = 0
 
@@ -77,6 +79,11 @@ def line(r, k):
 def setting(r, pid):
     r.e.call(0x08093E9C, r.cell, pid)
     return r.e.uc.reg_read(UC_ARM_REG_R0)
+
+
+def ssetting(r, pid):
+    v = setting(r, pid) & 0xFFFFFFFF
+    return v - (1 << 32) if v >> 31 else v
 
 
 def enc(r, idx, counts):
@@ -179,7 +186,13 @@ check(f"... bottom-right the Position row (id 0x192, type 8, stock's range for i
 check("... the clean image: stock's loop knobs 'LpStr: 0' / 'LpEnd: 0' (0x91 / 0x92), the line 151 px",
       (line(cl, BL), line(cl, BR), knob(cl, BL)["param"], knob(cl, BR)["param"], knob(cl, BL)["box"][2])
       == ("LpStr: 0", "LpEnd: 0", 0x91, 0x92, 151))
-check("... the top knobs as on the clean image (Start / Length)", [knob(r, k) for k in (TL, TR)] == [knob(cl, k) for k in (TL, TR)])
+kt, ku = knob(r, TL), knob(r, TR)
+check(f"... top-left the Sweep row (0x193, stock's bipolar type 9, -1010..1010) 'Sweep: 0.0%', its line's box 183 px "
+      f"like the bottom-left's; top-right the Decay row (0x163, stock's list knob type 5, entry 9) 'Decay: 4s' (the clean "
+      f"image: Start / Length, which such a pad cannot hear: {line(cl, TL)!r} {line(cl, TR)!r})",
+      (kt["param"], kt["type"], kt["lo"], kt["hi"], kt["line"], kt["box"][2]) == (P_SWEEP, 9, -1010, 1010, "Sweep: 0.0%", 183)
+      and (ku["param"], ku["type"], ku["entry"], ku["line"], ku["box"][2]) == (P_DECAY, 5, 9, "Decay: 4s", 151)
+      and (knob(cl, TL)["param"], knob(cl, TR)["param"]) == (0x8F, 0x90), (kt, ku))
 pix0 = r.passes()
 strings = table_data(r, 2)
 
@@ -198,6 +211,30 @@ for _ in range(4):
     p = turn(r, 3, 4000)
 check(f"four more turns of 4000: 750, the value five such turns of the Position row give (test_wtshape.py) {p}",
       p == [(0x12, P_WT_POS, 750)] and setting(r, P_WT_POS) == 750 and line(r, BR) == "Pos: 75.0%")
+p = turn(r, 0, -4000) + turn(r, 2, 4000)
+check(f"the top knobs turned (Sweep -4000, Decay +4000 counts): 0x6e {{0x193, -90}} and {{0x163, 19}}, the rows' ids and "
+      f"units (from 0 the bipolar knob spends its first 10 in the centre detent, as on the Pos page; ten detents of the "
+      f"list) {p}; stored, the Pos page's Sweep / Decay rows read them, the lines 'Sweep: -9.0%' / 'Decay: 35s'; Wave "
+      "and Position unmoved",
+      p == [(0x12, P_SWEEP, -90), (0x12, P_DECAY, 19)]
+      and (ssetting(r, P_SWEEP), setting(r, P_DECAY)) == (-90, 19) and {P_SWEEP: -90, P_DECAY: 19}.items() <= rows(r).items()
+      and (line(r, TL), line(r, TR)) == ("Sweep: -9.0%", "Decay: 35s") and setting(r, P_WT_POS) == 750
+      and (line(r, BL), line(r, BR)) == ("Wave: Strings", "Pos: 75.0%"))
+for _ in range(9):
+    turn(r, 0, -32000)
+check(f"Sweep at its end: -1000, 'Sweep: -100.0%' whole in the widened line ({ssetting(r, P_SWEEP)}, {line(r, TL)!r})",
+      ssetting(r, P_SWEEP) == -1000 and line(r, TL) == "Sweep: -100.0%")
+p1, p2 = turn(r, 2, 32000), enc(r, 2, 400)
+p3 = turn(r, 2, -400)
+p4 = turn(r, 2, -32000) + enc(r, 2, -400)
+p5 = turn(r, 2, 400)
+check(f"Decay's ends, as the Wave list's: up to Hold (24) and past it nothing posted, the next detent down 60s (23) at "
+      f"once; down to 0.1s (0) and past it nothing, the next detent up 0.2s (1) at once {p1} {p2} {p3} {p4} {p5}",
+      p1 == [(0x12, P_DECAY, 24)] and p2 == [] and p3 == [(0x12, P_DECAY, 23)] and p4 == [(0x12, P_DECAY, 0)]
+      and p5 == [(0x12, P_DECAY, 1)] and line(r, TR) == "Decay: 0.2s")
+for pid, v in ((P_SWEEP, 0), (P_DECAY, 9)):   # back as they were, for the checks below
+    app_set(r, pid, v)
+r.frame()
 turn(r, 3, -16000)
 check("... turned back 16000 counts: 350", setting(r, P_WT_POS) == 350)
 
@@ -283,9 +320,9 @@ sa, sc = make(LOOP, 3, True), make(LOOP, 3, True, clean=True)
 over = [instr(sa, f(sa)) - instr(sc, f(sc)) for f in (lambda x: lambda: x.msg(0x66), lambda x: lambda: enc(x, 1, 400))]
 print(f"     a 0x66 on a Wavetable pad: {c66} instructions ({cc66} on the clean image: its loop knobs); a turn of Pos "
       f"(the posts up included): {ct}; on a Sample pad the handler costs {over} more (a refresh, a turn of LpStr)")
-check("the cost: a Wavetable pad's refresh under 2x the clean image's, a turn under 5,000 instructions; on every other pad "
+check("the cost: a Wavetable pad's refresh under 2.5x the clean image's (four binds), a turn under 5,000 instructions; on every other pad "
       "a refresh under 2,000 more (the pad's kind: three walks of the view's store copy, ~4 us), a turn under 100 more",
-      c66 < 2 * cc66 and ct < 5000 and 0 <= over[0] < 2000 and 0 <= over[1] < 100, over)
+      c66 < 2.5 * cc66 and ct < 5000 and 0 <= over[0] < 2000 and 0 <= over[1] < 100, over)
 
 # ---- 3. an Oscillator pad (Triangle, FM 0): Shape / FM; its top knobs stock's ----
 o = make({**OSC_ROWS, P_OSC: 3})
@@ -296,7 +333,12 @@ ks, kf = knob(o, BL), knob(o, BR)
 check("opened: bottom-left the Shape row (0x13d, list) 'Shape: Triangle', the line's box 183 px; bottom-right the FM row "
       "(0x141, type 8, -10..1010) 'FM: 0.0%'", (ks["param"], ks["type"], ks["line"], ks["box"][2]) == (P_OSC, 5, "Shape: Triangle", 183)
       and (kf["param"], kf["type"], kf["lo"], kf["hi"], kf["line"]) == (P_FM, 8, -10, 1010, "FM: 0.0%"), (ks, kf))
-check("... the top knobs as on the clean image", [knob(o, k) for k in (TL, TR)] == [knob(co, k) for k in (TL, TR)])
+kt, ku = knob(o, TL), knob(o, TR)
+check("... top-left the Width row (0x13e, type 1, 5..95) 'Width: 50', its line 183 px; top-right the Sub row (0x13f, "
+      "type 8, -10..1010) 'Sub: 0.0%' (the clean image: Start / Length)",
+      (kt["param"], kt["type"], kt["lo"], kt["hi"], kt["line"], kt["box"][2]) == (P_WIDTH, 1, 5, 95, "Width: 50", 183)
+      and (ku["param"], ku["type"], ku["lo"], ku["hi"], ku["line"]) == (P_SUB, 8, -10, 1010, "Sub: 0.0%")
+      and (knob(co, TL)["param"], knob(co, TR)["param"]) == (0x8F, 0x90), (kt, ku))
 p = turn(o, 1, 400) + turn(o, 3, 4000)
 oref = make({**OSC_ROWS, P_OSC: 4, P_FM: 90})
 oref.settle(3)
@@ -319,7 +361,12 @@ check(f"Shape stops at Noise (5) and at Saw (1): nothing posted past either ({p}
       p == [] and q == [] and setting(o, P_OSC) == 1 and line(o, BL) == "Shape: Saw")
 p = turn(o, 1, 400)
 check(f"... one detent up from there: Square (2) at once {p}", p == [(0x12, P_OSC, 2)] and line(o, BL) == "Shape: Square")
-check("the Oscillator's top knobs after the turns: as on the clean image", [knob(o, k) for k in (TL, TR)] == [knob(co, k) for k in (TL, TR)])
+p = turn(o, 0, 4000) + turn(o, 2, 4000)
+check(f"the top knobs turned (4000 counts each): 0x6e {{0x13e, 60}} and {{0x13f, 90}}, the rows' ids and units {p}; stored, "
+      "the Pos page's Width / Sub rows read them, the lines 'Width: 60' / 'Sub: 9.0%'; the bottom knobs unmoved",
+      p == [(0x12, P_WIDTH, 60), (0x12, P_SUB, 90)] and (setting(o, P_WIDTH), setting(o, P_SUB)) == (60, 90)
+      and {P_WIDTH: 60, P_SUB: 90}.items() <= rows(o).items() and (line(o, TL), line(o, TR)) == ("Width: 60", "Sub: 9.0%")
+      and (line(o, BL), line(o, BR)) == ("Shape: Square", "FM: 9.0%"))
 
 # ---- 4. leaving the mode, and every other pad: exactly the clean image ----
 for name, how in (("Wavetable -> Sample (the Mode list's change to the store, chopmode_b2.c chop_sel_b2)", "sample"),

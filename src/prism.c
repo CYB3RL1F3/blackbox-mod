@@ -15,6 +15,7 @@
  * Memory: one block of PRISM_BYTES that master.c gets from the firmware's own permanent allocator at boot.
  * No firmware calls in here, so host/ can compile the same file for the Mac and render audio with it.
  */
+#ifndef PRISM_PASS
 #include <stdint.h>
 
 #include "rev4.h"
@@ -36,6 +37,10 @@
 
 #define MV_N 4096                    /* Motion line: stereo float frames */
 #define CS_N 1024                    /* Cassette line */
+/* a line started empty: frames to Vibrato's / Cassette's deepest tap (+2 for the interpolation), then a fade from dry */
+#define VIB_MAX (8 + 380 + 2)
+#define CAS_MAX (4 + 90 + 2)
+#define FILL_FADE 128
 #define DL_N 65536                   /* Space line: stereo 16-bit frames, 1.36 s */
 #define DL_GAIN 16384.0f
 #define RV_FLOATS REV4_FLOATS        /* Hall's lines (rev4.c) */
@@ -73,6 +78,10 @@ struct prism {
     /* Texture */
     float sv[2][2], sq_env, clp[2], hold[2], drop, drop_to, st_env, st_hp[2], st_lp[2], pop;
     uint32_t cw, cph1, cph2, hold_n, drop_timer;
+    /* 2.6, no dropout at a switch: mv_at / cs_at, mw / cw when the Motion / Cassette line was last started empty
+       (Vibrato and Cassette play only their line, so until it holds their delay they fade in from the dry signal);
+       sp_fade: the Space block plays its old effect one more block, fading out, before it switches */
+    uint32_t mv_at, cs_at, sp_fade;
 };
 
 _Static_assert(sizeof(struct prism) <= OFF_MV, "state must fit before the lines");
@@ -163,7 +172,70 @@ static void p_zero(void *p, uint32_t bytes)
 
 static const float time_beats[8] = {0.125f, 0.25f, 1.0f / 3.0f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
 static const float shift_ratio[6] = {0.5f, 0.66742f, 0.74915f, 1.33484f, 1.49831f, 2.0f};   /* -12 -7 -5 +5 +7 +12 */
+/*
+ * 2.6: a switch no longer drops the sound. The block's work is below (PRISM_FN), built twice by including this file in
+ * itself: prism_steady, the loop exactly as it was, which every block runs except the few right after a switch, so it
+ * costs and sounds the same, bit for bit; and prism_edit, the same loop with the switch steps in it:
+ *  - Vibrato and Cassette play only their line, so a line started empty (the block comes on, Prism is entered, or
+ *    Motion comes from Phaser / Tremolo) dropped Out 1 until it held their delay (up to 4 ms). They now fade in from the
+ *    dry signal once the line holds their deepest tap. Doubler, Vibrato and Pitch all write the Motion line with the
+ *    same signal, so a switch among them while the block plays keeps it: Vibrato plays it at once.
+ *  - Another Space effect while the block sounds: the old one plays one more block and fades out over it (its tail
+ *    stopped dead), then the new one starts from silence as before (one block, 2.7 ms, later).
+ * Global functions, so the compiler builds each as it built prism_block (no inlining, no argument rewriting).
+ */
+void prism_steady(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n);
+void prism_edit(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n);
+#define PRISM_PASS 0
+#define PRISM_FN prism_steady
+#include "prism.c"
+#undef PRISM_PASS
+#undef PRISM_FN
+#define PRISM_PASS 1
+#define PRISM_FN prism_edit
+#include "prism.c"
+#undef PRISM_PASS
+#undef PRISM_FN
+
 void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n)
+{
+    struct prism *s = (struct prism *)mem;
+    struct prism_params q;
+    int edit = s->magic != PR_MAGIC;                         /* entering Prism: every block comes on, its lines empty */
+    if (!edit) {
+        uint32_t fm = p->fx[B_MOTION] < 5 ? p->fx[B_MOTION] : 0, om = p->amt[B_MOTION] > 0.0f;
+        if ((om && !s->on[B_MOTION]) || fm != s->fx[B_MOTION]) {
+            if (om && s->on[B_MOTION] && fm != 2 && fm != 3 && s->fx[B_MOTION] != 2 && s->fx[B_MOTION] != 3)
+                s->fx[B_MOTION] = fm;                        /* among the line's writers: the line stays */
+            else
+                s->mv_at = s->mw;                            /* the step below empties it */
+        }
+        uint32_t ft = p->fx[B_TEX] < 5 ? p->fx[B_TEX] : 0, ot = p->amt[B_TEX] > 0.0f;
+        if ((ot && !s->on[B_TEX]) || ft != s->fx[B_TEX])
+            s->cs_at = s->cw;
+        uint32_t fs = p->fx[B_SPACE] < 5 ? p->fx[B_SPACE] : 0;
+        if (fs != s->fx[B_SPACE] && p->amt[B_SPACE] > 0.0f && s->on[B_SPACE] && !s->sp_fade) {
+            q = *p;                                          /* one more block of the old effect, fading out */
+            q.fx[B_SPACE] = s->fx[B_SPACE];
+            p = &q;
+            s->sp_fade = edit = 1;
+        } else
+            s->sp_fade = 0;
+        if (s->mw - s->mv_at >= VIB_MAX + FILL_FADE)          /* full for good: no wrap-around after 2^32 frames */
+            s->mv_at = s->mw - (VIB_MAX + FILL_FADE);
+        if (s->cw - s->cs_at >= CAS_MAX + FILL_FADE)
+            s->cs_at = s->cw - (CAS_MAX + FILL_FADE);
+        edit |= (fm == 1 && (om || s->amt[B_MOTION] > 0.0f) && s->mw - s->mv_at < VIB_MAX + FILL_FADE) ||
+                (ft == 2 && (ot || s->amt[B_TEX] > 0.0f) && s->cw - s->cs_at < CAS_MAX + FILL_FADE);
+    }
+    if (edit)
+        prism_edit(mem, p, bpm, l, r, n);
+    else
+        prism_steady(mem, p, bpm, l, r, n);
+}
+
+#else   /* PRISM_PASS: the block's work, built as prism_steady and as prism_edit (above) */
+void PRISM_FN(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n)
 {
     struct prism *s = (struct prism *)mem;
     float *mv = (float *)(mem + OFF_MV), *cs = (float *)(mem + OFF_CS), *rv = (float *)(mem + OFF_RV);
@@ -246,6 +318,10 @@ void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l
     float quant = p_exp2(15.0f - 9.0f * a_tx);
     float st_hp_a = (60.0f + 300.0f * a_tx) * (6.2832f / PR_FS), st_lp_a = 1.0f - 0.7f * a_tx, st_make = 1.0f + 1.2f * a_tx;
 
+#if PRISM_PASS
+    const float vib_max = 8.0f + 380.0f * a_mo + 2.0f, cas_max = 4.0f + 90.0f * a_tx + 2.0f;
+    float sp_k = SP_WET * a_sp, sp_dk = s->sp_fade ? -sp_k / (float)n : 0.0f;
+#endif
     float *ch[2] = {l, r};
     for (int i = 0; i < n; i++) {
         float dry[2] = {l[i], r[i]}, x[2] = {l[i], r[i]};
@@ -314,8 +390,20 @@ void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l
                     x[1] = (x[1] + 0.8f * a_mo * wr) / (1.0f + 0.35f * a_mo);
                 } else if (f_mo == 1) {                      /* Vibrato */
                     float d = 8.0f + 190.0f * a_mo * (1.0f + p_lfo(s->lfo));
+#if PRISM_PASS                                               /* from dry until the line holds the deepest tap */
+                    float y0 = p_tap(mv, MV_N, s->mw, d, 0), y1 = p_tap(mv, MV_N, s->mw, d, 1);
+                    float g = ((float)(s->mw - s->mv_at + 1u) - vib_max) * (1.0f / FILL_FADE);
+                    if (g < 1.0f) {
+                        g = g < 0.0f ? 0.0f : g;
+                        y0 = x[0] + g * (y0 - x[0]);
+                        y1 = x[1] + g * (y1 - x[1]);
+                    }
+                    x[0] = y0;
+                    x[1] = y1;
+#else
                     x[0] = p_tap(mv, MV_N, s->mw, d, 0);
                     x[1] = p_tap(mv, MV_N, s->mw, d, 1);
+#endif
                 } else {                                     /* Pitch: two taps sliding through 37 ms, cross-faded */
                     s->shift += shift_inc;
                     if (s->shift >= 1.0f)
@@ -394,8 +482,14 @@ void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l
                 if (s->dl_have < DL_N - 1)
                     s->dl_have++;
             }
+#if PRISM_PASS
+            x[0] += sp_k * wet[0];                           /* the old effect fading out (sp_dk is 0 otherwise) */
+            x[1] += sp_k * wet[1];
+            sp_k += sp_dk;
+#else
             x[0] += SP_WET * a_sp * wet[0];
             x[1] += SP_WET * a_sp * wet[1];
+#endif
         }
 
         if (a_tx > 0.0f) {
@@ -418,10 +512,19 @@ void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l
                 float d = 4.0f + a_tx * (40.0f * (1.0f + p_lfo(s->cph1)) + 5.0f * (1.0f + p_lfo(s->cph2)));
                 cs[(s->cw & (CS_N - 1)) * 2] = x[0];
                 cs[(s->cw & (CS_N - 1)) * 2 + 1] = x[1];
+#if PRISM_PASS                                               /* from dry until the line holds the deepest tap */
+                float g = ((float)(s->cw - s->cs_at + 1u) - cas_max) * (1.0f / FILL_FADE);
+                for (int c = 0; c < 2; c++) {
+                    s->clp[c] += (p_tap(cs, CS_N, s->cw, d, c) - s->clp[c]) * cas_lp;
+                    float y = 1.25f * p_soft(0.8f * s->clp[c]) + cas_hiss * (2.0f * p_rnd(&s->rng) - 1.0f);
+                    x[c] = g < 1.0f ? x[c] + (g < 0.0f ? 0.0f : g) * (y - x[c]) : y;
+                }
+#else
                 for (int c = 0; c < 2; c++) {
                     s->clp[c] += (p_tap(cs, CS_N, s->cw, d, c) - s->clp[c]) * cas_lp;
                     x[c] = 1.25f * p_soft(0.8f * s->clp[c]) + cas_hiss * (2.0f * p_rnd(&s->rng) - 1.0f);
                 }
+#endif
                 s->cw++;
             } else if (f_tx == 3) {                          /* Glitch */
                 if (s->drop_timer) {
@@ -473,3 +576,5 @@ void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l
         }
     }
 }
+
+#endif

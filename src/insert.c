@@ -139,15 +139,18 @@ struct ins_bank {
     uint32_t magic, scan;
     struct ins_set set[16];
     struct ins_state st[16];
+    uint8_t in_rsv[16];          /* 2.6: unused (in_on stays where it is) */
+    uint32_t in_on[16];          /* 2.6: insedit.c's mark that an edit switched the input on (bank 2 only) */
+    uint32_t in_at[16];          /* 2.6: the audio block each pad's live input last went in (insedit.c ins_input) */
 };
 _Static_assert(__builtin_offsetof(struct ins_bank, set[1].fx34) == INS_FX34_AT(1), "fx34.c finds the pads here");
-#define INS_MAGIC  0x494e5334u   /* "INS4" (CYBERBOX: set[].fx34; "INS3" 3.3.u: the Transient's state): bumped with the layout. The SDRAM keeps its contents through a reset and a
-                                    reflash, so an old magic would vouch for bytes an older build never wrote. */
 #define INS_OFFSET (0x56800u + 0xb000u)                  /* behind Prism, the LFOs, the USB ring and the S950 bank */
 _Static_assert(sizeof(struct ins_bank) <= 0x21800, "master.c's EXTRA_BYTES gives the bank 0x22000, of which repeat.c "
                "keeps the last 0x800");
 
 uint8_t *master_block(void);     /* master.c: the boot-time SDRAM block, or 0 */
+
+typedef uint32_t __attribute__((may_alias)) word;     /* an entry's first word: four bytes at once */
 
 static struct ins_bank *bank(void)
 {
@@ -160,10 +163,8 @@ static struct ins_bank *bank(void)
            not cleared here at first: it came up as whatever the SDRAM held, so on the first blocks after a boot
            nearly every pad "carried the input". */
         for (int i = 0; i < 16; i++) {
-            b->set[i].type = INS_OFF;
-            b->set[i].input = IN_OFF;
-            b->set[i].fx34 = 0;
-            b->st[i].type = INS_OFF;
+            *(word *)&b->set[i] = 0;                         /* type, model, input, fx34: Off, none, Off, none */
+            *(word *)&b->st[i] = 0;                          /* type, model, primed, fade */
         }
         b->scan = 0;
         b->magic = INS_MAGIC;
@@ -203,10 +204,16 @@ void insert_tick(void)
        solo.c reads and writes, so MUTE, the Mixer's mute view and a solo on another pad all land here. */
     if (in >= IN_SOURCES || APP_MUTED(q))
         in = IN_OFF;
-    p->input = (uint8_t)in;
+    /* 2.6: an Off edit's fade-out mark (insedit.c) stays until bank 2's ins_input has run it */
+    if (in || !(p->input & IN_FADING) || !b2_live())
+        p->input = (uint8_t)in;
     if (type == INS_OFF) {
         p->type = INS_OFF;
-        b->st[q].type = INS_OFF;                             /* so it starts clean when it is switched on again */
+        if (!b->st[q].fade) {                                /* (an edit's switch: ins_render fades it out first) */
+            p->model = 0;                                    /* 2.6: an Off pad's model is 0 (insedit.c marks a
+                                                                fade-out there), so insert_on reads one word */
+            b->st[q].type = INS_OFF;                         /* so it starts clean when it is switched on again */
+        }
         return;
     }
     unsigned model = 0, models = 1;
@@ -263,9 +270,9 @@ int insert_on(const uint8_t *pad)
     struct ins_bank *b = bank();
     if (!b)
         return 0;
-    const struct ins_set *p = &b->set[pad_index(pad)];
-    return p->type != INS_OFF || p->input != IN_OFF          /* live input needs its own buffer too */
-           || p->fx34;                                       /* and a send to FX3 / FX4 (fx34.c) */
+    /* type (byte 0), model (1: on an Off pad, insedit.c's mark that an edit switched the effect off: its fade-out
+       block), input (2: live input needs its own buffer too), fx34 (3: and a send to FX3 / FX4, fx34.c) */
+    return *(const word *)&b->set[pad_index(pad)] != 0;
 }
 
 /* insert_live_a (insert_thunk.S): does this pad have to render even with no voice sounding? */
@@ -283,7 +290,8 @@ static int samples_at(const float *p, int n)
                          || (a >= 0xc0000000u && end <= 0xc4000000u));
 }
 
-/* the live input, added into the pad's own mix just before the insert runs */
+/* the live input, added into the pad's own mix just before the insert runs (2.6: but for the block bank 2 fades it
+   in or out, insedit.c ins_input) */
 static void add_input(const struct ins_set *p, float *l, float *r, int n)
 {
     uint32_t engine = ENGINE_PTR;
@@ -306,32 +314,30 @@ static void add_input(const struct ins_set *p, float *l, float *r, int n)
 }
 
 /* insert_run_a / _b: the pad's voices are in `buf`, and it is the pad's own buffer. */
+/* insert_process past its check: the input, then the effect, its switches included (a clean state, an edit's fade,
+   Off: ins_render, bank 2). Only bank 2 moves a state off Off, so without it the pad is bypassed as before. Apart, so
+   a pad with nothing to do (most of them, every block) returns at once. */
+static __attribute__((noinline)) void process(struct ins_bank *b, unsigned q, void *buf)
+{
+    const struct ins_set *p = &b->set[q];
+    float *l = 0, *r = 0;
+    int n = fw_buf_frames(buf);
+    fw_buf_chans(buf, &l, &r);                               /* (once: a second call hands back the same channels) */
+    if (!l || n <= 0)
+        return;
+    const int live = b2_live();                         /* ins_render is in bank 2: bypass rather than fault on a bad one */
+    if (p->input != IN_OFF && !(live && ins_input(p, l, r, n)))   /* 2.6: bank 2 fades the line in / out (insedit.c) */
+        add_input(p, l, r, n);
+    if ((p->type != INS_OFF || p->model) && live)
+        ins_render(&b->st[q], p, l, r, n);
+}
+
 void insert_process(const uint8_t *pad, void *buf)
 {
     struct ins_bank *b = bank();
     if (!b || !buf)
         return;
     unsigned q = pad_index(pad);
-    const struct ins_set *p = &b->set[q];
-    if (p->type == INS_OFF && p->input == IN_OFF)
-        return;
-    float *li = 0, *ri = 0;
-    int ni = fw_buf_frames(buf);
-    fw_buf_chans(buf, &li, &ri);
-    if (p->input != IN_OFF && li && ni > 0)
-        add_input(p, li, ri, ni);
-    if (p->type == INS_OFF)
-        return;                                              /* input only: it is already in the pad's mix */
-    struct ins_state *s = &b->st[q];
-    if (s->type != p->type || s->model != p->model) {
-        for (unsigned i = 0; i < sizeof *s / 4; i++)
-            ((volatile uint32_t *)s)[i] = 0;
-        s->type = p->type;
-        s->model = p->model;
-    }
-    float *l = 0, *r = 0;
-    int n = fw_buf_frames(buf);
-    fw_buf_chans(buf, &l, &r);
-    if (l && n > 0 && b2_live())  /* ins_render is in bank 2: bypass rather than fault on a bad one */
-        ins_render(s, p, l, r, n);
+    if (*(const word *)&b->set[q] << 8)                      /* type, model (a fade-out mark) or input set */
+        process(b, q, buf);
 }

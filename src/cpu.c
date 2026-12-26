@@ -36,7 +36,7 @@ typedef void (*label_fn)(uint8_t *label, const char *s);
 const char fw_version[] = "JOE USB";              /* the USB diagnostic build for testers (usbdev.c, USB_DIAG) */
 #elif defined(USB_DIAG)
 const char fw_version[] = "3.3.i";                /* 3.3.h + USB_DIAG, for proving the readout on the test unit */
-#elif defined(PUBLIC_BUILD) && defined(FAULT_SHOW)
+#elif defined(PUBLIC_BUILD) && defined(FAULT_SHOW) && !defined(RELEASE_NAME) && !defined(FAULT_SHOW_RELEASE)   /* a named one (DIAG25) or the release (RELEASE=1 alone) takes its name */
 const char fw_version[] = "JOE DIAG";             /* the diagnostic build for testers (fault.c, FAULT_SHOW) */
 #elif defined(PUBLIC_BUILD)
 #include "release.h"
@@ -145,6 +145,25 @@ static char *put_uint(char *p, unsigned v)
 
 static uint8_t b2_checked(void);
 
+/* One word of backup SRAM, written through (b2.h). Out of line since 2.5: ten callers, the same stores and barriers. */
+void bkp_put(volatile uint32_t *at, uint32_t value)
+{
+    *at = value;
+    *(volatile uint32_t *)0xe000ef68u = (uint32_t)at;    /* DCCMVAC: write this cache line out to the SRAM */
+    __asm__ volatile("dsb\n isb");
+}
+
+/* Which of bank 2's backup SRAM marks is up (b2.h): its letter - 'S' scan, 'N' naming, 'C' claiming, the second
+   character of each mark - or 0 for none (a word that is no mark, as backup SRAM after a power-on, is none). */
+char b2_mark(void)
+{
+    bkp_enable();
+    uint32_t mark = *B2_MARK;
+    return mark == B2_MARK_SCANNING || mark == B2_MARK_NAMING || mark == B2_MARK_CLAIMING ? (char)(mark >> 8) : 0;
+}
+#define FLASH_CR2   (*(volatile uint32_t *)0x5200210cu)   /* bank 2's control register: bit 0 LOCK */
+#define FLASH_SR2   (*(volatile uint32_t *)0x52002110u)
+
 /*
  * "34/71%", "34/71%+3", "--%", or nothing before the first second - and a leading "!" while flash bank 2 is NOT the
  * payload this image was built with, so Prism, Confetti and the per-pad insert are switched off. It goes here
@@ -159,14 +178,12 @@ static void compose(char *buf)
 {
     char *p = buf;
 #ifdef USB_DIAG
-    if (M->magic == MAGIC && b2_checked() != B2_PAIRED)
-        *p++ = '!';              /* still the bank 2 mark, in front */
     usbdev_diag_text(p);         /* the USB diagnostic build shows this on TOOLS instead of the load */
     return;
 #endif
-    if (M->magic == MAGIC && b2_checked() != B2_PAIRED)
-        *p++ = '!';
-    if (M->magic == MAGIC && M->status == STATUS_OK) {
+    if (M->magic != MAGIC)
+        ;                        /* the meter not up yet: nothing */
+    else if (M->status == STATUS_OK) {
         p = put_uint(p, (M->avg_shown + 5u) / 10u);
         *p++ = '/';
         p = put_uint(p, (M->peak_shown + 5u) / 10u);
@@ -175,12 +192,49 @@ static void compose(char *buf)
             *p++ = '+';
             p = put_uint(p, M->late);
         }
-    } else if (M->magic == MAGIC && M->status == STATUS_NO_CLOCK) {
+    } else if (M->status == STATUS_NO_CLOCK) {
         *p++ = '-';
         *p++ = '-';
         *p++ = '%';
     }
     *p = 0;
+}
+
+/*
+ * Why bank 2 is off, read on the unit (2.5): three characters after the card's free space in the bar's left label
+ * ("117GB?2S"), only while the "!" is up. The load label beside it keeps its own text: with them, the longest load
+ * label ran into the version's letters. The file the loader found ('+' this image's, '-' none, '?' another or
+ * damaged, '.' not looked yet), its try count for this payload, then the first of: a backup SRAM mark up (S scan,
+ * N naming, C claiming: the letter inside the mark), F not the mod's bank, E / e an uncorrectable / corrected ECC
+ * error latched since the scan, h no header (the first word is not "BB2!": an erase or a write cut short; looked at
+ * only while bank 2's controller is locked, so never while the loader is erasing or writing it), '-' none of those.
+ * Writes the first 8 characters of space (stock's "%dGB" / "%dMB": "117GB" for a 128 GB card) and the 3 into buf, so
+ * the label stays inside its place in the bar, and returns buf.
+ */
+static const char *why_off(char *buf, const char *space)
+{
+    char *p = buf;
+    while (*space && p < buf + 8)
+        *p++ = *space++;
+    *p++ = ".+-?"[(M->b2chk >> B2_FILE_SHIFT) & 3u];
+    *p++ = (char)('0' + b2_tries());
+    uint32_t sr = FLASH_SR2;
+    char why = b2_mark();
+    if (why)
+        ;
+    else if (M->b2chk & B2_FOREIGN)
+        why = 'F';
+    else if (sr & (1u << 26))
+        why = 'E';
+    else if (sr & (1u << 25))
+        why = 'e';
+    else if ((FLASH_CR2 & 1u) && *(const volatile uint32_t *)B2_BASE != B2_MAGIC)
+        why = 'h';
+    else
+        why = '-';
+    *p++ = why;
+    *p = 0;
+    return buf;
 }
 
 void usbdev_poll(void);         /* usbdev.c: the USB device probe on the power jack, served from here */
@@ -293,7 +347,6 @@ __attribute__((used)) const volatile uint32_t b2_expect_sum = 0xffffffffu;
  * Not handled, and it matters for the public loader: a word that is PERMANENTLY uncorrectable faults inside this
  * scan on every boot. NOTES has the design (a scan-in-progress mark in backup SRAM that the next boot honours).
  */
-#define FLASH_SR2   (*(volatile uint32_t *)0x52002110u)
 #define FLASH_CCR2  (*(volatile uint32_t *)0x52002114u)   /* bank 2's flag-clear register: no unlock, no operation */
 #define FLASH_ECC   ((1u << 25) | (1u << 26))             /* SNECCERR | DBECCERR */
 #define DCIMVAC     (*(volatile uint32_t *)0xe000ef5cu)   /* data cache: forget the line holding this address */
@@ -334,22 +387,37 @@ static int b2_paired(void)
     if (b2_step(B2_SCANNING, 0) & B2_SCANNING)
         return -1;
     int ok = 0;
-    bkp_enable();
-    uint32_t mark = *B2_MARK;
-    if (mark == B2_MARK_NAMING || mark == B2_MARK_CLAIMING) {
+    char mark = b2_mark();
+    if (mark == 'N' || mark == 'C') {
         ok = -1;                 /* the screen task is in b2_present right now, or the loader is looking the bank
                                     over - or one of them was, when an earlier boot died there. Either way no
                                     verdict: the loader's rewrite is what clears a stuck one. */
-    } else if (mark != B2_MARK_SCANNING) {
+    } else if (mark != 'S') {
         bkp_put(B2_MARK, B2_MARK_SCANNING);
         if (b2_ok() && B2_SUM_ON_UNIT == b2_expect_sum) {
             uint32_t len = *(const volatile uint32_t *)(B2_BASE + 8u);    /* b2_ok has just range-checked it */
             FLASH_CCR2 = FLASH_ECC;
-            for (int pass = 0; pass < B2_SCANS; pass++)
-                for (uint32_t a = B2_BASE; a < B2_BASE + len; a += 32u) {
-                    DCIMVAC = a;
-                    (void)*(const volatile uint32_t *)a;              /* any read of the word checks all 256 bits */
-                }
+            /* Each flash word: DCIMVAC = a, then one 32-bit read of a (any read of the word checks all 256 bits),
+               a += 32 - the same pair of accesses as the C loop it replaced (str, ldr with post-increment), in the
+               same order, two words to a loop turn (2.6: 3 instructions a word, was 4; test_b2scan.py). len is a
+               multiple of 32 and at least 32 (b2_ok), so the count of words is at least 1; an odd count (bit 5 of
+               end, as B2_BASE's is 0) enters at the second of the pair, so the loop stops exactly at end. */
+            uint32_t end = B2_BASE + len;
+            volatile uint32_t *dc = &DCIMVAC;
+            for (int pass = 0; pass < B2_SCANS; pass++) {
+                uint32_t a = B2_BASE, x;
+                __asm__ volatile("lsls %1, %3, #26\n\t"
+                                 "bmi 2f\n"
+                                 "1:\n\t"
+                                 "str %0, [%2]\n\t"
+                                 "ldr %1, [%0], #32\n"
+                                 "2:\n\t"
+                                 "str %0, [%2]\n\t"
+                                 "ldr %1, [%0], #32\n\t"
+                                 "cmp %0, %3\n\t"
+                                 "bcc 1b"
+                                 : "+l"(a), "=&l"(x) : "l"(dc), "r"(end) : "cc", "memory");
+            }
             ok = !(FLASH_SR2 & FLASH_ECC);
         }
         bkp_put(B2_MARK, 0);
@@ -390,11 +458,14 @@ static uint8_t b2_checked(void)
     return M->b2chk & B2_PAIR;
 }
 
+/* 2.5: up to ~110 calls an audio block (each sample voice, each sequence, the filters). Once the verdict is in, it is
+   read here without the call to b2_checked: the same reads of M in the same order (magic, b2chk, b2chk again), the
+   same answer, in every task. */
 int b2_live(void)
 {
     if (M->magic != MAGIC)
         return 0;                /* before the meter's first block there is no b2chk to hold a verdict: not yet */
-    return b2_checked() == B2_PAIRED;
+    return ((M->b2chk & B2_PAIR) ? M->b2chk & B2_PAIR : b2_checked()) == B2_PAIRED;
 }
 
 /*
@@ -409,10 +480,9 @@ int b2_live(void)
  */
 int b2_present(void)
 {
-    bkp_enable();
-    uint32_t mark = *B2_MARK;
-    if (mark == B2_MARK_SCANNING || mark == B2_MARK_NAMING || mark == B2_MARK_CLAIMING)
-        return 0;                /* a read of bank 2 never came back (or one is under way): do not add another */
+    if (b2_mark() || !(FLASH_CR2 & 1u))
+        return 0;                /* a read of bank 2 never came back (or one is under way), or the loader has the
+                                    controller unlocked (it is erasing or programming): do not add another */
     if ((M->b2chk & B2_PRES) && B2_SUM_ON_UNIT == b2_expect_sum)
         return 1;                /* found already this boot (12 lists and every splash frame ask; a sum reads ~144 KB of
                                     flash), and the payload's sum word still the one this image was linked with */
@@ -445,6 +515,17 @@ void cpu_boot(void)
 {
     M->magic = 0;
     b2_forget();                 /* b2_present's verdict: none yet this boot */
+    /* Bank 2's controller locked, as at reset: b2_present reads "unlocked" as "the loader is writing" (whatever ran
+       before this image, the loader is the only code in it that unlocks bank 2). Written only when it reads unlocked,
+       with the value the loader locks it with, so a locked controller sees no write at all. */
+    if (!(FLASH_CR2 & 1u))
+        FLASH_CR2 = 0x31u;
+    /* A NAMING mark found here was left by an earlier boot that died in b2_present: every b2_present of this boot
+       comes after this (fault.c instrument_boot runs before the app is built).
+       Made a dead scan's mark, it gives a settled "not paired" and the loader still repairs; left as it was, the
+       pairing would say "not yet" for good, which the loader waits out (b2load.c). */
+    if (b2_mark() == 'N')
+        bkp_put(B2_MARK, B2_MARK_SCANNING);
 }
 
 /* The card loader has just rewritten bank 2: forget the old verdict and scan what is there now. */
@@ -483,9 +564,8 @@ void cpu_name(char *dest)
          * hardware: "+" it is there and it is this image's payload, "-" there is none, "?" it is some other
          * payload or damaged. Nothing = the loader has not looked (no card found yet).
          */
-        static const char verdict[4] = {0, '+', '-', '?'};
-        char v = verdict[(M->b2chk >> B2_FILE_SHIFT) & 3u];
-        if (v && p < dest + 8)
+        char v = ".+-?"[(M->b2chk >> B2_FILE_SHIFT) & 3u];   /* the same letters as Tools (compose), '.' unshown */
+        if (v != '.' && p < dest + 8)
             *p++ = v;
     }
     *p = 0;
@@ -497,7 +577,10 @@ void cpu_name(char *dest)
  */
 void cpu_tools(uint8_t *space_label, const char *space)
 {
-    char buf[16];
+    char buf[16];                /* why_off: 8 + 3 and the 0; compose: "!" + 11 and the 0 */
+    int off = M->magic == MAGIC && b2_checked() != B2_PAIRED;     /* the "!", and why (2.5) */
+    if (off)
+        space = why_off(buf, space);
     fw_label_set(space_label, space);
     if (M->n) {                  /* close off the period being reported BEFORE composing it, not after */
         M->avg_shown = (uint16_t)(M->sum / M->n);
@@ -505,7 +588,8 @@ void cpu_tools(uint8_t *space_label, const char *space)
         M->sum = 0;
         M->n = M->peak = 0;
     }
-    compose(buf);                /* reads avg_shown / peak_shown / late */
+    buf[0] = '!';                /* stays only while bank 2 is off: compose then writes from buf[1], else over it */
+    compose(buf + off);          /* reads avg_shown / peak_shown / late */
     M->late = 0;                 /* drawn: the next look reports only what happens from here */
     fw_label_set(space_label - LABEL_SIZE, buf);
 }

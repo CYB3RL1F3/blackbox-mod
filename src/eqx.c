@@ -11,8 +11,9 @@
  *    back (as comp.c does), then the extra points as a chain of stereo biquads (stock's form, transposed direct form
  *    II) on the same buffer, then the rest of the chain. Same skips as stock: bypass (+0x2a), a silent bus. Each point
  *    glides to new coefficients over a few blocks the way stock's four do (one pole a block, snapped at 1e-4), and one
- *    whose filter is flat (None, or a Param / shelf at 0 dB) costs nothing once it has glided there. No allocation, no
- *    lock, no division: the audio task reads the published set and its own state only.
+ *    whose filter is flat (None, or a Param / shelf at 0 dB) costs nothing once it has glided there; one that has
+ *    arrived runs its filter only (no glide maths) until the next publish. No allocation, no lock, no division: the
+ *    audio task reads the published set and its own state only.
  *  - COEFFICIENTS: computed in the GUI task (edits) or the disk task (load), never in the audio task, by stock's own
  *    designer (FUN_08060be4, the one stock's EQ graph draws with), into the set the audio task is not reading; then
  *    the index flips (eqx.h struct eqx_set). The two writers are kept apart with the scheduler suspended (no lock in
@@ -33,6 +34,7 @@
  */
 #include <stdint.h>
 #include "eqx.h"
+#include "slicedir.h"
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
@@ -81,6 +83,7 @@ typedef void (*stamp_fn)(void *wdg);
 #define EQ_BYPASS      0x2a                             /* stage + this: parameter 0x12d (FUN_08047600 @0x080476f4) */
 #define GLIDE          0.0533333f                       /* stock's per-block glide (0x3d5a740d @stage + 0x168) */
 #define SNAP           1e-4f                            /* stock snaps a coefficient within this (0x08047858) */
+#define RUN_SETTLED    2                                /* run[k]: on, its coefficients exactly the set's (eqx_run) */
 /* coefficients */
 #define fw_freq        ((map_fn)FN(0x08060640))         /* 0..1 -> 20 Hz .. 20.48 kHz (stock's table) */
 #define fw_q           ((map_fn)FN(0x080606c0))         /* 0..1 -> Q 0.1 .. 18.1 */
@@ -352,12 +355,23 @@ static void eqx_run(struct eqx *e, int *obj, void *bufs)
     const struct eqx_set *set = &e->set[e->pub & 1u];
     if (!set->n_on && !e->nrun && set->stamp == e->astamp)
         return;                                    /* nothing on, nothing gliding out, nothing new: ~20 instructions */
+    /* A block after a publish (the stamp moved) walks every slot as before. Between publishes the set cannot change,
+       so a slot that is neither on nor gliding (run 0) stays so and is not looked at: the walk stops after the last
+       slot still running (apad[0]), and a slot whose coefficients have snapped to the set's (RUN_SETTLED: cur holds
+       them exactly, so the glide would leave it as it is) goes straight to its filter. Any publish clears that. */
+    int fresh = set->stamp != e->astamp;
     e->astamp = set->stamp;
-    int running = 0;
-    for (int k = 0; k < EQX_SLOTS; k++) {
+    int top = fresh ? EQX_SLOTS : e->apad[0];
+    int running = 0, hi = 0;
+    for (int k = 0; k < top; k++) {
         float *cur = e->cur[k], *st = e->st[k];
         int on = set->on[k];
-        if (set->gen[k] != e->seen[k]) {           /* a new point: its own filter, from rest, at its value */
+        if (!fresh) {
+            if (!e->run[k])
+                continue;
+            if (e->run[k] & RUN_SETTLED)
+                goto play;
+        } else if (set->gen[k] != e->seen[k]) {    /* a new point: its own filter, from rest, at its value */
             e->seen[k] = set->gen[k];
             if (!e->run[k]) {                      /* (a slot a deleted point is still gliding out of glides on from
                                                       where it is: zeroing a sounding filter would click) */
@@ -385,11 +399,14 @@ static void eqx_run(struct eqx *e, int *obj, void *bufs)
             st[0] = st[1] = st[2] = st[3] = 0.0f;
             continue;
         }
-        e->run[k] = 1;
+        e->run[k] = far <= SNAP ? 1 | RUN_SETTLED : 1;
+    play:
         running++;
+        hi = k + 1;
         biquad(cur, st, l, r, n);
     }
     e->nrun = (uint8_t)running;
+    e->apad[0] = (uint8_t)hi;
 }
 
 static int eqx_stage(int *obj, void *bufs)
@@ -401,6 +418,7 @@ static int eqx_stage(int *obj, void *bufs)
     struct eqx *e = E;
     if (e->magic == EQX_MAGIC && !((uint8_t *)obj)[EQ_BYPASS])
         eqx_run(e, obj, bufs);
+    next = (int *)obj[2];                          /* (read again: not held in a register across the run) */
     return next ? (*(proc_fn *)(*next + 0xc))(next, bufs) : ok;
 }
 
@@ -452,9 +470,35 @@ static int32_t read_int(void *el, const char *name, int32_t def)
 
 /* the loader's FX cells (bl @0x08096f76, eqx_thunk.S): stock's <modsource> reader, then the EQ record's points. The
    record was reset just before (eqx_thunk.S eqx_defaults cleared the block): a file without points leaves none. */
+/* the pad cells' (bl @0x08096e7c, the same hook): a Slicer's slice Directions (slicedir.h). Stock's reader only fills
+   the ids the store already holds and the loader has just reset it: so each word the file has, not 0, is added. */
+typedef int (*sd_get_fn)(const void *store, int param);
+typedef void (*sd_set_fn)(void *store, int param, int value);
+#define sd_setting ((sd_get_fn)FN(0x08093e9c))         /* (store, id): 0 when absent */
+#define sd_set     ((sd_set_fn)FN(0x08093ecc))         /* writes only an id that is there */
+#define sd_add     ((sd_set_fn)FN(0x08093ef6))         /* store_add */
+#define TYPE_PAD   3
+#define S_PARAMS   ((const char *)0x080ceb68u)       /* stock's "params" */
+
+static void chop_dir_load(void *cell, uint8_t *store)
+{
+    void *el = fw_child(cell, S_PARAMS);
+    for (int k = 0; el && k < 8; k++) {
+        int32_t v = read_int(el, slicedir_xml[k], 0);
+        int id = slicedir_word[k];
+        if (!v)
+            continue;
+        sd_set(store, id, v);
+        if (sd_setting(store, id) != v)
+            sd_add(store, id, v);
+    }
+}
+
 int eqx_cell_b2(void *cell, uint8_t *store)
 {
     int r = fw_modsources(cell, store);
+    if (store[STORE_TYPE] == TYPE_PAD)
+        chop_dir_load(cell, store);
     if (store[STORE_TYPE] != TYPE_EQ)
         return r;
     struct eqx *e = eqx_get();

@@ -18,9 +18,11 @@ enum { FL_ELECTRA, FL_JET, FL_TAPE, FL_METAL, FL_MODELS };
  * 2026-10-09 dropouts), and borrows Mix from the shared set because that one means the same thing either way.
  */
 enum { IN_OFF, IN_LEFT, IN_RIGHT, IN_STEREO, IN_SOURCES };
+#define IN_FADING 0x80u          /* 2.6, set[].input: an edit switched Input off while it played (insedit.c); with the
+                                    source in the low bits, the pad's next block fades the line out (insert.c add_input) */
 
 struct ins_set {
-    uint8_t type, model, input;
+    uint8_t type, model, input;              /* model: on an Off pad 0, or 0x80 while an edit's fade-out is due (2.6) */
     uint8_t fx34;                            /* the pad sends to FX3 / FX4: fx34.c (bank 2) writes it once a GUI frame,
                                                 insert_on gives the pad a mix buffer of its own for it */
     float rate, depth, manual, fb, spread, mix;
@@ -29,13 +31,19 @@ struct ins_set {
 };
 
 struct ins_state {
-    uint8_t type, model, primed, _r;
+    uint8_t type, model, primed;             /* type / model: what this state belongs to (bank 2's ins_render sets them;
+                                                insert_tick puts type back to Off for an Off it reads, as before,
+                                                unless an edit's fade-out is due) */
+    uint8_t fade;                            /* 2.6, insedit.c: a GUI edit changed the type / model; if the pad is
+                                                rendered within 2 audio blocks of it (edit_at: it was sounding), that
+                                                block fades from what ran to what runs (insert_dsp.c ins_render) */
     uint32_t phase, rng, w;
     float depth, manual, fb, mix;            /* the knobs, smoothed once a block */
     float lamp[2];                           /* Vibe: the bulb's brightness, which lags the oscillator */
     float env, gain;                         /* Gate: the follower, and where the gain has got to */
     float hold_left;                         /* Gate: milliseconds of hold still owed */
-    uint8_t open, _r2[3];                    /* Gate: whether it is letting sound through */
+    uint8_t open, _r2;                       /* Gate: whether it is letting sound through */
+    uint16_t edit_at;                        /* insedit.c: AUDIO_BLOCKS (low 16 bits) at that edit */
     float held[2], glide[2];                 /* Steps: this step's value and where the sweep has got to */
     float cur[2][4];                         /* per channel: the all-pass coefficient(s), or the delay in frames */
     float ap[2][INS_STAGES];
@@ -45,10 +53,19 @@ struct ins_state {
     float line[2][INS_LINE];
 };
 
-/* One block, in place. r may be 0 (a mono mix). */
+/* One block, in place. r may be 0 (a mono mix). A change of type or model (the Transient's too) starts what runs from a
+   clean state; made by an edit while the pad sounds (fade), the block is an S-curve from what ran to it (Off: dry). */
 void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n);
+int ins_input(const struct ins_set *p, float *l, float *r, int n);   /* insedit.c (bank 2): 1 = a fade block, done */
+#define INS_XF_FRAMES 512        /* the switch's scratch: 2 x this many floats (insert_dsp.c ins_scratch) */
 
 /* insert.c's bank (master.c's SDRAM block + 0x56800 + 0xb000) starts {magic, scan, set[16]}: pad q's fx34 is here */
+#define INS_MAGIC  0x494e5335u   /* "INS5" (2.6: st[].fade / edit_at; "INS4" CYBERBOX: set[].fx34; "INS3" 3.3.u: the
+                                    Transient's state): bumped with the layout or a meaning. The SDRAM keeps its
+                                    contents through a reset and a reflash, so an old magic would vouch for bytes an
+                                    older build wrote by other rules (fx34.c finds the bank by it too) */
+#define INS_AUDIO_BLOCKS (*(volatile uint32_t *)0x2400a58cu)   /* stock's audio block count (wt_voice.c AUDIO_BLOCKS) */
+#define INS_LIVE_BLOCKS  2u      /* an edit this many blocks old or less: the pad rendering now was sounding at it */
 #define INS_FX34_AT(q) (8u + (q) * sizeof(struct ins_set) + __builtin_offsetof(struct ins_set, fx34))
 int b2_live(void);               /* cpu.c: is flash bank 2, where ins_render lives, the matching payload */
 

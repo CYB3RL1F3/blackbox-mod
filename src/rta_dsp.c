@@ -19,6 +19,7 @@
 #define FN(addr) ((addr) | 1u)
 typedef void (*line_fn)(const int32_t *p0, const int32_t *p1, int colour, void *canvas);
 #define fw_line ((line_fn)FN(0x0808ea7e))
+void px_line_b2(const int32_t *p0, const int32_t *p1, uint32_t c, void *s);   /* pixels.c: stock's line, same pixels */
 
 #define RTA_TOP     (-6.0f)
 #define RTA_BOTTOM  (-90.0f)
@@ -71,6 +72,13 @@ static void tables(struct rta_state *s)
         }
         s->db[x] = RTA_BOTTOM - 10.0f;
     }
+    for (int n = 0; n <= RTA_N / 2; n++) {           /* the same value update() computed for each frame */
+        float c = n < RTA_N / 2 ? s->cs[n] : -1.0f;
+        s->win[n] = 0.5f - 0.5f * c;
+    }
+    s->rev[0] = 0;
+    for (unsigned i = 1; i < RTA_N / 2; i++)        /* 10-bit reversal from the half index's */
+        s->rev[i] = (uint16_t)((s->rev[i >> 1] >> 1) | ((i & 1u) * (RTA_N / 4)));
 }
 
 static struct rta_state *ready(struct rta_state *s)
@@ -111,23 +119,9 @@ void rta_feed(struct rta_state *s, const float *l, const float *r, int n)
 /* ---- GUI ---- */
 
 /* N / 2 = M-point complex FFT in place; its twiddles cos / sin(2 pi k / M) are the N-point tables' every second entry */
-static void fft(float *re, float *im, const float *cs, const float *sn)
+static void fft(float *re, float *im, const float *cs, const float *sn)   /* input already in bit-reversed order */
 {
     const unsigned M = RTA_N / 2;
-    for (unsigned i = 1, j = 0; i < M; i++) {
-        unsigned bit = M >> 1;
-        for (; j & bit; bit >>= 1)
-            j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            float t = re[i];
-            re[i] = re[j];
-            re[j] = t;
-            t = im[i];
-            im[i] = im[j];
-            im[j] = t;
-        }
-    }
     for (unsigned len = 2; len <= M; len <<= 1) {
         unsigned half = len >> 1, step = 2 * (M / len);
         for (unsigned k = 0; k < half; k++) {
@@ -135,10 +129,11 @@ static void fft(float *re, float *im, const float *cs, const float *sn)
             for (unsigned a = k; a < M; a += len) {
                 unsigned b = a + half;
                 float tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+                float ar = re[a], ai = im[a];
+                re[b] = ar - tr;
+                im[b] = ai - ti;
+                re[a] = ar + tr;
+                im[a] = ai + ti;
             }
         }
     }
@@ -149,13 +144,10 @@ static void update(struct rta_state *s)
     const unsigned M = RTA_N / 2;
     uint32_t w = s->w;
     /* the newest RTA_N frames, oldest first, Hann window; even frames into re, odd into im (the real-input trick) */
-    for (unsigned n = 0; n < RTA_N; n++) {
-        float c = n < M ? s->cs[n] : n == M ? -1.0f : s->cs[RTA_N - n];
-        float v = s->ring[(w + n) & (RTA_N - 1)] * (0.5f - 0.5f * c);
-        if (n & 1)
-            s->im[n >> 1] = v;
-        else
-            s->re[n >> 1] = v;
+    for (unsigned n = 0; n < RTA_N; n += 2) {        /* straight into the bit-reversed places fft() wants */
+        unsigned r = s->rev[n >> 1];
+        s->re[r] = s->ring[(w + n) & (RTA_N - 1)] * s->win[n <= M ? n : RTA_N - n];
+        s->im[r] = s->ring[(w + n + 1) & (RTA_N - 1)] * s->win[n + 1 <= M ? n + 1 : RTA_N - n - 1];
     }
     fft(s->re, s->im, s->cs, s->sn);
     /* X[k] = E[k] + e^(-2 pi i k / N) O[k], E / O from Z[k] and conj Z[M - k]; power into pw[] */
@@ -212,7 +204,7 @@ void rta_frame(struct rta_state *s, const int32_t *rect, void *canvas)
         p1[0] = x0 + x;
         p1[1] = y_of(s->db[x], y0, h);
         if (p0[1] > y0 || p1[1] > y0)                     /* nothing along the floor */
-            fw_line(p0, p1, RTA_COLOUR, canvas);
+            px_line_b2(p0, p1, RTA_COLOUR, canvas);
         p0[0] = p1[0];
         p0[1] = p1[1];
     }

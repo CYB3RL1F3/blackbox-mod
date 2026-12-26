@@ -35,14 +35,19 @@
  * in Trigger: research 12-21). So a Hold note that has ever seen the pad's Launch Mode (pad + 0x11c: 1 Trigger, 2 Gate,
  * 3 Toggle, 0 before 0x93 arrives) other than Gate or Toggle - checked every block, and it sticks - fades out over 20 ms
  * and ends at 60 s (or 20 ms after that, if it has run longer); a note only ever in Gate / Toggle sounds until released,
- * past 60 s too. Any note whose envelope sits in Sustain at level 0 (voice + 0x2c = 3, its level voice + 0x44 / 0x48 =
- * 0, the pad's Sustain pad + 0x384 = 0) is silent for good: it ends there, its voice and CPU free.
+ * past 60 s too. A note whose envelope sits in Sustain at level 0 (voice + 0x2c = 3, its level voice + 0x44 / 0x48 =
+ * 0, the pad's Sustain pad + 0x384 = 0) while a pad, key or step holds it (Launch Mode Gate or Toggle, and never
+ * anything else during the note, as the Hold rule counts it) is parked, as stock's sample voice goes on there: its
+ * voice kept, silent, nothing rendered, its time running (a timed note still ends at its Decay, a Hold note as above);
+ * Sustain raised again, it sounds again where it has got to (park). Under Trigger (nothing can hold it) such a note
+ * ends there, as before 2.6: its voice and CPU free.
  * THE CPU GUARD. An Oscillator note can cost ~1,600 instructions a sample (osc.h), a Wavetable note with Detune ~200; a
  * few heavy ones at once would overload the audio task. Each block every Oscillator and Wavetable voice is charged
  * against one budget for all of them (OSC_BUDGET, ~35 % of the CPU): an Oscillator voice its estimate (osc_cost), a
  * Wavetable voice by its oscillators, WT_COST (Unison 3), WT_COST_5 / WT_COST_7 (Unison 5 / 7), WT_COST_LITE without its
  * Detune sides, and each of them VOICE_COST for the work done on it
- * outside the engine's render (stock's envelope, post-process and mix; this reader's). An Oscillator note that does not
+ * outside the engine's render (stock's envelope, post-process and mix; this reader's), and FILT_COST while its filter
+ * runs (nothing while it is bypassed: filter_dsp.c filt_runs). An Oscillator note that does not
  * fit plays LITE (its centre oscillator and sub: no unison sides, no sync, no FM) for the rest of its life - never
  * silence. A new note fits only if what every voice of ours in the block before cost (lite ones and Wavetable ones too)
  * leaves it room, so the notes already sounding keep their sound, whichever pad the engine renders first; a full note
@@ -130,12 +135,18 @@
                                    under Unicorn, the real block: stock's envelope, post-process and mix ~27; this \
                                    reader's ~1, a Hold note's fade loop ~11 more in the block or two it runs) */
 #define WT_COST 190             /* a Wavetable voice's render with its Detune sides (3 oscillators: ~178 measured  \
-                                   before wt_render_set's own loops, ~122 / ~146 now with Sweep 0 / on: the charges \
+                                   before wt_render_set's own loops, ~113 / ~122 now with Sweep 0 / on: the charges \
                                    are kept, so the guard lets in what it did; test_wtrender.py) */
-#define WT_COST_LITE 105        /* ... without them (Detune 0, or LITE: 1 oscillator, ~96 measured, ~44 / ~66 now) */
-#define WT_COST_5 325           /* ... Unison 5 (~306 measured, ~209 / ~231 now; test_oscvoice.py holds each \
+#define WT_COST_LITE 105        /* ... without them (Detune 0, or LITE: 1 oscillator, ~96 measured, ~38 / ~47 now) */
+#define WT_COST_5 325           /* ... Unison 5 (~306 measured, ~195 / ~205 now; test_oscvoice.py holds each \
                                    count's render under its charge) */
-#define WT_COST_7 420           /* ... Unison 7 (~398 measured, ~288 / ~311 now) */
+#define WT_COST_7 420           /* ... Unison 7 (~398 measured, ~276 / ~282 now) */
+#define FILT_COST 110           /* the voice's filter (filter_dsp.c), a sample, in every block it runs (bypassed: 0): \
+                                   its two state-variable stages a channel and the drive, ~106 measured (~77 without \
+                                   drive); a block it switches in costs more, once, and is charged the same: the     \
+                                   charge is what the note keeps costing, which a new note is let in by */
+#define VOICE_FILTER 0xa8       /* the voice's filter object (filter_thunk.S) */
+int filt_runs(uint8_t *obj);    /* filter_dsp.c: 0 bypassed this block, 1 runs, 2 switches */
 
 struct wt_slot
 {
@@ -144,7 +155,7 @@ struct wt_slot
     uint8_t trig;          /* the pad's Launch Mode has been other than Gate / Toggle during this note */
     uint8_t lite;          /* the CPU guard: this note plays OSC_LITE (Wavetable: without its Detune sides) */
     int8_t table;          /* Wavetable: its table, */
-    uint8_t detune;        /* ... its Detune */
+    uint8_t detune;        /* ... its Detune; an Oscillator note: the Root Note it started at */
     union
     {
         struct wt_voice w;
@@ -175,6 +186,8 @@ struct wt_heap
     float *work;               /* the drawing scratch, while a table is being drawn (the lowest block then) */
     uint32_t since;            /* AUDIO_BLOCKS when the blocks were taken out */
     void *gone[WT_SLOTS + 1];
+    const int16_t *volatile msrc; /* fast memory (below): the heap block whose table the D2 copy holds, 0 none (the
+                                     audio task reads it; the GUI task writes it, and take_out clears it) */
 };
 _Static_assert(sizeof(struct wt_slot) <= WTA_SLOT_BYTES, "a voice slot outgrew its room");
 _Static_assert(sizeof(struct wt_cache) <= WTA_HEAP - WTA_CACHE, "the cache runs into the handshake");
@@ -185,6 +198,59 @@ _Static_assert(WTA_SHAPE + WTA_SHAPE_BYTES <= WTA_IDX && WTA_IDX + 4u <= WTA_SRC
 _Static_assert(WTA_SRC + 0x34u <= WTA_GUARD, "the source runs into the CPU guard");
 _Static_assert(WTA_GUARD + sizeof(struct wt_guard) <= WTA_SLOTS, "the CPU guard runs into the voice slots");
 _Static_assert(WTA_END == J3_WT_BYTES, "the voice slots and the block's room for them disagree");
+
+/* THE LIVE ROWS (2.6). A sounding Wavetable note follows its pad's Wave, Position, Sweep, Decay, Detune and Unison as
+   they are turned (the Pos page, the Waveform screen's knobs), the way a sample voice follows Pitch; a note no row
+   reaches renders exactly as before.
+    - The disk task (live_scan, from wt_fileop, once an audio block: its own polling loop, not the GUI frame) mixes
+      every Wavetable pad's six rows into one word (hash, through the places of chop_defaults' run of ids beside P_WT's
+      kept place: a few loads a pad) and moves gen on when it changes. Each
+      block a note compares its own copy of gen (struct wt_voice lv[]) with it: one load and a compare, nothing else
+      while no row moves.
+    - When they differ the note reads its pad's rows again (ONE walk, as at its start) and takes what changed:
+      Position moves its place by the change, glided across the block; Sweep is its new travel over the (new) Decay
+      from where it is; a new Decay keeps the note at the same point of its fade (its time scaled: the level goes on
+      from where it is, the rest of the note stretched or shortened; from Hold the fade starts at full level; to Hold
+      the level rises to full over one block); a new Detune or Unison is decided against the CPU guard as at a note's
+      start (7 -> 5 -> 3 -> LITE); a new Wave plays as soon as the GUI has drawn it whole, the old one until then.
+      Whatever would step the sound (a new table, the sides' level, the oscillator count, Hold's level) is a
+      one-block crossfade from the note as it was to the note as it is, from the same phases (wt_render_xf).
+    - THE TABLE A NOTE NEEDS: a note on a table not drawn yet plays its pad's last table drawn whole meanwhile (lr),
+      and the GUI keeps that table in the cache (keep, the mask live_scan leaves it) while the new one draws (taken only with room, as every block: with
+      none the old table goes as before), until two audio blocks after the new one is whole - every note of the pad
+      has moved by then. The Root Note is the one a note started at (stock's voice start computes its rate with it),
+      so a Root change never moves a sounding note; an Oscillator note keeps it in its slot's Detune byte (its own
+      Detune is its engine's). */
+struct wt_live
+{
+    uint32_t hash;   /* the Wavetable pads' rows, mixed, as live_scan (the disk task) last read them */
+    uint8_t gen;     /* + 1 (mod 16) whenever hash changes */
+    uint8_t noroom;  /* GUI: a table found no room for its block: no older table is kept for a pad meanwhile (until
+                        every pad's table is whole) */
+    uint8_t scan;    /* the audio block count's low byte at the last scan */
+    uint8_t r0;
+    uint32_t keep;   /* the tables kept for pads' notes: a bit each, the GUI's `want` takes them */
+    uint8_t lr[16];  /* per pad (row x 4 + col): the table + 1 it last had drawn whole (0 none); 0x80: its current table
+                        whole since lrs */
+    uint8_t lrs[16]; /* ... the audio block count's low byte then */
+    /* fast memory (GUI task alone, below): */
+    uint8_t d2;      /* D2_UNTESTED, D2_OK (the SRAMs' clocks on, a copy compared equal), D2_BAD (the heap only) */
+    uint8_t mt;      /* the table + 1 being copied or copied (0 none) */
+    uint8_t ms;      /* ... from this slot */
+    uint8_t mj;      /* the copy's next step (1 .. MJ_COPY + MJ_CHECK), 0 none, MJ_WAIT after a copy was dropped */
+    uint8_t mw;      /* ... the audio block count's low byte then */
+    uint8_t drew;    /* a GUI step drew a part of a table since a copy was last looked for */
+};
+_Static_assert(sizeof(struct wt_live) <= J3_WTLIVE_BYTES, "j3.h gives the live rows J3_WTLIVE_BYTES");
+#define LIVE(area) ((struct wt_live *)((area) - J3_WT + J3_WTLIVE))
+/* a Wavetable note's latch (struct wt_voice lv[]): Position (10 bits) and Unison (2: 0 = 3, 1 = 5, 2 = 7) as it last
+   took them, its Root Note (7), the rows' gen it read (4) and a Wave waiting to be drawn (1).
+   lv[0] = Position 0..7; lv[1] = Position 8..9, Unison << 2, Root 0..3 << 4; lv[2] = gen, wait << 4, Root 4..6 << 5 */
+#define LV_POS(v) ((unsigned)(v)->lv[0] | ((unsigned)(v)->lv[1] & 3u) << 8)
+#define LV_UNI(v) ((unsigned)(v)->lv[1] >> 2 & 3u)
+#define LV_ROOT(v) ((int)((v)->lv[1] >> 4 | ((v)->lv[2] >> 5) << 4))
+#define LV_GEN 15u
+#define LV_WAIT 16u
 
 /* the firmware's SDRAM allocators (research 12-20): the heap grows down from 0xC4000000, the permanent side up from
    0xC0000000; the room between them is HEAP_TOP - PERM_LOW, and FUN_08044404(n) takes round16(n) + 16 of it */
@@ -206,6 +272,133 @@ static void *take(uint32_t bytes, uint32_t extra)
 {
     uint32_t top = HEAP_TOP, low = PERM_LOW, need = ((bytes + 15u) & ~15u) + 16u + extra + HEAP_MARGIN;
     return top > low && top - low >= need ? fw_halloc(bytes) : 0;
+}
+
+/* FAST MEMORY (2.6). The audio task reads one drawn table from a copy in the D2 domain's SRAM1-3 (0x30000000, 288 KB
+   contiguous, which stock never uses: no CPU access in any stage emulated, no 0x30xxxxxx literal in the image, no DMA
+   address register ever pointed there; stock's MPU region 9, set at 0x0804414a, makes it write-back, no write-allocate,
+   execute-never, as SDRAM's region 8) instead of its block in the SDRAM heap: the same int16 values, through the
+   D-cache, from a RAM with no row to open. Nothing else changes: the heap blocks, the screens' reads (wt_table_in) and
+   every hand-shake above stay as they were.
+    - The copy: made by the GUI task, a step at a time, only in a step where wt_cache_step has nothing to draw: MJ_COPY
+      steps of D2_CHUNK bytes copied with 64-bit loads and stores (each ECC word written whole before anything reads
+      it), then MJ_CHECK steps comparing it with the block; any difference and the copy is never used (D2_BAD: the heap,
+      as before, for the rest of the boot). The first copy this boot sets the SRAMs' clock enables (RCC_AHB2ENR
+      SRAM1/2/3EN): stock's SystemInit (FUN_08077858, from the reset handler at 0x080403c4) already sets them at
+      0x08077862 before any task runs, so on the unit this is redundant (it keeps the copy independent of that), and no
+      task writes the register while one runs (stock's only other write, SDMMC2EN, is in a branch that never runs). Its
+      check reads the SRAM itself (nothing of D2 was ever in the D-cache before it).
+    - Its use: the audio task's lookup (table_get) returns the copy for the block msrc names, and only that block, only
+      while it holds the table drawn whole (wt_cache_get found it). msrc is set once the check passed and the slot still
+      holds that table whole; cleared (and the copy dropped) by take_out, and by the GUI step that finds the slot no
+      longer holding that table whole (d2_drop): right after every wt_cache_step that did not return WT_STEP_IDLE (the
+      only steps that can give the slot to another table: its count goes to 0 first and up by one frame a step at most,
+      and no table is drawn anywhere else, so no other table is ever drawn whole in that block while msrc names it),
+      and before every copy step. A step that returns WT_STEP_IDLE changed no slot, and with no copy step, wait or look
+      due it runs nothing of this (the frame costs what it did before the copy existed). D2 is written again only
+      MJ_GAP audio blocks after the copy was dropped. */
+#define D2_BLOCK ((const int16_t *)0x30000000u)
+#define RCC_AHB2ENR (*(volatile uint32_t *)0x580244dcu)
+#define D2_CHUNK 0x2000u
+#define MJ_COPY ((WT_TABLE_BYTES + D2_CHUNK - 1u) / D2_CHUNK)
+#define MJ_CHECK MJ_COPY
+#define MJ_WAIT 0xffu
+#define MJ_GAP 2u
+_Static_assert(WT_TABLE_BYTES <= 0x48000u && WT_TABLE_BYTES % 8u == 0 && WT_TABLES < 0xffu && MJ_COPY + MJ_CHECK < MJ_WAIT,
+               "one table must fit SRAM1-3 in whole 64-bit words, the steps a byte");
+enum { D2_UNTESTED, D2_OK, D2_BAD };
+
+/* The audio task's lookup: the table drawn whole (wt_cache_get), read from its D2 copy when that is the one copied
+   (three instructions more when it is not) */
+static inline __attribute__((always_inline)) const int16_t *table_get(const struct wt_cache *c, const struct wt_heap *h, int t)
+{
+    const int16_t *tab = wt_cache_get(c, t);
+    if (tab == h->msrc && tab)
+        tab = D2_BLOCK;
+    return tab;
+}
+
+/* After a GUI step's wt_cache_step that drew, took or asked for something, and before a copy step: the copy (made or in
+   the making) dropped if its slot no longer holds that table whole */
+static inline __attribute__((always_inline)) void d2_drop(const struct wt_cache *c, struct wt_heap *h, struct wt_live *L)
+{
+    unsigned mt = L->mt;
+    if (mt && !(c->table[L->ms] + 1 == (int)mt && c->frames[L->ms] == WT_FRAMES && c->base[L->ms]))
+    {
+        h->msrc = 0;
+        DMB();
+        L->mt = 0;
+        L->mj = MJ_WAIT;
+        L->mw = (uint8_t)AUDIO_BLOCKS;
+    }
+}
+
+/* One step of the copy (GUI task, wt_gui_step, wt_cache_step idle). `want`: the tables pads keep or use. */
+static void d2_step(struct wt_cache *c, struct wt_heap *h, struct wt_live *L, uint32_t want)
+{
+    if (L->d2 == D2_BAD || !want)
+        return;
+    if (L->mj == MJ_WAIT)
+    {
+        if ((uint8_t)((uint8_t)AUDIO_BLOCKS - L->mw) < MJ_GAP)
+            return;
+        L->mj = 0;
+    }
+    if (!L->mj)
+    { /* a wanted table drawn whole, not copied yet: the lowest slot's. Looked for only after a step that drew: the copy
+         is the end of a table's drawing, and a GUI frame with nothing drawn since costs what it did */
+        if (L->mt || !L->drew)
+            return;
+        L->drew = 0;
+        int s = 0;
+        while (s < WT_SLOTS && !(c->base[s] && c->frames[s] == WT_FRAMES && c->table[s] >= 0 && (want >> c->table[s] & 1u)))
+            s++;
+        if (s == WT_SLOTS)
+            return;
+        if (L->d2 == D2_UNTESTED)
+        {
+            RCC_AHB2ENR |= 0xe0000000u;
+            (void)RCC_AHB2ENR;
+            __asm__ volatile("dsb" ::: "memory");
+        }
+        L->ms = (uint8_t)s;
+        L->mt = (uint8_t)(c->table[s] + 1);
+        L->mj = 1;
+    }
+    unsigned k = L->mj - 1u, at = (k % MJ_COPY) * D2_CHUNK, end = at + D2_CHUNK;
+    if (end > WT_TABLE_BYTES)
+        end = WT_TABLE_BYTES;
+    const volatile uint64_t *src = (const volatile uint64_t *)((const uint8_t *)c->base[L->ms] + at),
+                            *stop = (const volatile uint64_t *)((const uint8_t *)c->base[L->ms] + end);
+    volatile uint64_t *dst = (volatile uint64_t *)((uintptr_t)D2_BLOCK + at);
+    uint32_t diff = 0;
+    if (k < MJ_COPY)
+        while (src < stop)
+            *dst++ = *src++;
+    else
+    {
+        __asm__ volatile("dsb" ::: "memory");
+        while (src < stop)
+        {
+            uint64_t x = *src++ ^ *dst++;
+            diff |= (uint32_t)(x >> 32) | (uint32_t)x;
+        }
+    }
+    if (diff)
+    {
+        L->d2 = D2_BAD;
+        L->mt = 0;
+        L->mj = 0;
+        return;
+    }
+    if (++L->mj > MJ_COPY + MJ_CHECK)
+    {
+        L->mj = 0;
+        L->d2 = D2_OK;
+        DMB();
+        if (c->table[L->ms] + 1 == (int)L->mt && c->frames[L->ms] == WT_FRAMES && c->base[L->ms])
+            h->msrc = c->base[L->ms]; /* the slot still holds it whole (d2_drop after every step that may change it) */
+    }
 }
 
 /* The scratch back to the heap (the caller in the critical section: wt_rescue may have taken it already) */
@@ -248,6 +441,41 @@ static void get_run(const uint8_t *store, unsigned lo, unsigned k, int32_t *v)
         unsigned j = (unsigned)*(const uint16_t *)e - lo;
         if (j < k && (want >> j & 1u))
         {
+            v[j] = *(const int32_t *)(e + 4);
+            want &= ~(1u << j);
+        }
+    }
+}
+
+/* a new note's seven settings in ONE walk of its store, each exactly get()'s answer (its first match, 0 when absent):
+   Decay, Unison, Detune (0x163..0x165), Pos, Sweep (0x192, 0x193), Mode and Multisample (plain()'s two) */
+enum { N_DECAY, N_UNISON, N_DETUNE, N_POS, N_SWEEP, N_MODE, N_MULTI, N_ALL };
+_Static_assert(P_WT_UNISON == P_WT_DECAY + 1 && P_WT_DETUNE == P_WT_DECAY + 2 && P_WT_SWEEP == P_WT_POS + 1,
+               "get_note reads Decay / Unison / Detune and Pos / Sweep as runs of ids");
+static void get_note(const uint8_t *store, int32_t *v)
+{
+    const uint8_t *e = *(const uint8_t *const *)(store + 4);
+    unsigned n = e ? *(const uint16_t *)(store + 0xa) : 0u, want = (1u << N_ALL) - 1u;
+    for (int j = 0; j < N_ALL; j++)
+        v[j] = 0;
+    for (; n && want; n--, e += 8)
+    {
+        unsigned id = *(const uint16_t *)e, j;
+        if (id - P_WT_DECAY < 3u)
+            j = id - P_WT_DECAY;
+        else if (id - P_WT_POS < 2u)
+            j = N_POS + id - P_WT_POS;
+        else if (id == P_MODE)
+            j = N_MODE;
+        else if (id == P_MULTISAM)
+            j = N_MULTI;
+        else
+            continue;
+        if (want >> j & 1u)
+        {
+            __asm__ volatile(""); /* a branch, not an IT block, around the load: Unicorn loses an IT block's state when
+                                     a memory hook (the profilers' SDRAM counters) fires on a load inside it; the M7
+                                     runs both alike */
             v[j] = *(const int32_t *)(e + 4);
             want &= ~(1u << j);
         }
@@ -319,8 +547,8 @@ static int plain(const uint8_t *store)
 
 /* the table a pad plays (0..19), or -1: not a Wavetable pad (an Oscillator pad never is: P_OSC wins). Also padshape.c's
    test, so a screen draws a shape exactly for the pads the engine plays as Wavetable pads. ix 0 (the screens): its Wave
-   first, P_OSC only if that is a table, as before */
-static inline __attribute__((always_inline)) int pad_table(volatile uint8_t *ix, const uint8_t *store)
+   first, P_OSC only if that is a table, as before. pl: plain(store), already read (a note start), or -1: read it */
+static inline __attribute__((always_inline)) int pad_table(volatile uint8_t *ix, const uint8_t *store, int pl)
 {
     int32_t v[2];
     if (!store)
@@ -329,14 +557,14 @@ static inline __attribute__((always_inline)) int pad_table(volatile uint8_t *ix,
         osc_wt(ix, store, v);
     else
         v[1] = get(store, P_WT);
-    if (v[1] < 1 || v[1] > WT_TABLES || (ix ? v[0] : get(store, P_OSC)) || !plain(store))
+    if (v[1] < 1 || v[1] > WT_TABLES || (ix ? v[0] : get(store, P_OSC)) || !(pl < 0 ? plain(store) : pl))
         return -1;
     return v[1] - 1;
 }
 
 int wt_pad_table(const uint8_t *store)
 {
-    return pad_table(0, store);
+    return pad_table(0, store, -1);
 }
 
 static unsigned clip(int v, int hi)
@@ -350,7 +578,7 @@ static unsigned clip(int v, int hi)
    %, the Sync list index -> its ratio x 10, each clipped to its range); detune, r0 and seed 0, for the caller. THE one
    reading of the rows: the engine's note start (wt_voice_read) and the screens' picture (padshape.c) both take it. */
 static inline __attribute__((always_inline)) int pad_osc(volatile uint8_t *ix, const uint8_t *store,
-                                                         struct osc_params *p)
+                                                         struct osc_params *p, int pl)
 {
     int32_t v[2];
     if (!store)
@@ -358,7 +586,7 @@ static inline __attribute__((always_inline)) int pad_osc(volatile uint8_t *ix, c
     if (ix)
         osc_wt(ix, store, v);
     int shape = ix ? v[0] : get(store, P_OSC);
-    if (!shape || !plain(store))
+    if (!shape || !(pl < 0 ? plain(store) : pl))
         return 0;
     if (p)
     {
@@ -382,15 +610,65 @@ _Static_assert(P_OSC_SUB == P_OSC_WIDTH + 1 && P_OSC_SYNC == P_OSC_WIDTH + 2 && 
 
 int wt_pad_osc(const uint8_t *store, struct osc_params *p)
 {
-    return pad_osc(0, store, p);
+    return pad_osc(0, store, p, -1);
 }
 
-/* wt_voice_read's new note: both answers from the kept places, out of line so its frame (on the audio task's deepest
-   path, the engines under it) stays as it was */
-static __attribute__((noinline)) int pad_kind(volatile uint8_t *ix, const uint8_t *store, struct osc_params *p, int *t)
+/* wt_voice_read's new note on slot s: the pad's settings now - P_OSC / P_WT from the kept places, the seven others from
+   ONE walk of its store (get_note: each the very value get() gave) - and the note started; 0: the pad is neither an
+   Oscillator nor a Wavetable pad. Out of line so wt_voice_read's frame (on the audio task's deepest path, the engines
+   under it) stays as it was. The Root Note is latched here (see THE LIVE ROWS), and a Wavetable note whose table is
+   not drawn yet starts on its pad's last one drawn whole, waiting for it. */
+static __attribute__((noinline)) int note_start(uint8_t *area, struct wt_slot *s, const uint8_t *pad, uint32_t stamp)
 {
-    *t = pad_table(ix, store);
-    return pad_osc(ix, store, p);
+    struct osc_params p;
+    int32_t w[N_ALL];
+    uint32_t id = *(const uint32_t *)(pad + PAD_ID);
+    const uint8_t *st = pad_store(id);
+    if (!st)
+        return 0;
+    get_note(st, w);
+    int pl = w[N_MODE] == 0 && !w[N_MULTI];
+    int t = pad_table(area + WTA_IDX, st, pl), shape = pad_osc(area + WTA_IDX, st, &p, pl);
+    if (!shape && t < 0)
+        return 0;
+    unsigned decay = (unsigned)w[N_DECAY], detune = clip(w[N_DETUNE], 50);
+    int root = *(const int32_t *)(pad + PAD_ROOT);
+    root = root ? root : 60;
+    root = root < 0 ? 0 : root > 127 ? 127 : root;
+    s->stop = 0;
+    s->trig = 0;
+    s->lite = 0;
+    if (shape)
+    {
+        p.detune = (uint8_t)detune; /* the rest from the one reading of the rows (wt_pad_osc) */
+        p.seed = stamp;
+        osc_note_on(&s->v.o, &p, decay);
+        s->detune = (uint8_t)root; /* (a Wavetable note's Detune: an Oscillator note's is its engine's) */
+        s->magic = SLOT_OSC;
+    }
+    else
+    {
+        const struct wt_cache *c = (const struct wt_cache *)(area + WTA_CACHE);
+        struct wt_live *L = LIVE(area);
+        unsigned wait = 0, a = L->lr[(id >> 6 & 0xcu) | (id & 3u)] & 31u;
+        if (!wt_cache_get(c, t) && a && wt_cache_get(c, (int)a - 1))
+        {
+            t = (int)a - 1; /* the pad's last table drawn whole, until its own is */
+            wait = LV_WAIT;
+        }
+        s->table = (int8_t)t;
+        s->detune = (uint8_t)detune;
+        wt_note_on(&s->v.w, decay, w[N_POS], w[N_SWEEP]);
+        unsigned u = (unsigned)w[N_UNISON], pos = clip(w[N_POS], 1000);
+        s->v.w.oscs = (uint8_t)(u == 1 ? 5 : u == 2 ? 7 : 3); /* the row's 3 / 5 / 7 (anything else: 3) */
+        u = u == 1 ? 1u : u == 2 ? 2u : 0u;
+        s->v.w.lv[0] = (uint8_t)pos;
+        s->v.w.lv[1] = (uint8_t)(pos >> 8 | u << 2 | ((unsigned)root & 15u) << 4);
+        s->v.w.lv[2] = (uint8_t)((L->gen & LV_GEN) | wait | ((unsigned)root >> 4) << 5);
+        s->magic = SLOT_MAGIC;
+    }
+    s->stamp = stamp;
+    return 1;
 }
 
 /* chopmode_b2.c sel() (wt.h): stock's two searches' answer; P_MODE read only when the setting is not 0 */
@@ -471,9 +749,9 @@ static __attribute__((noinline)) float rate_past(const uint8_t *pad, const uint8
     return r * fw_octs((float)*(const int32_t *)(pad + PAD_PITCH) / 1000.0f / 12.0f + mod);
 }
 
-static inline float true_rate(const uint8_t *pad, const uint8_t *voice, float a)
+static inline float true_rate(const uint8_t *pad, const uint8_t *voice, float a, int root)
 {
-    int root = *(const int32_t *)(pad + PAD_ROOT), d = *(const int32_t *)(voice + VOICE_NOTE) - (root ? root : 60);
+    int d = *(const int32_t *)(voice + VOICE_NOTE) - root; /* the Root Note the note started at (latched) */
     return a != 8.0f && d <= 120 && d >= -120 ? a : rate_past(pad, voice, d); /* no stop reached: its rate as it is */
 }
 
@@ -496,17 +774,17 @@ static struct wt_guard *guard_now(uint8_t *area)
 
 /* The CPU guard: the Detune this block of a Wavetable note plays with - its own, or 0 once it is LITE. Charged by its
    oscillators: k sides each way (Unison 3: 1, 5: 2, 7: 3; 0 without Detune, or LITE) */
-static unsigned wt_guard(uint8_t *area, struct wt_slot *s, int n)
+static const uint16_t cost_k[4] = {WT_COST_LITE + VOICE_COST, WT_COST + VOICE_COST, WT_COST_5 + VOICE_COST,
+                                   WT_COST_7 + VOICE_COST};
+static inline __attribute__((always_inline)) unsigned wt_guard(uint8_t *area, struct wt_slot *s, int n, int f)
 {
-    static const uint16_t cost_k[4] = {WT_COST_LITE + VOICE_COST, WT_COST + VOICE_COST, WT_COST_5 + VOICE_COST,
-                                       WT_COST_7 + VOICE_COST};
     struct wt_guard *g = guard_now(area);
     int k = !s->detune || s->lite ? 0 : s->v.w.oscs == 7 ? 3 : s->v.w.oscs == 5 ? 2 : 1;
-    int32_t cost = cost_k[k] * n;
+    int32_t cost = (cost_k[k] + f) * n;
     if (!s->v.w.t)
     { /* its first block: room among the Wavetable notes, with its sides? The most that fits: 7 -> 5 -> 3, then LITE */
         while (k && g->wprev + cost > OSC_CEIL)
-            cost = cost_k[--k] * n;
+            cost = (cost_k[--k] + f) * n;
         s->v.w.oscs = (uint8_t)(2 * k + 1); /* for the rest of the note */
         if (!k && s->detune)
             s->lite = 1;
@@ -518,12 +796,12 @@ static unsigned wt_guard(uint8_t *area, struct wt_slot *s, int n)
 }
 
 /* The CPU guard (see the top): OSC_LITE or 0 for this block of an Oscillator note */
-static int guard(uint8_t *area, struct wt_slot *s, float cycles, int n)
+static int guard(uint8_t *area, struct wt_slot *s, float cycles, int n, int f)
 {
     struct wt_guard *g = guard_now(area);
     if (!s->lite)
     {
-        int32_t full = (int32_t)(osc_cost(&s->v.o, cycles, 0) + VOICE_COST) * n;
+        int32_t full = (int32_t)(osc_cost(&s->v.o, cycles, 0) + VOICE_COST + f) * n;
         /* a new note: room after the block before's, all of it; a sounding one: room among the full ones */
         if (!g->over && g->full + full <= OSC_BUDGET && (s->v.o.t || g->prev + full <= OSC_BUDGET))
         {
@@ -534,8 +812,188 @@ static int guard(uint8_t *area, struct wt_slot *s, float cycles, int n)
         g->over = 0; /* one a block: the next block sees what that saved */
         s->lite = 1; /* for the rest of the note: no flapping between the two */
     }
-    g->used += (int32_t)(osc_cost(&s->v.o, cycles, OSC_LITE) + VOICE_COST) * n;
+    g->used += (int32_t)(osc_cost(&s->v.o, cycles, OSC_LITE) + VOICE_COST + f) * n;
     return OSC_LITE;
+}
+
+/* A held note whose envelope sits in Sustain at level 0 (see A NOTE'S END): parked, as stock's sample voice goes on
+   there - silent, its time running (so a timed note still ends at its Decay, a Hold note at its envelope's release or
+   Hold's end), nothing rendered and nothing charged; Sustain raised again, it sounds again where it has got to. *t0:
+   its time at the block's start. 1 = it has ended. */
+static __attribute__((noinline)) int park(struct wt_slot *s, float *l, float *r, int n, uint32_t *t0)
+{
+    int i = n >= 16 ? n & ~15 : 0;
+    if (i)
+    { /* the same zeros (+0.0), sixteen frames a channel a step, one store each: d0-d7 all zero bits (the buffers are
+         float arrays, word aligned as stock's own vldr / vstr on them need). A parked voice's every block
+         (test_wtlive.py SUSTAIN 0's cost). */
+        float *a = l, *b = r;
+        int k = i >> 4;
+        __asm__ volatile("vmov d0, %[z], %[z]\n\tvmov d1, %[z], %[z]\n\tvmov d2, %[z], %[z]\n\t"
+                         "vmov d3, %[z], %[z]\n\tvmov d4, %[z], %[z]\n\tvmov d5, %[z], %[z]\n\t"
+                         "vmov d6, %[z], %[z]\n\tvmov d7, %[z], %[z]\n"
+                         "1:\n\tvstmia %[a]!, {d0-d7}\n\tvstmia %[b]!, {d0-d7}\n\t"
+                         "subs %[k], %[k], #1\n\tbne 1b"
+                         : [a] "+r"(a), [b] "+r"(b), [k] "+r"(k)
+                         : [z] "r"(0)
+                         : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
+    }
+    for (; i < n; i++)
+        l[i] = r[i] = 0.0f;
+    if (s->magic == SLOT_OSC)
+    {
+        struct osc_voice *o = &s->v.o;
+        uint32_t left = o->t < o->dur ? o->dur - o->t : 0u, t = o->t + (left < (uint32_t)n ? left : (uint32_t)n);
+        *t0 = o->t;
+        o->t = o->dur == OSC_DUR_HOLD && t > 0x7fffffffu ? 0x7fffffffu : t; /* (osc_render's own clock) */
+        return o->t >= o->dur;
+    }
+    *t0 = s->v.w.t;
+    wt_render_set(&s->v.w, 0, l, r, n, 0.0f, 0); /* table 0: the time runs, nothing is written */
+    return s->v.w.t >= s->v.w.dur;
+}
+
+/* the oscillators each way a Wavetable note renders (render's own rule) and its sides' level step (0 none) */
+static unsigned sides(unsigned det, unsigned oscs)
+{
+    return !det ? 0u : oscs == 7 ? 3u : oscs == 5 ? 2u : 1u;
+}
+
+/* A Wavetable note's block when its pad's rows may have moved (see THE LIVE ROWS): they are taken, then the block is
+   rendered as wt_voice_read renders it - or, when what changed would step the sound, as a one-block crossfade from the
+   note as it was. Returns the note's time at the block's start. Out of line: wt_voice_read's frame stays as it was. */
+static __attribute__((noinline)) uint32_t wt_live(uint8_t *area, struct wt_slot *s, const uint8_t *pad, float *l,
+                                                  float *r, int n, float cycles, int f)
+{
+    struct wt_live *L = LIVE(area);
+    struct wt_voice *v = &s->v.w, was = *v; /* the note as it sounded up to now */
+    const struct wt_cache *c = (const struct wt_cache *)(area + WTA_CACHE);
+    const uint8_t *st = pad_store(*(const uint32_t *)(pad + PAD_ID));
+    int was_tab = s->table, xf = 0;
+    uint8_t was_lite = s->lite, was_detune = s->detune, lv2 = v->lv[2];
+    unsigned was_det = was_lite ? 0u : was_detune;
+    int32_t decided = 0; /* what the Detune / Unison decision added to the guard's room */
+    float glide = 0.0f;
+    if ((lv2 ^ L->gen) & LV_GEN)
+    {
+        int32_t w[N_ALL];
+        int t = -1;
+        lv2 = (uint8_t)((lv2 & ~LV_GEN) | (L->gen & LV_GEN));
+        if (st)
+        {
+            get_note(st, w);
+            t = pad_table(area + WTA_IDX, st, w[N_MODE] == 0 && !w[N_MULTI]);
+        }
+        if (t >= 0)
+        { /* still a Wavetable pad: its rows as note_start reads them */
+            unsigned dk = (unsigned)w[N_DECAY], pos = clip(w[N_POS], 1000), det = clip(w[N_DETUNE], 50);
+            unsigned u = (unsigned)w[N_UNISON] == 1u ? 1u : (unsigned)w[N_UNISON] == 2u ? 2u : 0u;
+            int sweep = w[N_SWEEP] < -1000 ? -1000 : w[N_SWEEP] > 1000 ? 1000 : w[N_SWEEP];
+            uint32_t span = wt_decay_ms(dk) * (WT_SR / 1000), dur = dk == WT_HOLD ? WT_DUR_HOLD : span;
+            if (dur != v->dur)
+            {
+                if (dur == WT_DUR_HOLD)
+                    xf = 1; /* Hold: its level goes up to full, over this block; its time the Hold clock */
+                else
+                { /* the same point of the fade (from Hold: its start); never back into the first 96 samples' fade-in */
+                    uint32_t t2 = v->dur == WT_DUR_HOLD ? 0u : (uint32_t)((double)v->t * dur / v->dur);
+                    v->t = t2 < 96u && v->t >= 96u ? 96u : t2;
+                }
+                v->dur = dur;
+            }
+            v->dpos = sweep * ((WT_FRAMES - 1) / 1000.0f) / (float)span; /* wt_note_on's own */
+            if (pos != LV_POS(v))
+            {
+                glide = ((int)pos - (int)LV_POS(v)) * ((WT_FRAMES - 1) / 1000.0f);
+                v->lv[0] = (uint8_t)pos;
+                v->lv[1] = (uint8_t)((v->lv[1] & ~3u) | pos >> 8);
+            }
+            if (det != s->detune || u != LV_UNI(v))
+            { /* decided as in a note's first block (wt_guard) */
+                struct wt_guard *g = guard_now(area);
+                int k = (int)sides(det, u == 1 ? 5u : u == 2 ? 7u : 3u);
+                int32_t cost = (cost_k[k] + f) * n;
+                while (k && g->wprev + cost > OSC_CEIL)
+                    cost = (cost_k[--k] + f) * n;
+                g->wprev += cost;
+                decided = cost;
+                v->oscs = (uint8_t)(2 * k + 1);
+                s->lite = !k && det;
+                s->detune = (uint8_t)det;
+                v->lv[1] = (uint8_t)((v->lv[1] & ~0xcu) | u << 2);
+                unsigned now = s->lite ? 0u : det;
+                if (sides(was_det, was.oscs) != sides(now, v->oscs) || (was_det < 5u ? was_det : 5u) != (now < 5u ? now : 5u))
+                    xf = 1; /* (only the sides' pitch moved: no step) */
+            }
+            if (t != s->table)
+                lv2 |= LV_WAIT;
+        }
+    }
+    if (lv2 & LV_WAIT)
+    { /* a Wave not drawn yet: the note's table until it is */
+        int t = st ? pad_table(area + WTA_IDX, st, 1) : -1;
+        if (t < 0 || t == s->table)
+            lv2 &= ~LV_WAIT;
+        else if (wt_cache_get(c, t))
+        {
+            s->table = (int8_t)t;
+            lv2 &= ~LV_WAIT;
+            xf = 1;
+        }
+    }
+    v->lv[2] = lv2;
+    if (xf)
+    { /* the crossfade renders the note twice this block: only with room among the Wavetable notes (the guard's),
+         else everything waits a block - the note as it was, its generation not taken */
+        struct wt_guard *g = guard_now(area);
+        int32_t extra = (cost_k[sides(was_det, was.oscs)] + f) * n;
+        if (g->wprev - decided + extra > OSC_CEIL)
+        {
+            g->wprev -= decided;
+            *v = was;
+            s->table = (int8_t)was_tab;
+            s->lite = was_lite;
+            s->detune = was_detune;
+            xf = 0;
+            glide = 0.0f;
+        }
+        else
+        {
+            g->wprev += extra;
+            g->wt += extra;
+            g->used += extra;
+        }
+    }
+    uint32_t t0 = v->t;
+    const struct wt_heap *h = (const struct wt_heap *)(area + WTA_HEAP);
+    const int16_t *tab = table_get(c, h, s->table);
+    unsigned det = wt_guard(area, s, n, f);
+    if (!xf)
+    {
+        float dpos = v->dpos;
+        v->dpos = dpos + glide / (float)n; /* a Position change: glided across the block */
+        int got = wt_render_set(v, tab, l, r, n, cycles, det);
+        v->dpos = dpos;
+        for (int i = tab && got > 0 ? got : 0; i < n; i++)
+            l[i] = r[i] = 0.0f;
+    }
+    else
+    {
+        for (int i = 0; i < n; i++)
+            l[i] = r[i] = 0.0f;
+        wt_render_xf(&was, table_get(c, h, was_tab), l, r, n, cycles, was_det, 0);
+        v->pos += glide;
+        wt_render_xf(v, tab, l, r, n, cycles, det, 1);
+    }
+    return t0;
+}
+
+/* wt_voice_read, a note in Sustain at level 0: 1 = nothing holds it (Launch Mode Trigger or not set yet, now or at any
+   point of the note: s->trig, its own slot's only), so it ends; 0 = Gate / Toggle hold it, so it is parked */
+static __attribute__((noinline)) int unheld(const uint8_t *pad, const struct wt_slot *s, uint32_t stamp)
+{
+    unsigned m = pad[PAD_LAUNCH];
+    return (m != 2 && m != 3) || ((s->magic == SLOT_MAGIC || s->magic == SLOT_OSC) && s->stamp == stamp && s->trig);
 }
 
 int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice, int n, int offset, uint8_t *out)
@@ -555,61 +1013,47 @@ int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice,
     uint32_t stamp = *(const uint32_t *)(voice + VOICE_STAMP);
     int quiet = voice[VOICE_STAGE] == 3 && *(const float *)(voice + VOICE_LEVEL) == 0.0f &&
                 *(const float *)(voice + VOICE_LEVEL + 4) == 0.0f && *(const float *)(pad + PAD_SUSTAIN) == 0.0f;
-    /* in Sustain at 0: silent for good */
-    if (idx >= WT_VOICES || quiet)
+    /* in Sustain at 0: parked (park) while something holds it, else it ends here as before 2.6 (nothing read, nothing
+       marked; unheld out of line: the path of a note not in Sustain at 0 stays as it was) */
+    if (idx >= WT_VOICES || (quiet && unheld(pad, s, stamp)))
     {
         for (int i = 0; i < n; i++)
             l[i] = r[i] = 0.0f;
-        return 1; /* not a voice of the pool, or nothing more to hear: end it */
+        return 1; /* not a voice of the pool, or nothing holds it and nothing more to hear: end it */
     }
     if ((s->magic != SLOT_MAGIC && s->magic != SLOT_OSC) || s->stamp != stamp)
-    { /* a new note on this voice: the
-        pad's settings now */
-        const uint8_t *st = pad_store(*(const uint32_t *)(pad + PAD_ID));
-        struct osc_params p;
-        int t, shape = pad_kind(area + WTA_IDX, st, &p, &t);
-        if (!shape && t < 0)
+    { /* a new note on this voice: the pad's settings now */
+        if (!note_start(area, s, pad, stamp))
         {
             for (int i = 0; i < n; i++)
                 l[i] = r[i] = 0.0f;
             return 1;
         }
-        unsigned decay = (unsigned)get(st, P_WT_DECAY), detune = clip(get(st, P_WT_DETUNE), 50);
-        s->stop = 0;
-        s->trig = 0;
-        s->lite = 0;
-        if (shape)
-        {
-            p.detune = (uint8_t)detune; /* the rest from the one reading of the rows (wt_pad_osc) */
-            p.seed = stamp;
-            osc_note_on(&s->v.o, &p, decay);
-            s->magic = SLOT_OSC;
-        }
-        else
-        {
-            s->table = (int8_t)t;
-            s->detune = (uint8_t)detune;
-            wt_note_on(&s->v.w, decay, get(st, P_WT_POS), get(st, P_WT_SWEEP));
-            unsigned u = (unsigned)get(st, P_WT_UNISON);
-            s->v.w.oscs = (uint8_t)(u == 1 ? 5 : u == 2 ? 7 : 3); /* the row's 3 / 5 / 7 (anything else: 3) */
-            s->magic = SLOT_MAGIC;
-        }
-        s->stamp = stamp;
     }
     wt_play_mark(area, *(const uint32_t *)(pad + PAD_ID)); /* sounding this block: the Pads screen lights its pad */
-    int root = *(const int32_t *)(pad + PAD_ROOT);
-    root = root ? root : 60;
-    root = root < 0 ? 0 : root > 127 ? 127
-                                     : root;
-    float a = true_rate(pad, voice, rate < 0.0f ? -rate : rate);
-    float cycles = a * (48000.0f / SR_FAKE) * root_hz(root) * (1.0f / 48000.0f);
     uint32_t t0, hold;
     int ended;
+    if (quiet)
+    {
+        ended = park(s, l, r, n, &t0);
+        hold = s->magic == SLOT_OSC ? s->v.o.dur == OSC_DUR_HOLD : s->v.w.dur == WT_DUR_HOLD;
+        goto held;
+    }
+    int root = s->magic == SLOT_OSC ? s->detune : LV_ROOT(&s->v.w); /* the one it started at */
+    float a = true_rate(pad, voice, rate < 0.0f ? -rate : rate, root);
+    float cycles = a * (48000.0f / SR_FAKE) * root_hz(root) * (1.0f / 48000.0f);
+    int f = filt_runs(voice + VOICE_FILTER) ? FILT_COST : 0; /* the CPU guard's charge for its filter */
     if (s->magic == SLOT_OSC)
     {
         t0 = s->v.o.t;
         hold = s->v.o.dur == OSC_DUR_HOLD;
-        ended = osc_render(&s->v.o, l, r, n, cycles, guard(area, s, cycles, n)); /* it writes l and r whole */
+        ended = osc_render(&s->v.o, l, r, n, cycles, guard(area, s, cycles, n, f)); /* it writes l and r whole */
+    }
+    else if ((s->v.w.lv[2] ^ LIVE(area)->gen) & (LV_GEN | LV_WAIT))
+    { /* its pad's rows moved (or its Wave is waiting): wt_live */
+        t0 = wt_live(area, s, pad, l, r, n, cycles, f);
+        hold = s->v.w.dur == WT_DUR_HOLD;
+        ended = s->v.w.t >= s->v.w.dur;
     }
     else
     {
@@ -617,11 +1061,14 @@ int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice,
         hold = s->v.w.dur == WT_DUR_HOLD;
         const struct wt_cache *c = (const struct wt_cache *)(area + WTA_CACHE);
         const int16_t *tab = wt_cache_get(c, s->table);
-        int got = wt_render_set(&s->v.w, tab, l, r, n, cycles, wt_guard(area, s, n)); /* writes [0, got) */
+        const int16_t *msrc = ((const struct wt_heap *)(area + WTA_HEAP))->msrc;
+        int got = wt_render_set(&s->v.w, tab == msrc && tab ? D2_BLOCK : tab, l, r, n, cycles, wt_guard(area, s, n, f)); /* writes
+                                                                         [0, got); the D2 copy if it is this block's */
         for (int i = tab && got > 0 ? got : 0; i < n; i++)
             l[i] = r[i] = 0.0f; /* the rest silence, as the zeroed buffer it once added into */
         ended = s->v.w.t >= s->v.w.dur;
     }
+held:;
     uint8_t launch = pad[PAD_LAUNCH];
     if (launch != 2 && launch != 3)
         s->trig = 1; /* Trigger, or not set yet: stock will never release this note */
@@ -649,6 +1096,90 @@ int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice,
     return ended;
 }
 
+/* live_scan: a Wavetable pad's five rows beside its Wave mixed into h (see THE LIVE ROWS), each its store's own value:
+   from the places chop_defaults' run gives them beside P_WT's kept place (wt_pad_table has just checked it), or, in a
+   store laid out otherwise, from one walk (get_note: the same values) */
+static uint32_t rows_mix(uint8_t *area, const uint8_t *st, uint32_t h)
+{
+    const uint8_t *e = *(const uint8_t *const *)(st + 4);
+    unsigned n = e ? *(const uint16_t *)(st + 0xa) : 0u, b = (area + WTA_IDX)[(st[8] & 1u) * 2u + 1u];
+    const uint8_t *q = e + 8u * b; /* P_WT's entry; Position, Sweep, Decay, Detune after it, Unison 11 on */
+    int32_t v[N_ALL];
+    if (b + 11u < n && *(const uint16_t *)(q + 8) == P_WT_POS && *(const uint16_t *)(q + 16) == P_WT_SWEEP &&
+        *(const uint16_t *)(q + 24) == P_WT_DECAY && *(const uint16_t *)(q + 32) == P_WT_DETUNE &&
+        *(const uint16_t *)(q + 88) == P_WT_UNISON)
+    {
+        v[N_POS] = *(const int32_t *)(q + 12);
+        v[N_SWEEP] = *(const int32_t *)(q + 20);
+        v[N_DECAY] = *(const int32_t *)(q + 28);
+        v[N_DETUNE] = *(const int32_t *)(q + 36);
+        v[N_UNISON] = *(const int32_t *)(q + 92);
+    }
+    else
+        get_note(st, v);
+    h = (h ^ (uint32_t)v[N_POS]) * 16777619u;
+    h = (h ^ (uint32_t)v[N_SWEEP]) * 16777619u;
+    h = (h ^ (uint32_t)v[N_DECAY]) * 16777619u;
+    h = (h ^ (uint32_t)v[N_DETUNE]) * 16777619u;
+    return (h ^ (uint32_t)v[N_UNISON]) * 16777619u;
+}
+
+/* live_scan, pad k playing table t: the table its notes play meanwhile (THE TABLE A NOTE NEEDS) - a bit for the GUI's
+   `want` while t is not drawn whole (and until two audio blocks after it is), else 0 */
+static uint32_t keep(struct wt_live *L, const struct wt_cache *c, unsigned k, int t)
+{
+    unsigned a = L->lr[k] & 31u;
+    if (a == (unsigned)t + 1u)
+        return 0; /* steady */
+    if (!wt_cache_get(c, t))
+        L->lr[k] = (uint8_t)a;
+    else if (!(L->lr[k] & 0x80u))
+    {
+        L->lr[k] = (uint8_t)(a | 0x80u);
+        L->lrs[k] = (uint8_t)AUDIO_BLOCKS;
+    }
+    else if ((uint8_t)(AUDIO_BLOCKS - L->lrs[k]) >= 2u)
+    { /* every note of the pad has moved to t (each looks every block) */
+        L->lr[k] = (uint8_t)(t + 1);
+        return 0;
+    }
+    return a ? 1u << (a - 1u) : 0u;
+}
+
+/* The disk task, each pass (wt_fileop), once an audio block: every Wavetable pad's rows mixed (a row moved: gen + 1,
+   and the pad's sounding notes take it) and the tables pads keep for their notes (keep: the mask the GUI ORs into its
+   `want`). Here, not in the GUI frame: the disk task polls its queue in a loop of its own between commands, so this
+   costs the screens nothing. The stores are read as the audio task's note start reads them (a word is a word). */
+static __attribute__((noinline)) void live_scan(uint8_t *area)
+{
+    struct wt_live *L = LIVE(area);
+    const struct wt_cache *c = (const struct wt_cache *)(area + WTA_CACHE);
+    uint8_t now = (uint8_t)AUDIO_BLOCKS;
+    if (L->scan == now)
+        return;
+    L->scan = now;
+    uint32_t mix = 0x811c9dc5u, kept = 0, waits = 0;
+    for (unsigned k = 0; k < 16u; k++)
+    {
+        const uint8_t *st = (const uint8_t *)(APP_PADS + (k >> 2) * 0xf0u + (k & 3u) * 0x30u);
+        int t = pad_table(area + WTA_IDX, st, -1);
+        if (t < 0)
+            continue;
+        uint32_t x = keep(L, c, k, t);
+        kept |= x;
+        waits |= (uint32_t)((L->lr[k] & 31u) != (unsigned)t + 1u);
+        mix = rows_mix(area, st, (mix ^ (k << 8 | (unsigned)t)) * 16777619u);
+    }
+    if (!waits)
+        L->noroom = 0; /* every pad's table whole: room or not, nothing is waiting */
+    L->keep = L->noroom ? 0u : kept;
+    if (mix != L->hash)
+    {
+        L->hash = mix;
+        L->gen = (uint8_t)((L->gen + 1u) & LV_GEN);
+    }
+}
+
 void wt_gui_step(uint8_t *area)
 {
     struct wt_cache *c = (struct wt_cache *)(area + WTA_CACHE);
@@ -658,41 +1189,67 @@ void wt_gui_step(uint8_t *area)
     if (!h->hold && !h->giving && !h->rescuing)
     { /* the disk task is not about to use the heap, nor giving blocks back,
          nor is a rescue taking them */
-        uint32_t want = 0;
-        for (uint32_t row = 0; row < 4; row++)
-            for (uint32_t col = 0; col < 4; col++)
+        struct wt_live *L = LIVE(area);
+        uint32_t want = L->keep; /* the tables pads keep for their notes (live_scan) */
+        const uint8_t *st = (const uint8_t *)APP_PADS;
+        do
+        { /* the 16 pads' stores, row by row (pad_store's) */
+            const uint8_t *end = st + 4u * 0x30u;
+            do
             {
-                int t = pad_table(area + WTA_IDX, pad_store(row << 8 | col));
+                int t = pad_table(area + WTA_IDX, st, -1);
                 if (t >= 0)
                     want |= 1u << t;
-            }
+                st += 0x30u;
+            } while (st != end);
+            st += 0xf0u - 4u * 0x30u;
+        } while (st != (const uint8_t *)(APP_PADS + 4u * 0xf0u));
         h->touch = 1; /* (before the scratch is read: wt_rescue, below) */
         DMB();
         int r = wt_cache_step(c, h->work, want); /* draws a part of a table: ~1 M instructions at most (wt_dsp.c) */
         DMB();
         h->touch = 0;
-        if (r >= WT_STEP_BLOCK)
-        { /* a slot needs a block: the scratch (the lowest block) goes back
-             first, so the table goes where it was and the scratch below it */
-            fw_crit_in();
-            drop_work(h);
-            c->base[r - WT_STEP_BLOCK] = (int16_t *)take(WT_TABLE_BYTES, WORK_BYTES + 16u); /* only with room for
-                                                   the scratch as well: a block without it would sit there silent */
-            fw_crit_out();
-        }
-        else if (r == WT_STEP_WORK)
-        {
-            fw_crit_in();
-            h->work = (float *)take(WORK_BYTES, 0);
+        if (r == WT_STEP_IDLE)
+        { /* nothing drawn, no slot changed (wt_dsp.c) */
             if (h->work)
-                h->work[0] = 0.0f; /* a new scratch: tag 0, no frame half drawn in it (wt.h) */
-            fw_crit_out();
+            { /* nothing left to draw: the scratch goes back */
+                fw_crit_in();
+                drop_work(h);
+                fw_crit_out();
+            }
+            if (L->mj || (L->drew && !L->mt))
+            { /* fast memory: a copy step, a wait or a look for a table to copy is due (d2_step); else nothing of it
+                 runs and the frame costs what it did */
+                d2_drop(c, h, L); /* (before the copy reads the slot: take_out may have emptied it) */
+                d2_step(c, h, L, want);
+            }
         }
-        else if (r == WT_STEP_IDLE && h->work)
-        { /* nothing left to draw: the scratch goes back */
-            fw_crit_in();
-            drop_work(h);
-            fw_crit_out();
+        else
+        {
+            d2_drop(c, h, L); /* fast memory: this step may have given the copied slot to another table (wt_cache_step's
+                                 victim, its count 0 first and one frame a step at most): msrc cleared here, WT_FRAMES
+                                 steps before that table can be whole there */
+            if (r >= WT_STEP_BLOCK)
+            { /* a slot needs a block: the scratch (the lowest block) goes back
+                 first, so the table goes where it was and the scratch below it */
+                fw_crit_in();
+                drop_work(h);
+                c->base[r - WT_STEP_BLOCK] = (int16_t *)take(WT_TABLE_BYTES, WORK_BYTES + 16u); /* only with room for
+                                                       the scratch as well: a block without it would sit there silent */
+                if (!c->base[r - WT_STEP_BLOCK])
+                    L->noroom = 1; /* no room: no older table is kept for a pad (live_scan) */
+                fw_crit_out();
+            }
+            else if (r == WT_STEP_WORK)
+            {
+                fw_crit_in();
+                h->work = (float *)take(WORK_BYTES, 0);
+                if (h->work)
+                    h->work[0] = 0.0f; /* a new scratch: tag 0, no frame half drawn in it (wt.h) */
+                fw_crit_out();
+            }
+            else
+                L->drew = 1;
         }
     }
     DMB();
@@ -741,6 +1298,8 @@ static int take_out(struct wt_cache *c, struct wt_heap *h, int done)
     {
         if (!c->base[s] || (done && c->frames[s] != WT_FRAMES))
             continue;
+        if (c->base[s] == h->msrc)
+            h->msrc = 0; /* fast memory: its D2 copy is not read from here on (the GUI drops it at its next step) */
         c->frames[s] = 0;
         DMB();
         c->table[s] = -1;
@@ -785,6 +1344,7 @@ int wt_fileop(uint8_t *area, uint8_t *mgr)
     struct wt_cache *c = (struct wt_cache *)(area + WTA_CACHE);
     struct wt_heap *h = (struct wt_heap *)(area + WTA_HEAP);
     h->busy = 0; /* the command the last pass let run has returned (one a pass) */
+    live_scan(area);
     uint32_t rd = *(volatile uint32_t *)(mgr + 0x120), wr = *(volatile uint32_t *)(mgr + 0x124);
     if (rd == wr)
     { /* nothing queued: the step would return at once (0x08092f6a) */

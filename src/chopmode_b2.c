@@ -33,6 +33,7 @@
 #include "osc.h"
 #include "wt.h"
 #include "hicut.h"
+#include "slicedir.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*setting_fn)(const void *store, int param);
@@ -71,6 +72,7 @@ typedef int (*set_param_fn)(uint8_t *app, void *ref, int id, int value, int extr
 #define P_CHOP       0x14d
 #define P_MULTISAM   0xea
 #define P_DEFTEMPLATE 0xdf
+#define MODE_SLICER  2
 #define SHAPE_SHIFT  7          /* Width's bits 7..9: the Shape kept while the pad is not an Oscillator */
 
 /* the selector `id` of a Sample pad's store when it is in use, else 0: the engine's rule (wt_voice.c), any Shape but 0,
@@ -79,6 +81,56 @@ static int sel(const void *store, int id)
 {
     int v = wt_pad_sel(store, id);          /* wt_voice.c: the cached read, stock's get otherwise */
     return id == P_WT && v < 0 ? 0 : v;
+}
+
+/* A pad's Wavetable / Oscillator rows: the Oscillator page's eight, then the Wavetable page's six (chop_rows_page) */
+static const uint16_t shape_rows[14] = {P_OSC, P_OSC_WIDTH, P_OSC_SUB, P_WT_DETUNE, P_OSC_SYNC, P_OSC_FM, P_OSC_RATIO,
+                                        P_WT_DECAY, P_WT, P_WT_POS, P_WT_SWEEP, P_WT_DECAY, P_WT_DETUNE, P_WT_UNISON};
+
+/* `id`'s entry value in a store, or 0 when absent: stock's get's walk (FUN_08093e9c, the first match), its five
+   instructions an entry (subs / bcc / ldrh post-indexed / cmp / bne), so an intact store costs what stock's get does */
+static const int32_t *find(const uint8_t *store, int id)
+{
+    const uint16_t *e = *(const uint16_t *const *)(store + 4);
+    unsigned n = *(const uint16_t *)(store + 10), k;
+    __asm__("1: subs %[n], %[n], #1\n"
+            "   bcc 2f\n"
+            "   ldrh %[k], [%[e]], #8\n"
+            "   cmp %[k], %[id]\n"
+            "   bne 1b\n"
+            "   subs %[e], %[e], #4\n"          /* the entry's value: 4 bytes past its id */
+            "   b 3f\n"
+            "2: movs %[e], #0\n"
+            "3:\n"
+            : [n] "+r"(n), [e] "+r"(e), [k] "=&r"(k)
+            : [id] "r"(id)
+            : "cc", "memory");
+    return (const int32_t *)e;
+}
+
+/* HEALING. A row of a pad with a shape, read for a knob or a row: stock's get's answer, from `copy` (a copy of `store`:
+   the Waveform view's) or, copy 0, from `store`. Every pad cell gets these rows at its birth (chopmode.c chop_defaults),
+   but a store that has lost one never gets it back (stock's set, FUN_08093ecc, only writes an entry that is there), so
+   its knob reads 0 and a turn changes nothing. Such a row is added back to `store` (the pad's own) with chop_defaults'
+   value, through stock's add: it writes the entry before it raises the count (0x08093f06 .. 0x08093f18), so the audio
+   task's walks of the store see it whole or not at all, and the entries never move. A full store (its cap, 118) drops
+   the add (0x08093efc): then 0, as before (the engine reads 0 for it too). A store that has the row: its value, after
+   the same search stock's get makes. */
+static const int16_t heal_def[4][2] = {{P_WT_SWEEP, 1000}, {P_WT_DECAY, 9}, {P_OSC_WIDTH, 50}, {P_OSC_RATIO, 1}};
+                                     /* chopmode.c chop_defaults' values that are not 0 (Decay 9: WT_DECAY_DEFAULT, 4 s);
+                                        test_wtheal.py holds the two to each other */
+int chop_heal(uint8_t *store, int id, const uint8_t *copy)
+{
+    const int32_t *v = copy ? find(copy, id) : 0;
+    if (!v && !(v = find(store, id))) {
+        int d = 0;
+        for (int i = 0; i < 4; i++)
+            if (heal_def[i][0] == id)
+                d = heal_def[i][1];
+        fw_store_add(store, id, d);
+        v = find(store, id);
+    }
+    return v ? *v : 0;
 }
 
 /* The two selectors as the Mode list leaves a pad: want 0 = neither mode, 1 = Oscillator, 2 = Wavetable. The one picked
@@ -128,6 +180,10 @@ int chop_mode_b2(uint8_t *app, void *ref, uint8_t *cell, int want, int pos, int 
         return 0;                                    /* neither mode, before or after: not this file's */
     int first = cell && !was && !fw_setting(cell, P_WT) && !(fw_setting(cell, P_OSC_WIDTH) >> SHAPE_SHIFT & 7);
                                                      /* never either before: no kept table, no kept Shape */
+    if (cell && want)                                /* the mode's rows, each healed if the store lost it (above):
+                                                        the selector's set below then takes, and the engine reads them */
+        for (unsigned i = want == 1 ? 0u : 8u; i < (want == 1 ? 8u : 14u); i++)
+            chop_heal(cell, shape_rows[i], 0);
     if (cell)
         chop_sel_b2(cell, want);
     if (!want) {
@@ -166,9 +222,70 @@ int chop_mode_b2(uint8_t *app, void *ref, uint8_t *cell, int want, int pos, int 
 
 static const char *const wt_unison_names[3] = {"3", "5", "7"};   /* oscillators a note (with Detune) */
 
+/* ---- a Slicer / ChopShop slice's Direction (slicedir.h; the engine: stretch_dsp.c dir_latch) ---- */
+static const char *const dir_names[4] = {"Forward", "Reversed", "Glitch", "Random"};
+const uint16_t slicedir_word[8] = {P_DIRW0, P_DIRW1, P_DIRW2, P_DIRW3, P_DIRW4, P_DIRW5, P_DIRW6, P_DIRW7};
+const char *const slicedir_xml[8] = {"slicedir0", "slicedir1", "slicedir2", "slicedir3", "slicedir4", "slicedir5",
+                                     "slicedir6", "slicedir7"};
+
+/* the store's Slice row as a slice index, or -1 */
+static int dir_slice(const void *store)
+{
+    int n = fw_setting(store, P_SLICE) - 1;
+    return n >= 0 && n < DIR_SLICES ? n : -1;
+}
+
+static int dir_of(const void *store, int n)
+{
+    return n < 0 ? 0 : (int)(((uint32_t)fw_setting(store, slicedir_word[n >> 4]) >> ((n & 15) * 2)) & 3u);
+}
+
+/* chop_rows_page, a Slicer's POS page (ChopShop's too, before its own rows go on top): Direction right after Slice,
+   with the value of the slice Slice names. A list (FUN_080a5038): u32 count, then 12-byte rows, the id first. */
+static void dir_row(void *list, const void *cell)
+{
+    uint32_t *l = (uint32_t *)list, n = l[0], at = n + 1;
+    for (uint32_t i = 0; i < n; i++)
+        if (*(const uint16_t *)(l + 1 + 3 * i) == P_SLICE) {
+            at = i + 1;
+            break;
+        }
+    if (at > n)
+        return;                                      /* no Slice row: no Direction either */
+    fw_row_add(list, P_DIR, dir_of(cell, dir_slice(cell)));
+    if (l[0] != n + 1)
+        return;                                      /* the list was full */
+    uint32_t *e = l + 1, a = e[n * 3], b = e[n * 3 + 1], c = e[n * 3 + 2];
+    for (uint32_t i = n; i > at; i--) {
+        e[i * 3] = e[(i - 1) * 3];
+        e[i * 3 + 1] = e[(i - 1) * 3 + 1];
+        e[i * 3 + 2] = e[(i - 1) * 3 + 2];
+    }
+    e[at * 3] = a;
+    e[at * 3 + 1] = b;
+    e[at * 3 + 2] = c;
+}
+
+/* rename.c pn_notify_b2: the Direction row changed to `value` (before stock's own handling, whose set finds no P_DIR
+   in the store, posts the id to the engine, which ignores it, marks the project changed and rebuilds the page with
+   0x66): the slice's 2 bits. A word is added only to hold a slice that is not Forward. */
+void chop_dir_set(void *store, int value)
+{
+    int n = store ? dir_slice(store) : -1;
+    if (n < 0 || value < 0 || value > 3)
+        return;
+    int id = slicedir_word[n >> 4], sh = (n & 15) * 2;
+    uint32_t old = (uint32_t)fw_setting(store, id), now = (old & ~(3u << sh)) | (uint32_t)value << sh;
+    fw_set(store, id, (int)now);
+    if (now && (uint32_t)fw_setting(store, id) != now)
+        fw_store_add(store, id, (int)now);           /* it had none (stock's set only writes one that is there) */
+}
+
 /* chopmode.c chop_register, with bank 2 present: both modes' rows (without it, chopmode.c registers the same ids under
    the same xml names itself, as numbers labelled "---", so a project's values still load and save) */
 void fx34_register(void *table); /* fx34.c: FX3 / FX4's knobs and sends (registered only with bank 2 there) */
+void mon_register(void *table);  /* monitor.c: Tools' Monitoring (registered only with bank 2 there) */
+void mon_rows(void *list);        /* monitor.c: ... and its row, last on Tools Main */
 
 void chop_rows_register(void *table)
 {
@@ -185,24 +302,32 @@ void chop_rows_register(void *table)
     fw_register_list(table, P_OSC_SYNC, "Sync:", osc_sync_names, OSC_SYNC_STEPS, "oscsync");
     fw_register_num(table, P_OSC_FM, TYPE_PCT, "FM:", 0, 1000, "oscfm");
     fw_register_list(table, P_OSC_RATIO, "FM Ratio:", osc_fm_ratio_names, OSC_FM_RATIOS, "oscfmratio");
+    fw_register_list(table, P_DIR, "Direction:", dir_names, 4, "slicedir");
+    for (int k = 0; k < 8; k++)      /* the slices' words: saved and loaded by name (eqx.c chop_dir_load), never shown */
+        fw_register_num(table, slicedir_word[k], 1, "Direction:", (int)0x80000000u, 0x7fffffff, slicedir_xml[k]);
     hicut_register(table);       /* the reverb's High Cut (fx2_room.c): its names are in bank 2 too, and the registry is
                                     one table for every cell; fx2.c adds it to the reverb's store on the same verdict */
+    mon_register(table);
 }
 
 /* chopmode.c chop_pages, POS page, bank 2 live: an Oscillator or a Wavetable pad gets its own rows instead of a
    sample's (which mean nothing on it). 1 = done, 0 = neither mode: the page is stock's (or ChopShop's). */
 int chop_rows_page(void *list, const void *cell)
 {
-    static const uint16_t osc_rows[8] = {P_OSC, P_OSC_WIDTH, P_OSC_SUB, P_WT_DETUNE, P_OSC_SYNC, P_OSC_FM, P_OSC_RATIO,
-                                         P_WT_DECAY};
-    static const uint16_t wt_rows[6] = {P_WT, P_WT_POS, P_WT_SWEEP, P_WT_DECAY, P_WT_DETUNE, P_WT_UNISON};
-    const uint16_t *rows = sel(cell, P_OSC) ? osc_rows : sel(cell, P_WT) ? wt_rows : 0;
-    if (!rows)
+    if (!cell) {                 /* chop_pages: a page other than 1 (the pad view's, the Tools view's) */
+        mon_rows(list);
         return 0;
-    unsigned k = rows == osc_rows ? 8u : 6u;
+    }
+    const uint16_t *rows = sel(cell, P_OSC) ? shape_rows : sel(cell, P_WT) ? shape_rows + 8 : 0;
+    if (!rows) {
+        if (cell && fw_setting(cell, P_MODE) == MODE_SLICER)
+            dir_row(list, cell);                     /* Slicer / ChopShop: Direction under Slice */
+        return 0;
+    }
+    unsigned k = rows == shape_rows ? 8u : 6u;
     *(uint32_t *)list = 0;
-    for (unsigned i = 0; i < k; i++)
-        fw_row_add(list, rows[i], fw_setting(cell, rows[i]));
+    for (unsigned i = 0; i < k; i++)                 /* each row healed if the store lost it (chop_heal) */
+        fw_row_add(list, rows[i], chop_heal((uint8_t *)cell, rows[i], 0));
     return 1;
 }
 

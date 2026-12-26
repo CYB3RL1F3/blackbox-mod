@@ -22,6 +22,9 @@
 
 #define B2_MAGIC 0x21324242u             /* "BB2!" */
 #define BANK2    0x08100000u
+/* B2_ID from a literal word (ldr =, as b2.h): for some ids GCC builds the value from B2_MAGIC with up to three adds instead
+   (4 B more for each check), so the cave's size followed the id. The same value, 6 B whatever the id. */
+#define B2_ID_LIT() ({ uint32_t id_; __asm__("ldr %0, =%c1" : "=r"(id_) : "i"(B2_ID)); id_; })
 
 __attribute__((used, section(".b2head")))
 const uint32_t b2_header[4] = { B2_MAGIC, B2_ID, 0, 0 };   /* length and checksum are filled in after the link */
@@ -30,14 +33,33 @@ const uint32_t b2_header[4] = { B2_MAGIC, B2_ID, 0, 0 };   /* length and checksu
 int b2_ok(void)
 {
     const volatile uint32_t *h = (const volatile uint32_t *)BANK2;
-    if (h[0] != B2_MAGIC || h[1] != (uint32_t)B2_ID)
+    if (h[0] != B2_MAGIC || h[1] != B2_ID_LIT())
         return 0;
     uint32_t len = h[2];
     if (len < 32u || len > 0xE0000u || (len & 31u))
         return 0;                        /* not a whole number of flash words, or past sector 6 */
-    uint32_t chk = 0;
-    const volatile uint32_t *p = (const volatile uint32_t *)(BANK2 + 16u);
-    for (uint32_t i = 16u; i < len; i += 4u)
-        chk += *p++;
+    /* 2.6: 4 instructions a word (ldr with post-increment, add, cmp, branch) where GCC made 7 of the volatile loop. The
+       same reads - one 32-bit load of each word from 0x08100010 up, in order, none cached away (asm volatile, memory
+       clobber) - and the same sum; len >= 32 here, so the loop's first test was always true. It matters once a boot:
+       the first b2_live after the meter's start scans the whole payload in whichever task asks first (test_wtdraw.py:
+       a GUI frame; it grows with bank 2).
+       2.6 again: 7 instructions per 4 words (one ldmia of 4, 4 adds, cmp, branch). ldmia loads its registers from
+       ascending addresses, so the reads are still each payload word once, 32 bits wide, from 0x08100010 up, in order
+       (test_b2scan.py traces them). len is a multiple of 32 and at least 32, so len - 16 is a whole number of 16-byte
+       groups and the loop ends exactly at the payload's end; a 16-byte group starting 16-byte aligned never spans
+       two flash words. Fixed registers keep the frame at 12 bytes (push r4, r5, lr), which is b2_step's: the
+       deepest point of b2_paired and b2_present stays where it was. */
+    register uint32_t chk __asm__("r12") = 0;
+    register const uint32_t *p __asm__("r4") = (const uint32_t *)(BANK2 + 16u);
+    register const uint32_t *end __asm__("lr") = (const uint32_t *)(BANK2 + len);
+    __asm__ volatile("1:\n\t"
+                     "ldmia %0!, {r0, r1, r2, r3}\n\t"
+                     "add %1, r0\n\t"
+                     "add %1, r1\n\t"
+                     "add %1, r2\n\t"
+                     "add %1, r3\n\t"
+                     "cmp %0, %2\n\t"
+                     "bcc 1b"
+                     : "+l"(p), "+r"(chk) : "r"(end) : "r0", "r1", "r2", "r3", "cc", "memory");
     return chk == h[3];
 }

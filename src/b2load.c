@@ -111,7 +111,7 @@ static int src_word(struct src *s, uint32_t w[8])
 static int header_ok(const uint32_t w[8])
 {
     uint32_t len = w[2];
-    return w[0] == B2_MAGIC && w[1] == (uint32_t)B2_ID && len >= 32u && len <= B2_LIMIT && !(len & 31u) && w[3] == b2_expect_sum;
+    return w[0] == B2_MAGIC && w[1] == B2_ID_LIT() && len >= 32u && len <= B2_LIMIT && !(len & 31u) && w[3] == b2_expect_sum;
 }
 
 /* Read the whole file and say what it is. Nothing is erased on the strength of a header alone. */
@@ -263,8 +263,8 @@ int b2_program(void)
 {
     struct src s;
     uint32_t first[8], w[8];
-    if (!src_open(&s))
-        return 0;
+    if (b2_state() % 4u < B2_UNPAIRED || !src_open(&s))
+        return 0;                /* a settled "not paired" (pair bits 2 or 3) or nothing: never "not yet", never paired */
     int ok = src_word(&s, first) && header_ok(first) && owned() && flash_unlock();
     uint32_t len = first[2];
     for (unsigned sector = 0; ok && sector * B2_SECTOR < len; sector++)
@@ -306,7 +306,7 @@ static uint32_t tries_key(void)
     return (uint32_t)B2_ID ^ b2_expect_sum ^ 0x54524932u;
 }
 
-static unsigned tries(void)
+unsigned b2_tries(void)
 {
     bkp_enable();
     return *B2_TRIES_ID == tries_key() && *B2_TRIES_N <= B2_MAX_TRIES ? *B2_TRIES_N : 0u;
@@ -326,8 +326,15 @@ static void tries_set(unsigned n)
  * backup SRAM words just written went through bkp_put. It cannot loop - the next boot finds bank 2 paired and
  * writes nothing - and B2_MAX_TRIES bounds it even if that were to fail.
  */
+#if defined(FAULT_SHOW) && defined(DIAG_RESTART)   /* the loader's screen: DIAG_RESTART=1 builds only (fault.c) */
+void diag_snap(void);    /* fault.c, the diagnostic build only: the state that decided a write, for ... */
+void diag_restart(void); /* ... the screen held ~8 s before every restart */
+#endif
 static void restart(void)
 {
+#if defined(FAULT_SHOW) && defined(DIAG_RESTART)
+    diag_restart();
+#endif
     __asm__ volatile("dsb");
     *(volatile uint32_t *)0xe000ed0cu = (0x5fau << 16) | (1u << 2); /* AIRCR: SYSRESETREQ */
     for (;;)
@@ -343,10 +350,25 @@ void b2_load_poll(void)
 {
     if (!b2_ready() || (b2_state() & B2_LOOKED) || CARD_FOUND != 1u)
         return;
-    int live = b2_live(); /* settles the pairing if nobody has asked yet */
+    b2_live(); /* settles the pairing if nobody has asked yet */
+    /*
+     * ...but only a SETTLED verdict counts. b2_live() also says 0 for "no verdict yet": another task is inside the
+     * pairing scan (B2_SCANNING), or between its end and its verdict, or the screen task is naming (B2_MARK_NAMING).
+     * Taken for "not paired", that rewrote a good bank 2 under running code (2.5): so no verdict = ask again at the
+     * next file step, B2_LOOKED still down. It cannot wait for ever: the scan and the naming are this boot's own
+     * (cpu_boot turns an earlier boot's NAMING into a dead scan, which settles "not paired"), and the one mark that
+     * keeps the pairing at "not yet" for good, an earlier boot's CLAIMING, goes on to owned(), which refuses it.
+     */
+    unsigned pair = b2_state() % 4u;
+    if (!pair && b2_mark() != 'C')
+        return;
+    int live = pair == B2_PAIRED;
     b2_flag(B2_LOOKED);
     unsigned verdict = file_verdict();
     b2_flag((uint8_t)(verdict << B2_FILE_SHIFT));
+#if defined(FAULT_SHOW) && defined(DIAG_RESTART)
+    diag_snap();
+#endif
 #if B2LOAD_WRITE
     if (live)
     {
@@ -362,7 +384,7 @@ void b2_load_poll(void)
     }
     else if (verdict == B2_FILE_OK)
     {
-        unsigned n = tries();
+        unsigned n = b2_tries();
         if (n < B2_MAX_TRIES)
         {
             tries_set(n + 1u); /* before the write, so one that kills the boot still counts */

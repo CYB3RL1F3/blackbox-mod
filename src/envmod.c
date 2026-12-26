@@ -20,6 +20,8 @@
  *   ENV      each layer's own amp envelope: object at layer +0x258, so the source pointer is layer +0x27c
  *   LFO2/3   the pad's LFO in lfo.c
  * Targets and amounts as FUN_08067018 has them for the LFO (Pitch counts double there).
+ * Every call of stock's two setups goes through rename_thunk.S (seq_setup / seq_setup_b): with bank 2 live, seqsrc.c
+ * gives a SEQ slot (V2.3) its source there and passes every other slot on to stock unchanged.
  */
 #include <stdint.h>
 
@@ -27,7 +29,8 @@
 typedef void (*setup_fn)(uint8_t *pad, uint8_t *cmd);
 typedef void (*sync_fn)(uint8_t *pad, uint8_t *voice);
 typedef void (*attach_fn)(float amount, void *param, void *source, int slot);
-#define fw_setup  ((setup_fn)FN(0x08056810))
+void seq_setup(uint8_t *pad, uint8_t *cmd);     /* rename_thunk.S: FUN_08056810, through seqsrc.c with bank 2 (SEQ) */
+#define fw_setup  seq_setup
 #define fw_sync   ((sync_fn)FN(0x0805623c))
 #define fw_attach ((attach_fn)FN(0x0806fcd4))
 
@@ -102,7 +105,8 @@ void env_mod_attach(uint8_t *pad, uint8_t *voice)
 
 /* ---- Clip and Slicer pads ---- */
 
-#define fw_setup_b ((setup_fn)FN(0x08067018))
+void seq_setup_b(uint8_t *pad, uint8_t *cmd);   /* rename_thunk.S: FUN_08067018, through seqsrc.c with bank 2 (SEQ) */
+#define fw_setup_b seq_setup_b
 #define LAYER_STEP 0x410
 #define LAYER_ENV_SOURCE (0x260 + 0x258 + 0x24)  /* first layer's envelope object, read at +4 = its level at +0x28 */
 #define PAD_B_NOTHING 0xb70                      /* the source stock attaches for "none" */

@@ -1,4 +1,5 @@
-"""The reverb's High Cut (src/fx2_room.c rv_core_b2 / hicut, src/fx2.c, src/fxout.c fxout_list, src/hicut.h).
+"""The High Cut of the reverb and of the delay (src/fx2_room.c rv_core_b2 / hicut / hicut_ret, src/fx2.c, src/fxout.c
+fxout_defaults / fxout_list, src/fx34.c fx34_mix_b2, src/hicut.h).
 
 Real firmware runs for: the reverb slot from fx2_core_thunk on (fx2_core, hicut_thunk.S -> rename_thunk.S's dispatcher, bank 2's
 rv_core_b2, the High Cut, fxout_run), the settings lookup FUN_08093e9c, the store add FUN_08093ef6, the list fill
@@ -10,8 +11,12 @@ Checked: Off (also for a store without the setting, and with bank 2 not live) le
 made it and touches no state; -3 dB at each entry's own frequency, -13 dB an octave above 2 kHz; Room and Plate both
 filtered, Room given the same parameters as before; no click when the cut-off moves or the filter goes on / off; the
 state kept across a change; bounded under random switching; a NaN state or a foreign tag recovered; the reverb's
-input (dry) never written; the store / page layout (Plate's 8th slot, RVB OUT's 4th, the delay's unchanged); without
-bank 2 the store, the pages and the saved file are as before; save -> fresh boot -> load keeps the value, a preset
+input (dry) never written; the store / page layout (in ONE place: the 4th knob of RVB OUT and DLY OUT, off the Plate
+page and every delay page); THE DELAY'S (its return through fxout.c fxret_mix -> rename_thunk.S's dispatcher ->
+fx34_mix_b2, stock's mix stubbed to see the bus it gets): Off (also without the setting, a silent bus, no master block,
+bank 2 not live, the reverb's return or a pad's mix) bit for bit and no state written; -3 dB at each entry's frequency at
+48 kHz, stereo and mono; its state apart from the reverb's; without bank 2 the store, the pages and the saved file are as
+before; save -> fresh boot -> load keeps the value, a preset
 without it loads Off, and a unit without bank 2 skips the attribute the way stock does an unknown one.
 NOT checked: how it sounds, the stock resampler after it (the response is measured at the core's 29.8 kHz), the knob
 screen's drawing of the 8th slot (FUN_080a87b6 shows 8: from the disassembly).
@@ -172,6 +177,8 @@ def room_stub():
 e.stub(e.sym["room"], room_stub)
 select(OFF, alg=1)
 block(sine(300, 0))                                     # the block that fades the filter out (it was on above)
+block(sine(300, 0))                                     # 2.6: the Type switch's two clearing blocks (fx2_room.c)
+block(sine(300, 0))
 x = sine(300, 1)
 l, r = block(x)
 fr = lambda a: struct.unpack("<f", struct.pack("<f", a))[0]
@@ -189,6 +196,9 @@ for b in range(40):
 tail = out[len(out) // 2:]
 g = 20 * math.log10(math.sqrt(sum(v * v for v in tail) / len(tail)) / (0.5 / math.sqrt(2)))
 check("Room's wet is filtered too (2 kHz: -13 dB at 4 kHz)", abs(g + 13) <= 1, round(g, 2))
+select(6)                                               # 2.6: back to the Plate (its three switch blocks) while Room is
+for b in range(3):                                      # still the stub: this harness gives the reverb no lines
+    block(sine(150, b))
 del e.stubs[e.sym["room"]]
 
 # --- no click: the cut-off moves, the filter goes on and off, on a 150 Hz tone
@@ -273,6 +283,100 @@ l, r = block(x)
 check("bank 2 not live: stock's plate core straight, the setting ignored (bit for bit)", l == x and r == x and cores == ["plate"])
 e.meter_up()
 
+# ---------------------------------------------------------------- the delay's High Cut (its return, 48 kHz)
+M, DARR, BUS, BL_, BR_ = 0xC0000000, 0x24049800, 0x24049C00, 0x2404A000, 0x2404A800
+HCD = M + 0x56800 + 0x2D0E0                             # hicut.h HICUT_DLY_OFFSET: 4 floats + the tag
+N48 = 256
+e.uc.mem_map(M, 0x100000)
+e.w32(0x38800F70, M)                                    # master.c's block, as bank 2 finds it (padshape.c master_block_b2)
+e.w32(0x38800F74, M ^ 0x5052534D)
+e.w32(0x580244E0, 1 << 28)
+e.w32(M + 0x56800 + 0x3E104, 0)                         # no J3 block: fx34_mix_b2 does nothing else
+mixed = []
+e.stub(0x0804DA6C, lambda: mixed.append(dbus(e.arg(1))))   # stock's "bus += bus": the return as it is mixed in
+
+
+def dsel(hicut=None, dest=0):
+    items = [(0x149, 0), (0x14A, 0), (0x148, dest)] + ([(P_HICUT, hicut)] if hicut is not None else [])
+    e.uc.mem_write(DARR, b"".join(struct.pack("<HHi", k, 0, v) for k, v in items))
+    e.w32(APPFX + 4, DARR)                              # row 0: the delay
+    e.uc.mem_write(APPFX + 10, struct.pack("<H", len(items)))
+
+
+def dbus(b):
+    n = e.r32(b + 4) or e.r32(b)
+    return (list(struct.unpack(f"<{n}f", e.uc.mem_read(e.r32(b + 8), 4 * n))),
+            list(struct.unpack(f"<{n}f", e.uc.mem_read(e.r32(b + 12), 4 * n))))
+
+
+def dret(l, r=None, which=0, silent=0, stereo=1):
+    """the delay's (which 0) / reverb's (1) return through fxout.c fxret_mix: the bus stock's mix got, and the bus after"""
+    e.uc.mem_write(BL_, struct.pack(f"<{N48}f", *l))
+    e.uc.mem_write(BR_, struct.pack(f"<{N48}f", *(r if r is not None else l)))
+    e.uc.mem_write(BUS, struct.pack("<IIIIBBH", N48, N48, BL_, BR_, silent, stereo, 0))
+    mixed.clear()
+    e.call("fxret_mix", 0x24049F00, BUS, 0, which, count=20_000_000)
+    return mixed[0] if mixed else None
+
+
+def hcd():
+    return bytes(e.uc.mem_read(HCD, 20))
+
+
+def dsine(f, b, amp=0.5):
+    return f32([amp * math.sin(2 * math.pi * f * (b * N48 + i) / 48000.0) for i in range(N48)])
+
+
+def dgain(f, entry, blocks=30):
+    dsel(entry)
+    out = []
+    for b in range(blocks):
+        out += dret(dsine(f, b))[0]
+    tail = out[len(out) // 2:]
+    return 20 * math.log10(math.sqrt(sum(v * v for v in tail) / len(tail)) / (0.5 / math.sqrt(2)))
+
+
+e.uc.mem_write(HCD, bytes(range(40, 60)))
+hc0, rv0 = hcd(), bkp()
+x, y = f32([rnd.uniform(-1, 1) for _ in range(N48)]), f32([rnd.uniform(-1, 1) for _ in range(N48)])
+ok = True
+for sel in (None, OFF):
+    dsel(sel)
+    ok &= dret(x, y) == (x, y)
+check("delay Hi Cut Off (and a delay store without it): its return reaches stock's mix bit for bit, the state not written",
+      ok and hcd() == hc0 and bkp() == rv0, hcd().hex())
+dsel(6)
+got = dret(x, y, silent=1)
+check("... a silent bus (Hi Cut 2 kHz): untouched, nothing written", got == (x, y) and hcd() == hc0)
+for name, how in (("the reverb's return (tag 2: its High Cut is at the core)", dict(which=1)),):
+    got = dret(x, y, **how)
+    check(f"... {name}: untouched by the delay's", got == (x, y) and hcd() == hc0)
+e.w32(0x38800F74, 0)
+got = dret(x, y)
+check("... no master block (its check word wrong): untouched, nothing written", got == (x, y) and hcd() == hc0)
+e.w32(0x38800F74, M ^ 0x5052534D)
+e.uc.mem_write(0x2405FFD0, bytes(4))
+got = dret(x, y)
+check("... bank 2 not live: stock's mix straight, unfiltered", got == (x, y) and hcd() == hc0)
+e.meter_up()
+worst = max(abs(dgain(f, k) + 3) for k, f in enumerate([500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000,
+                                                         6300, 8000, 10000, 12000]))
+check(f"delay Hi Cut on, every entry 500 Hz .. 12 kHz: -3 dB (+-0.5) at its own frequency at 48 kHz (worst {worst:.2f} dB off)",
+      worst <= 0.5)
+g4, gp = dgain(4000, 6), dgain(150, 6)
+check(f"... 2 kHz: -13 dB (+-1) at 4 kHz ({g4:.2f}), 150 Hz passes within 0.1 dB ({gp:.3f})", abs(g4 + 13) <= 1 and abs(gp) < 0.1)
+dsel(6)
+e.uc.mem_write(HCD, struct.pack("<4fI", 0, 0, 0, 0, 0x48430006))   # the state at rest, the filter on at 2 kHz
+lr = dret(dsine(4000, 0), [0.0] * N48)
+check("... both channels filtered, each its own (R silent in: silent out)", any(v != 0 for v in lr[0]) and lr[1] == [0.0] * N48)
+e.uc.mem_write(HCD, struct.pack("<4fI", 0, 0, 0, 0, 0x48430006))
+for b in range(3):
+    m = dret(dsine(4000, b), stereo=0)
+st = struct.unpack("<4fI", hcd())
+check("... a mono bus: L filtered, the R state not run; the tag holds the entry", m[0] != dsine(4000, 2)
+      and st[2:4] == (0.0, 0.0) and st[4] == 0x48430006, st)
+check("... the reverb's High Cut state never written by the delay's", bkp() == rv0)
+
 # ---------------------------------------------------------------- store and pages
 STORE, SARR, LIST, VT = 0x24046000, 0x24046100, 0x24047000, 0x24048000
 
@@ -295,7 +399,7 @@ def page(em, alg, out_page=False, cell=0x4B):
     em.uc.mem_write(code, bytes([cell, 0x20, 0x70, 0x47]))
     em.w32(VT, code | 1)
     em.uc.mem_write(SARR + 4, struct.pack("<i", alg))
-    em.uc.mem_write(0x38800A64, bytes([1 if out_page and cell == 0x26 else 0, 1 if out_page and cell == 0x4B else 0]))
+    em.uc.mem_write(0x38800A64, bytes([(1 if cell == 0x26 else 2) if out_page else 0, 0]))   # fxout's page: bit 0 delay, bit 1 reverb
     em.w32(0x24002E6C, 0x24050000)
     em.w32(LIST, 0)
     em.call("munchi_list", LIST, STORE, count=20_000_000)
@@ -308,8 +412,8 @@ check("reverb store (bank 2 present): stock's and FX OUT's, then Hi Cut Off last
       st[-4:] == [(0x149, 4000), (0x14A, 0), (0x148, 0), (P_HICUT, OFF)] and len(st) == 12, st)
 e.uc.mem_write(0x38800A60, struct.pack("<I", 0x46584F31) + bytes(52))   # fxout's state, no OUT page up
 p = page(e, 0)
-check("Plate page: 8 knobs, Hi Cut the 8th (bottom right, empty before)",
-      p == [0x198, 0x37, 0x3B, 0x3A, 0x149, 0x14A, 0x148, P_HICUT], [hex(i) for i in p])
+check("Plate page: 7 knobs, Hi Cut not on it any more (it is on RVB OUT only, like Low Cut's one place for every Type)",
+      p == [0x198, 0x37, 0x3B, 0x3A, 0x149, 0x14A, 0x148], [hex(i) for i in p])
 p = page(e, 1)
 check("Room page: its first 8 as before (Hi Cut beyond what the screen shows)", p[:8] == [0x198, 0x37, 0x3B, 0x3A, 0x1D7, 0x1D8, 0x1D9, 0x1DA], [hex(i) for i in p])
 for alg in (0, 1):
@@ -317,10 +421,16 @@ for alg in (0, 1):
     check(f"RVB OUT page ({'Room' if alg else 'Plate'}): Level, Low Cut, Output, Hi Cut (4th, bottom right) with its value",
           p == [0x149, 0x14A, 0x148, P_HICUT] and e.r32(LIST + 4 + 36 + 8) == OFF, [hex(i) for i in p])
 p = page(e, 0, out_page=True, cell=0x26)
-check("DLY OUT page unchanged: Level, Low Cut, Output", p == [0x149, 0x14A, 0x148], [hex(i) for i in p])
+check("DLY OUT page: Level, Low Cut, Output, Hi Cut (4th, bottom right), as RVB OUT", p == [0x149, 0x14A, 0x148, P_HICUT],
+      [hex(i) for i in p])
+p = page(e, 0, cell=0x26)
+check("the delay's own page (its store holding Hi Cut): no Hi Cut there (munchi_list takes it off every page but OUT)",
+      P_HICUT not in p and 0x149 in p, [hex(i) for i in p])
 e.uc.mem_write(0x2405FFD0, bytes(4))
 p = page(e, 1, out_page=True)
 check("RVB OUT page with bank 2 not live: no Hi Cut", p == [0x149, 0x14A, 0x148], [hex(i) for i in p])
+p = page(e, 0, out_page=True, cell=0x26)
+check("DLY OUT page with bank 2 not live: no Hi Cut", p == [0x149, 0x14A, 0x148], [hex(i) for i in p])
 
 ex = new_emu(erased=True)
 st = reverb_store(ex)
@@ -331,6 +441,8 @@ p = page(ex, 0)
 check("... the Plate page as before (7 knobs: Hi Cut is not shown)", p == [0x198, 0x37, 0x3B, 0x3A, 0x149, 0x14A, 0x148], [hex(i) for i in p])
 p = page(ex, 0, out_page=True)
 check("... the RVB OUT page as before", p == [0x149, 0x14A, 0x148], [hex(i) for i in p])
+p = page(ex, 0, out_page=True, cell=0x26)
+check("... the DLY OUT page as before", p == [0x149, 0x14A, 0x148], [hex(i) for i in p])
 del ex
 
 # ---------------------------------------------------------------- save, power off, load (test_savexml.py's rig)

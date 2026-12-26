@@ -23,14 +23,18 @@ PATCHES = [
     hook(0x080574CE, 0x08055F0C, "voice_read_a"),
     hook(0x080575D2, 0x08055F0C, "voice_read_a"),
     hook(0x08057694, 0x08055F0C, "voice_read_a"),
+    # granular voices (CYBERBOX 2.5, src/gran_thunk.S): both channels' resampling in one pass, from the first call
+    hook(0x08057F78, 0x080603EC, "gran_rs"),
     # clip / slicer voices: their own reader, replaced for the machine modes (3.1.U)
     hook(0x08066622, 0x080662E4, "clip_read_b"),
-    hook(0x0805619A, 0x080619D0, "read_normal"),
-    hook(0x080561BE, 0x080619D0, "read_normal"),
-    hook(0x080561D4, 0x080619D0, "read_normal"),
-    hook(0x08056010, 0x08061A64, "read_hq"),
-    hook(0x08056098, 0x08061A64, "read_hq"),
-    hook(0x080560BC, 0x08061A64, "read_hq"),
+    # the six kernel calls in the sample-voice reader: a machine's reader, or stock's kernel, or for a stereo voice
+    # both channels at its left call (pitch_dsp.c)
+    hook(0x0805619A, 0x080619D0, "read_kernel"),
+    hook(0x080561BE, 0x080619D0, "read_kernel"),
+    hook(0x080561D4, 0x080619D0, "read_kernel"),
+    hook(0x08056010, 0x08061A64, "read_kernel"),
+    hook(0x08056098, 0x08061A64, "read_kernel"),
+    hook(0x080560BC, 0x08061A64, "read_kernel"),
     # pad-mode parameter pages (FUN_08098d40, 5 pages x 36 ids per mode), page 4 = the pad page: Interp right under
     # Saturation (0xdb) on Sample, Multisample, Slicer and Clip (stock had it only on Sample / Multisample, further down),
     # and under it Insert (0x1b6) and Input (0x1c7, src/insert.c: the pad's insert effect and the live input
@@ -58,4 +62,9 @@ PATCHES = [
     (0x080EF120, struct.pack("<8H", 0x8D, 0xF2, 0xD2, 0xF3, 0xF4, 0x4E, 0xA2, 0), struct.pack("<8H", 0x8D, 0xF2, 0xD2, 0xF3, 0xF4, 0x4E, 0xA2, 0x14C)),
     # the marker spawn (Slicer Sync on, Clip Sync = Slice): stretch.c mk_spawn records each slice for the models
     hook(0x080655E6, 0x08065290, "mk_spawn"),
+    # every spawn of a clip / slicer segment (FUN_08065290, and FUN_08065550's inline copy) clears its +0x3c flag with
+    # a byte store of a zero register: a word store instead also clears +0x3d..+0x3f, three bytes stock never reads or
+    # writes. stretch_dsp.c (a Slicer slice's Direction) marks a note's first read in +0x3f (stretch.h SEG_MARK)
+    (0x08065318, bytes.fromhex("82f86cc0"), bytes.fromhex("c2f86cc0")),   # strb.w ip, [r2, #108] -> str.w (ip = 0)
+    (0x080656D4, bytes.fromhex("81f86c30"), bytes.fromhex("c1f86c30")),   # strb.w r3, [r1, #108] -> str.w (r3 = 0)
 ]

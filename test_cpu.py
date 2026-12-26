@@ -171,9 +171,10 @@ for i in range(376):
     e.call("cpu_wait", 0x24001F00, 0x24001F80, 2000, 0)   # cycle counter never moves
 check("cycle counter dead: the middle label says '--%' instead of nothing", tools()[1] == "--%", tools())
 e.uc.mem_write(STATE + 35, b"\x02")     # bank 2 checked and NOT this image's payload
-check("bank 2 not paired: the middle label leads with '!', where every entry to Tools redraws it", tools()[1] == "!--%", tools())
+check("bank 2 not paired: the middle label leads with '!', where every entry to Tools redraws it; the free-space "
+      "label is followed by why (2.5: file verdict '.', try count, reason)", tools() == ("12.3 GB.0-", "!--%"), tools())
 e.uc.mem_write(STATE + 35, b"\x01")
-check("...and loses it once bank 2 is paired", tools()[1] == "--%", tools())
+check("...and loses both once bank 2 is paired", tools() == ("12.3 GB", "--%"), tools())
 
 # --- stock's own "3.1.9" must stay exactly as it is -----------------------------------------------------------
 # Its last character is pooled as the standalone "9", and three tables point at it. Builds up to 3.2.b patched the
@@ -195,6 +196,33 @@ for table in (0x080EAFC4, 0x080EB834):
 check("the four places that show the version point at our string in the cave, not stock's",
       all(e.r32(a) == e.sym["fw_version"] for a in (0x0809AF30, 0x080AEAF4, 0x080C55E8, 0x080C72C8))
       and e.cstr(e.sym["fw_version"]) == V, V)
+
+# --- b2_live (2.5): with the verdict in, read without the call to b2_checked; the same answer for every state
+from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_R0
+n_ins = [0]
+hk = e.uc.hook_add(UC_HOOK_CODE, lambda uc, a, sz, d: n_ins.__setitem__(0, n_ins[0] + 1))
+saved = bytes(e.uc.mem_read(STATE, 0x24))
+bad, cost, scans = [], [], []
+e.stubs[e.sym["b2_paired"] & ~1] = lambda: (scans.append(1), e.ret(1))   # the scan: "paired"
+for magic in (0x43505534, 0x12345678):
+    for b in range(256):
+        e.w32(STATE, magic)
+        e.uc.mem_write(STATE + 0x23, bytes([b]))
+        scans.clear()
+        n_ins[0] = 0
+        e.call("b2_live")
+        got = e.uc.reg_read(UC_ARM_REG_R0)
+        want = int(magic == 0x43505534 and ((b & 3) or 1) == 1)     # not checked yet: the scan's verdict (paired)
+        if got != want or (bool(scans) != (magic == 0x43505534 and not b & 3)):
+            bad.append((hex(magic), b, got, want, len(scans)))
+        if magic == 0x43505534 and b & 3:
+            cost.append(n_ins[0])
+e.uc.hook_del(hk)
+del e.stubs[e.sym["b2_paired"] & ~1]
+e.uc.mem_write(STATE, saved)
+check(f"b2_live: the same answer for every b2chk byte, magic set or not, the scan only when unchecked; with the verdict in "
+      f"at most 16 instructions (was 21: the call to b2_checked), here {max(cost)}", not bad and max(cost) <= 16, bad[:4])
 
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

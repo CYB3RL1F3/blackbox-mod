@@ -70,4 +70,6 @@ PATCHES = [
     # whose message print is an empty stub): the Wavetable's heap blocks go back, then it returns or hangs as it did
     # (src/wavetable_thunk.S jumps to the `bl 0x0808a37c` at 0x08044396, which stays)
     (0x08044390, bytes.fromhex("0448fff7"), bw(0x08044390, sym["perm_rescue_thunk"])),
+    # a rect fill on an orientation 1 surface (FUN_0808f920 -> FUN_08041c68): small L8 rects on the CPU (src/dfill.c)
+    hook(0x0808F95E, 0x08041C68, "dfill"),
 ]

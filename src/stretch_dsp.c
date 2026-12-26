@@ -22,6 +22,11 @@
  */
 #include <stdint.h>
 #include "stretch.h"
+#ifndef STR_HOST
+#include "filter.h"
+#include "padshape.h"
+#include "slicedir.h"
+#endif
 
 #ifndef STR_HOST
 #pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")
@@ -59,12 +64,92 @@ static float fade_in(int model, int a, int F)
  * Read n frames from head h at rate into dl / dr with gains g0 + k x dg added (add = 1) or stored, and move h on.
  * 4-point Hermite between source frames; a plain copy when the head sits on a frame at rate 1.
  */
+/*
+ * head_read's bulk case, a head at rate 1 with gain 1 stored (every frame of a grain outside its join), off a frame
+ * (h->f > 0): the very same float operations as the general loop gives each frame, so the very same samples. At rate 1
+ * the general loop's p += 1 is exact except where p enters a new power of two, so j steps by one and t stays put between
+ * those points; there p, j and t are worked out as the loop does. Each frame reuses the previous frame's x1 - x2 as its
+ * x0 - x1 and loads one new source frame per channel instead of four; the gain (1, exact) is left out.
+ */
+#define HERM(X0, X1, X2, X3, D01, T, OUT, D12)                                                               \
+    do {                                                                                                     \
+        float d30_ = X3 - X0, d20_ = X2 - X0;                                                                \
+        D12 = X1 - X2;                                                                                       \
+        float c3_ = __builtin_fmaf(D12, 1.5f, d30_ * 0.5f);                                                  \
+        float v_ = __builtin_fmaf(d20_, 0.5f, D01) - c3_;                                                    \
+        v_ = __builtin_fmaf(T, c3_, v_) * T;                                                                 \
+        OUT = __builtin_fmaf(__builtin_fmaf(d20_, 0.5f, v_), T, X1);                                         \
+    } while (0)
+
+static void head_read_r1(const struct str_src *src, struct str_grain *h, int n, float *dl, float *dr, float *scratch)
+{
+    const float *sl = scratch, *sr = scratch + HALF;
+    int stereo = src->stereo;
+    int need = (int)((float)n * 1.0f + h->f) + 4;
+    src->fetch(src, (float *)sl, stereo ? (float *)sr : 0, need, h->i - 1);
+    float p = h->f;
+    int j = (int)p, k = 0;
+    float t = p - (float)j;
+    for (;;) {
+        int b = 1;                                        /* frames at j, j + 1, ... before the next power of two */
+        while (b <= j)
+            b <<= 1;
+        int m = b - j < n - k ? b - j : n - k;
+        const float *x = sl + j, *y = sr + j;
+        float l0 = x[0], l1 = x[1], l2 = x[2], ld = l0 - l1, l3, a, d;
+        if (stereo) {
+            float r0 = y[0], r1 = y[1], r2 = y[2], rd = r0 - r1, r3, c, e;
+            for (int i = 0; i < m; i++) {
+                l3 = x[i + 3];
+                r3 = y[i + 3];
+                HERM(l0, l1, l2, l3, ld, t, a, d);
+                HERM(r0, r1, r2, r3, rd, t, c, e);
+                dl[k + i] = a;
+                if (dr) dr[k + i] = c;
+                l0 = l1; l1 = l2; l2 = l3; ld = d;
+                r0 = r1; r1 = r2; r2 = r3; rd = e;
+            }
+        } else {
+            for (int i = 0; i < m; i++) {
+                l3 = x[i + 3];
+                HERM(l0, l1, l2, l3, ld, t, a, d);
+                dl[k + i] = a;
+                if (dr) dr[k + i] = a;
+                l0 = l1; l1 = l2; l2 = l3; ld = d;
+            }
+        }
+        k += m;
+        j += m - 1;                                       /* the last frame's j: p is j + t, exactly */
+        p = (float)j + t;
+        p = p + 1.0f;                                     /* the general loop's p += rate */
+        j = (int)p;
+        t = p - (float)j;
+        if (k >= n)
+            break;
+    }
+    h->i += j;
+    h->f = t;
+}
+
 static void head_read(const struct str_src *src, struct str_grain *h, float rate, int n, float *dl, float *dr,
                       float g0, float dg, int add, float *scratch)
 {
     float *sl = scratch, *sr = scratch + HALF;
     if (n <= 0)
         return;
+    int unit = rate == 1.0f && !add && g0 == 1.0f && dg == 0.0f;   /* gain 1 stored: x * 1 is x */
+    if (unit && h->f != 0.0f) {
+        head_read_r1(src, h, n, dl, dr, scratch);
+        return;
+    }
+    if (unit && (dr || !src->stereo)) {                   /* on a frame: the fetch straight into the output */
+        src->fetch(src, dl, src->stereo ? dr : 0, n, h->i);
+        if (dr && !src->stereo)
+            for (int k = 0; k < n; k++)
+                dr[k] = dl[k];
+        h->i += n;
+        return;
+    }
     if (rate == 1.0f && h->f == 0.0f) {
         src->fetch(src, sl, src->stereo ? sr : 0, n, h->i);
         for (int k = 0; k < n; k++) {
@@ -502,6 +587,12 @@ static inline float rd_val(const struct str_kfrd *r)
     return r->v0 + r->dv * (t * t * (3.0f - 2.0f * t));
 }
 
+static inline __attribute__((always_inline)) float kf_val(float u, float inv, float v0, float dv)
+{
+    float t = u * inv;
+    return v0 + dv * (t * t * (3.0f - 2.0f * t));
+}
+
 static inline __attribute__((always_inline)) void rd_adv(struct str_seg *g, int s, struct str_kfrd *r, float step)
 {
     r->u += step;
@@ -662,11 +753,54 @@ static void kf_render(struct str_seg *g, const struct str_src *src, float rate, 
             }
             run = k;
         } else {
-            for (int k = 0; k < run; k++) {
-                dl[k] = rd_val(&play->l);
-                if (dr) dr[k] = src->stereo ? rd_val(&play->r) : dl[k];
-                ph_adv(g, src, play, rate);
+            /* the same operations as rd_val / ph_adv frame by frame, the playhead held in registers between
+               keyframe windows (stores to dl / dr could alias it for the compiler: it reloaded it every frame) */
+            struct str_kfrd *L = &play->l, *R = &play->r;
+            int32_t pi = play->i;
+            float pf = play->f;
+            float lu = L->u, ll = L->len, li = L->inv, l0 = L->v0, ld = L->dv;
+            if (src->stereo) {
+                float ru = R->u, rl = R->len, rv = R->inv, r0 = R->v0, rd = R->dv;
+                for (int k = 0; k < run; k++) {
+                    float a = kf_val(lu, li, l0, ld), b = kf_val(ru, rv, r0, rd);
+                    dl[k] = a;
+                    if (dr) dr[k] = b;
+                    pf += rate;
+                    int q = (int)pf;
+                    pi += q; pf -= (float)q;
+                    lu += rate;
+                    if (lu >= ll) {
+                        L->u = lu;
+                        do { L->u -= L->len; L->m++; rd_load(g, SL, L); } while (L->u >= L->len);
+                        lu = L->u; ll = L->len; li = L->inv; l0 = L->v0; ld = L->dv;
+                    }
+                    ru += rate;
+                    if (ru >= rl) {
+                        R->u = ru;
+                        do { R->u -= R->len; R->m++; rd_load(g, SR, R); } while (R->u >= R->len);
+                        ru = R->u; rl = R->len; rv = R->inv; r0 = R->v0; rd = R->dv;
+                    }
+                }
+                R->u = ru;
+            } else {
+                for (int k = 0; k < run; k++) {
+                    float a = kf_val(lu, li, l0, ld);
+                    dl[k] = a;
+                    if (dr) dr[k] = a;
+                    pf += rate;
+                    int q = (int)pf;
+                    pi += q; pf -= (float)q;
+                    lu += rate;
+                    if (lu >= ll) {
+                        L->u = lu;
+                        do { L->u -= L->len; L->m++; rd_load(g, SL, L); } while (L->u >= L->len);
+                        lu = L->u; ll = L->len; li = L->inv; l0 = L->v0; ld = L->dv;
+                    }
+                }
             }
+            L->u = lu;
+            play->i = pi;
+            play->f = pf;
         }
         o += run;
     }
@@ -729,6 +863,8 @@ typedef int (*buf_chans_fn)(void *buf, float **left, float **right);
 #define SEG_POS      0x08         /* s64 */
 #define SEG_END      0x10         /* s64, 0 = none (the last slice has one: stock plays it at its own speed) */
 #define SEG_SLICE    0x34
+#define SEG_FOLD     0x3e         /* u8, 0 at every spawn (the word store that clears stretch.h SEG_MARK clears it too;
+                                     stock never reads or writes it): 1 = str_clip read this note with a folded record */
 
 #define DWT_CYCCNT (*(volatile uint32_t *)0xe0001004u)   /* cpu.c turns it on at boot, every build */
 
@@ -768,6 +904,290 @@ static int str_quiet(void *out, void *obj, float rate, int n, int *used, float *
     return 1;
 }
 
+
+/* ---------------------------------------------------------------- a Slicer slice's Direction (2.6)
+ * Per slice, in the pad's own store (8 words of 2 bits a slice, P_DIRW: chopmode_b2.c writes them): Forward (stock's
+ * read, untouched), Reversed, Glitch, Random (one of the three, equal odds, rolled at every trigger by its own
+ * generator: stock's rand() is never called, so probability conditions roll as before).
+ * LATCHED AT THE TRIGGER: a spawn's first read (stretch.h SEG_MARK) on the slice's first frame with no fraction (what
+ * every spawn of a slice leaves: a step, a ratchet hit, a Note Repeat hit, a Slice Seq pick, a loop restart; see
+ * dir_latch). A pad with no Direction latched reads stock's way after two byte tests. An edit applies from the slice's next
+ * trigger and never touches one that is playing. Stock still moves the position forwards and ends the segment where it
+ * always did, so the slice lasts as long as before (slice end, Sync slot, Gate, PlayThru).
+ * REVERSED: frame v of the slice reads S + E - 1 - v (S its start, E the next slice's start or the file's end); past
+ * the slice (PlayThru, a kernel's look-ahead) it goes on backwards into the slices before. The same kernel as stock's
+ * reader (or the pad's machine reader, or the Stretch model) over that mirrored source.
+ * GLITCH: frame v >= S reads S + (v - S) mod L, L = a 1/32 note at the engine clock's tempo times the pad's rate at the
+ * trigger (3,000 frames at 120 BPM, rate 1), at least 192 frames, at most the slice; each loop point gets a linear
+ * fade of min(48, L / 4) frames, the first pass keeps the slice's own attack. The Stretch models are bypassed.
+ */
+typedef void (*k4_fn)(float rate, const float *src, int n_src, int *used, float *frac, float *dst, int n);
+typedef void (*hint_fn)(void *src, int32_t pos);
+typedef int (*setting_fn)(const void *store, int param);
+#define fw_kernel4  ((k4_fn)FN(0x080603ec))       /* stock's clip kernel (FUN_080662e4 runs it) */
+#define fw_hint     ((hint_fn)FN(0x0806375c))     /* stock's streamer hint: queue the blocks from pos on */
+#define fw_setting  ((setting_fn)FN(0x08093e9c))  /* (store, id): 0 when absent */
+#define PAD_SLICES  0x24c        /* int32_t *: the slice starts (FUN_08065550 @0x0806557a) */
+#define PAD_NSLICES 0x250        /* their count */
+#define APP_PADS    (0x24020088u + 0x1840u)      /* app pad stores: + row * 0xf0 + col * 0x30 (stretch.c) */
+#define DIR_HALF    (STR_SCRATCH_ALL / 2)
+#define GL_FADE     48
+
+/* buf[0 .. n - 1] reversed in place: the result of stock's FUN_0805fa24 (its Sample reader's Reverse), a pure move of
+   the 32-bit words, so bit for bit the same; two words from each end a step (word-aligned LDRD / STRD), four steps a
+   pass, then single swaps for the middle. About 1.3 instructions a word where stock's loop takes 3.5. */
+static void rev_words(float *buf, int n)
+{
+    uint32_t *f = (uint32_t *)buf, *k = f + n;
+    for (int c = n >> 3; c > 0; c--) {               /* each pass: words f[0..3] <-> k[-4..-1], k - f >= 8 */
+        uint32_t a, b, x, y;
+        __asm__ volatile("ldrd %[a], %[b], [%[f]]\n\t"
+                         "ldrd %[x], %[y], [%[k], #-8]\n\t"
+                         "strd %[y], %[x], [%[f]], #8\n\t"
+                         "strd %[b], %[a], [%[k], #-8]!\n\t"
+                         "ldrd %[a], %[b], [%[f]]\n\t"
+                         "ldrd %[x], %[y], [%[k], #-8]\n\t"
+                         "strd %[y], %[x], [%[f]], #8\n\t"
+                         "strd %[b], %[a], [%[k], #-8]!"
+                         : [a] "=&r"(a), [b] "=&r"(b), [x] "=&r"(x), [y] "=&r"(y), [f] "+r"(f), [k] "+r"(k)
+                         :
+                         : "memory");
+    }
+    while (k - f >= 2) {                             /* the middle: fewer than 8 words left */
+        uint32_t a = *f;
+        *f++ = *--k;
+        *k = a;
+    }
+}
+
+/* Reversed: n virtual frames from pos. The virtual source is the file mirrored in the slice (frame v = file frame
+   ms + me - 1 - v), read only inside the virtual window lo .. len - 1 and the file's frames 0 .. me - 1. */
+static void fetch_rev(const struct str_src *s, float *l, float *r, int n, int32_t pos)
+{
+    int32_t m = s->ms + s->me - 1, lo = m + 1 - s->len, hi = m + 1 - s->lo;
+    struct str_src p = *s;
+    p.lo = lo > 0 ? lo : 0;
+    p.len = hi < s->me ? hi : s->me;
+    int32_t p0 = m - (pos + n - 1);
+    fw_src_fetch(&p, l, r, n, p0);
+    rev_words(l, n);
+    if (r) rev_words(r, n);
+    fw_hint(s->obj, p0 > 0x6000 ? p0 - 0x6000 : 0);   /* the blocks behind: stock's own Reverse asks the same */
+}
+
+/* Glitch: n virtual frames from pos (ds: the slice start, L and the fade; s: the file, read inside 0 .. len - 1) */
+static void fetch_glitch(const struct str_src *s, const struct str_dir *ds, float *l, float *r, int n, int32_t pos)
+{
+    int F = ds->fade;
+    float inv = F ? 1.0f / (float)F : 0.0f;
+    int k = 0;
+    while (k < n) {
+        int32_t v = pos + k, ph, run, ofs = -1;
+        if (v < ds->s) {
+            ph = v;
+            run = ds->s - v;
+        } else {
+            ofs = (v - ds->s) % ds->l;
+            ph = ds->s + ofs;
+            run = ds->l - ofs;
+        }
+        if (run > n - k) run = n - k;
+        fw_src_fetch(s, l + k, r ? r + k : 0, run, ph);
+        if (ofs >= 0 && F) {
+            /* the run is one pass of the loop, loop frames o = ofs .. ofs + run - 1 (ofs + run <= L). Gains only inside
+               the two windows (F <= L / 4 keeps them apart): the fade in, o < F, on every pass after the first
+               (v - S >= L: the first pass keeps the slice's attack), and the fade out, L - o < F */
+            int32_t L = ds->l, i = 0, e = F - ofs < run ? F - ofs : run;
+            float *pl = l + k, *pr = r ? r + k : 0;
+            if (v - ds->s >= L)
+                for (; i < e; i++) {
+                    float g = (float)(ofs + i) * inv;
+                    pl[i] *= g;
+                    if (pr) pr[i] *= g;
+                }
+            i = L - F + 1 - ofs;
+            for (i = i > 0 ? i : 0; i < run; i++) {
+                float g = (float)(L - ofs - i) * inv;
+                pl[i] *= g;
+                if (pr) pr[i] *= g;
+            }
+        }
+        k += run;
+    }
+}
+
+static uint32_t dir_roll(struct str_bank *b)
+{
+    uint32_t x = b->rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    b->rng = x;
+    return (x >> 8) % 3u;                            /* Forward, Reversed, Glitch: equal odds */
+}
+
+/* id - DIR_WK0 -> word k + 1 (0: not a Direction word) */
+#define DIR_WK0 0x110
+_Static_assert(P_DIRW0 >= DIR_WK0 && P_DIRW0 < DIR_WK0 + 0x80 && P_DIRW1 >= DIR_WK0 && P_DIRW1 < DIR_WK0 + 0x80 &&
+               P_DIRW2 >= DIR_WK0 && P_DIRW2 < DIR_WK0 + 0x80 && P_DIRW3 >= DIR_WK0 && P_DIRW3 < DIR_WK0 + 0x80 &&
+               P_DIRW4 >= DIR_WK0 && P_DIRW4 < DIR_WK0 + 0x80 && P_DIRW5 >= DIR_WK0 && P_DIRW5 < DIR_WK0 + 0x80 &&
+               P_DIRW6 >= DIR_WK0 && P_DIRW6 < DIR_WK0 + 0x80 && P_DIRW7 >= DIR_WK0 && P_DIRW7 < DIR_WK0 + 0x80,
+               "the Direction words fit dir_wk");
+static const uint8_t dir_wk[0x80] = {
+    [P_DIRW0 - DIR_WK0] = 1, [P_DIRW1 - DIR_WK0] = 2, [P_DIRW2 - DIR_WK0] = 3, [P_DIRW3 - DIR_WK0] = 4,
+    [P_DIRW4 - DIR_WK0] = 5, [P_DIRW5 - DIR_WK0] = 6, [P_DIRW6 - DIR_WK0] = 7, [P_DIRW7 - DIR_WK0] = 8,
+};
+
+/* The pad's word k (0 = none). Only stock's defaults add to a pad's store (every stock store_add is in the defaults
+   FUN_08093f20 / FUN_08094xxx, after the re-default's reset) and a Direction word is added after them (chopmode_b2.c
+   chop_dir_set, eqx.c's load), so a store's words are the run of Direction words at its end: read back from the end
+   while the entries are words (a store with none stops at its last entry, one test). Raw copies keep the order. */
+static inline __attribute__((always_inline)) uint32_t dir_word(const uint8_t *store, int k)
+{
+    const uint16_t *en = *(const uint16_t *const *)(store + 4);
+    unsigned c = *(const uint16_t *)(store + 10);
+    while (c--) {
+        unsigned t = (unsigned)en[c * 4] - DIR_WK0, w;
+        if (t >= 0x80u || !(w = dir_wk[t]))
+            return 0;
+        if ((int)w == k + 1)
+            return *(const uint32_t *)(en + c * 4 + 2);
+    }
+    return 0;
+}
+
+/* a latch is read only while its pad's dhot bit is set, and a trigger that sets the bit writes all of it first */
+static void dir_init(struct str_bank *b)
+{
+    for (int q = 0; q < 16; q += 4)
+        *(uint32_t *)&b->dhot[q] = 0;
+    uint32_t x = DWT_CYCCNT ^ 0x2545f491u;
+    b->rng = x ? x : 0x2545f491u;
+    b->dmagic = DIR_MAGIC;
+}
+
+/*
+ * The segment's Direction: 0 = Forward (stock's read), else its latch. Latched at a note's FIRST read, and only there:
+ * every spawn (FUN_08065290, all three spawn sites: voice start 0x08065a9a, re-pick 0x08066b9a, next slice / loop
+ * restart 0x08066cf2; and FUN_08065550's inline spawn) clears seg + SEG_MARK, and the first read sets it. That read
+ * is a trigger when it sits on the slice's start with no fraction (what every spawn of a slice leaves); off the start
+ * (joined mid-way) the note plays Forward. Every later read of the note keeps its latch, whatever stock does to the
+ * slice index (its re-sync FUN_08064e7c), the markers (an edit, a re-chop) or the position. (The fade-in counter
+ * seg + 0x24 is no spawn sign: a voice start folds it to 0 at once, 0x08065436.)
+ */
+static inline __attribute__((always_inline)) const struct str_dir *dir_latch(struct str_bank *b, uint8_t *pad,
+                                       uint8_t *seg, int q, int si, int32_t pos,
+                                       float frac, float rate, void *obj)
+{
+    if (b->dmagic != DIR_MAGIC)
+        dir_init(b);
+    unsigned bit = 1u << si;
+    struct str_dir *ds = &b->dl[q][si];
+    if (seg[SEG_MARK])
+        return b->dhot[q] & bit ? ds : 0;            /* the note's later reads: its latch */
+    seg[SEG_MARK] = 1;
+    int32_t slice = *(int32_t *)(seg + SEG_SLICE);
+    const void *store = (const void *)(APP_PADS + (unsigned)(q >> 2) * 0xf0u + (unsigned)(q & 3) * 0x30u);
+    int d = DIR_FWD;
+    if ((uint32_t)slice < DIR_SLICES) {
+        uint32_t w = dir_word(store, slice >> 4);
+        if (w && (d = (int)(w >> ((slice & 15) * 2)) & 3) != DIR_FWD) {
+            int32_t cnt = *(int32_t *)(pad + PAD_NSLICES);
+            const int32_t *list = *(const int32_t *const *)(pad + PAD_SLICES);
+            if (!list || slice >= cnt || pos != list[slice] || frac != 0.0f || !(rate > 0.0f) || !obj)
+                d = DIR_FWD;                         /* not on the slice's start: joined mid-way, stock's read */
+        }
+    }
+    if (d == DIR_RANDOM)
+        d = (int)dir_roll(b);
+    if (d == DIR_FWD) {
+        ds->dir = DIR_FWD;
+        ds->slice = -1;
+        b->dhot[q] &= (uint8_t)~bit;
+        return 0;
+    }
+    const int32_t *list = *(const int32_t *const *)(pad + PAD_SLICES);
+    int32_t cnt = *(int32_t *)(pad + PAD_NSLICES);
+    ds->dir = (uint8_t)d;
+    ds->s = list[slice];
+    ds->e = slice + 1 < cnt ? list[slice + 1] : fw_src_len(obj);
+    ds->slice = slice;
+    float t = b->tempo > 20.0f && b->tempo < 400.0f ? b->tempo : 120.0f;
+    int32_t l = (int32_t)(360000.0f / t * rate);              /* a 32nd note at the tempo, in source frames */
+    if (l < 4 * GL_FADE) l = 4 * GL_FADE;
+    if (l > ds->e - ds->s) l = ds->e - ds->s;
+    if (l < 1) l = 1;
+    ds->l = l;
+    ds->fade = (uint8_t)(l / 4 < GL_FADE ? l / 4 : GL_FADE);
+    if (d == DIR_REV && ds->e > 0x4000 + 8)
+        fw_hint(obj, ds->e - 0x4000 - 8);   /* the slice's end first: it starts there */
+    b->dhot[q] |= (uint8_t)bit;
+    return ds;
+}
+
+static void dir_fetch(const struct str_dir *ds, void *obj, int32_t len, int stereo, float *l, float *r, int n,
+                      int32_t pos)
+{
+    struct str_src s = {obj, 0, len, stereo, fw_src_fetch, 0, ds->s, ds->e < len ? ds->e : len};   /* a latch whose
+                                                       file got shorter reads nothing past the file's end */
+    if (ds->dir == DIR_REV) fetch_rev(&s, l, stereo ? r : 0, n, pos);
+    else fetch_glitch(&s, ds, l, stereo ? r : 0, n, pos);
+}
+
+/* Stock's clip read over the slice's virtual source: FUN_080662e4 (the same kernel, the same used / frac), or, on a
+   machine Fidelity, filter.c read_any's machine path (the same fetch three frames early, PARK in virtual frames). */
+static int dir_read(struct str_bank *b, uint8_t *pad, void *obj, const struct str_dir *ds, float rate, int32_t pos,
+                    int n, int *used, float *frac, void *out, void **result)
+{
+    int32_t len = fw_src_len(obj);
+    if (len + 0xff < pos)
+        return -1;                                   /* stock's own end (it returns 0) */
+    int stereo = fw_src_stereo(obj);
+    float *ol, *orr = 0, *sl = b->scratch, *sr = b->scratch + DIR_HALF;
+    if (stereo) fw_buf_pair(out, &ol, &orr);
+    else ol = fw_buf_mono(out);
+    uint8_t *mem = master_block_b2();
+    const struct machine *mc = mem ? filt_machine(pad, mem) : 0;
+    if (mc) {
+        int n_src = (int)((float)n * rate) + 8;
+        if (n_src > DIR_HALF) n_src = DIR_HALF;
+        int32_t start = pos - 3;
+        dir_fetch(ds, obj, len, stereo, sl, sr, n_src, start);
+        PARK->pad = pad;
+        PARK->pos = start + 4;
+        PARK->rate = rate;
+        int idx = 4;
+        if (!stereo) {
+            filt_read(mc, mem, rate, sl, n_src, 4, &idx, frac, ol, n);
+        } else {
+            float f = *frac;
+            filt_read(mc, mem, rate, sl, n_src, 4, &idx, &f, ol, n);
+            filt_read(mc, mem, rate, sr, n_src, 4, &idx, frac, orr, n);
+        }
+        *used = idx - 4;
+    } else if (rate == 1.0f && *frac == 0.0f) {
+        dir_fetch(ds, obj, len, stereo, ol, orr, n, pos);
+        *used = n;
+    } else {
+        int n_src = (int)((float)n * rate) + 8;
+        if (n_src > DIR_HALF) n_src = DIR_HALF;
+        dir_fetch(ds, obj, len, stereo, sl, sr, n_src, pos);
+        if (stereo) {
+            int u = *used;
+            float f = *frac;
+            fw_kernel4(rate, sl, n_src, &u, &f, ol, n);
+            fw_kernel4(rate, sr, n_src, used, frac, orr, n);
+        } else {
+            fw_kernel4(rate, sl, n_src, used, frac, ol, n);
+        }
+    }
+    *result = out;
+    return 1;
+}
+
+/* a slot that falls back to stock: stock's read, or with a Direction, dir_read */
+#define STOCK_OR_DIR (ds ? dir_read(b, pad, obj, ds, rate, pos, n, used, frac, out, result) : -1)
+
 /*
  * One read of a clip segment through a model. Returns 1 = done (out, used, frac, result written as stock's reader
  * would), -1 = not ours: stock reads it. mem = this file's SDRAM area (stretch.h, struct str_bank).
@@ -778,8 +1198,8 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
              void **result)
 {
     struct str_bank *b = (struct str_bank *)mem;
-    if (model <= STR_STOCK || model >= STR_MODELS || !(rate > 0.0f) || n <= 0)
-        return -1;
+    if (model >= STR_MODELS || !(rate > 0.0f) || n <= 0)
+        return -1;                                   /* Stock comes here only for a note a model read folded */
     void *obj = *(void **)(pad + PAD_SOURCE);
     if (!obj)
         return -1;
@@ -787,18 +1207,24 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
     uint8_t *seg = (uint8_t *)frac - 0x1c;
     int32_t d = (int32_t)(seg - (pad + PAD_SEG));
     const struct str_mark *m = 0;
+    const struct str_dir *ds = 0;
     if (d >= 0 && d < 4 * 0x70 && d % 0x70 == 0) {
         uint32_t id = *(const uint32_t *)(pad + 0x18);
-        const struct str_mark *c = &b->mk[((id >> 8) & 3) * 4 + (id & 3)][d / 0x70];
+        int q = ((id >> 8) & 3) * 4 + (id & 3);
+        const struct str_mark *c = &b->mk[q][d / 0x70];
         if (c->kind != MK_NONE)
             m = c;
+        if (pad[PAD_SLICER])
+            ds = dir_latch(b, pad, seg, q, d / 0x70, pos, *frac, rate, obj);
     }
+    if (ds && (ds->dir == DIR_GLITCH || !m))
+        return dir_read(b, pad, obj, ds, rate, pos, n, used, frac, out, result);   /* Glitch bypasses the models */
     int32_t len = fw_src_len(obj), lo, hi, start;
     int slice;
     float span, ref;
     if (m) {
         if (*(int64_t *)(seg + SEG_END) != 0)
-            return -1;
+            return ds ? dir_read(b, pad, obj, ds, rate, pos, n, used, frac, out, result) : -1;
         slice = *(int32_t *)(seg + SEG_SLICE);
         start = m->start;
         span = (float)m->span;
@@ -836,7 +1262,14 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
         span = sps;
         ref = sps / slot;
     }
-    int quiet = m && m->folded && pos >= m->start + m->span;   /* a fallback here plays silence, not the next slice */
+    int quiet = 0;                                   /* a fallback here plays silence, not the next slice */
+    if (m && m->folded) {
+        seg[SEG_FOLD] = 1;                           /* Stretch set to Stock mid-note: str_read_b2 sends it back here */
+        quiet = pos >= m->start + m->span;
+    }
+    if (model == STR_STOCK)                          /* Stock: str_read_b2's own read (stock's, or the slice's
+                                                        Direction), silence past the folded slice's source end */
+        return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;
     b->seq++;
     /* this segment's slot: the one that has it, else the stalest free one */
     int k = -1, oldest = -1;
@@ -850,17 +1283,18 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
     struct str_own *o;
     if (k >= 0 && b->own[k].next == pos && b->own[k].slice == slice) {
         o = &b->own[k];
-        if (o->model != (uint8_t)model)
-            o->stock = 1;                                /* another model picked mid-slice: stock until the next one */
+        model = o->model;                                /* 2.6 (owner, 25 Dec): another model picked mid-slice
+                                                            applies from the next slice; this one plays on through
+                                                            its own (it fell back to stock's reader: a jump) */
         if (o->stock) {
             o->next = pos + (int32_t)(*frac + (float)n * rate);
             o->seq = b->seq;
-            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : -1;
+            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;
         }
     } else {
         if (k < 0) k = oldest;
         if (k < 0)
-            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : -1;   /* every slot busy: stock */
+            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;   /* every slot busy: stock */
         o = &b->own[k];
         o->seg = seg;
         o->slice = slice;
@@ -872,12 +1306,14 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
         if (o->stock) {
             o->next = pos + (int32_t)(*frac + (float)n * rate);
             o->seq = b->seq;
-            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : -1;
+            return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;
         }
     }
     o->seq = b->seq;
     uint32_t t0 = DWT_CYCCNT;
-    struct str_src src = { obj, lo, hi, fw_src_stereo(obj), fw_src_fetch, b->prof };
+    struct str_src src = { obj, lo, hi, fw_src_stereo(obj), ds ? fetch_rev : fw_src_fetch, b->prof, ds ? ds->s : 0,
+                           ds ? (ds->e < len ? ds->e : len) : 0 };    /* ds here: Reversed (Glitch went to dir_read);
+                                                                         never past the file's end */
     float *ol, *orr = 0;
     if (src.stereo) fw_buf_pair(out, &ol, &orr);
     else ol = fw_buf_mono(out);
@@ -891,5 +1327,91 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
     o->next = pos + u;
     *result = out;
     return 1;
+}
+/* stretch.c bank(), as bank 2 finds the area: master.c master_block (od.c bkp_enable, then the block's check) and the
+   area's word in it; an area not set up yet is cleared here exactly as bank() clears it */
+#define RCC_AHB4ENR_B2 (*(volatile uint32_t *)0x580244e0u)
+#define BKPRAMEN_B2    (1u << 28)
+#define PWR_CR1_B2     (*(volatile uint32_t *)0x58024800u)
+#define DBP_B2         (1u << 8)
+#define STR_BYTES_B2   ((sizeof(struct str_bank) + 0xfffu) & ~0xfffu)
+static struct str_bank *str_bank_b2(void)
+{
+    if (!(RCC_AHB4ENR_B2 & BKPRAMEN_B2)) {
+        RCC_AHB4ENR_B2 |= BKPRAMEN_B2;
+        (void)RCC_AHB4ENR_B2;
+    }
+    if (!(PWR_CR1_B2 & DBP_B2))
+        PWR_CR1_B2 |= DBP_B2;
+    uint8_t *m = master_block_b2();
+    if (!m)
+        return 0;
+    uint32_t a = *(volatile uint32_t *)(m + STR_PTR_OFFSET);
+    if (a < 0xc0000000u || a > 0xc4000000u - STR_BYTES_B2)
+        return 0;
+    struct str_bank *b = (struct str_bank *)a;
+    if (b->magic != STR_BANK_MAGIC) {
+        uint32_t *w = (uint32_t *)b;
+        for (unsigned i = 0; i < ((uint8_t *)b->scratch - (uint8_t *)b) / 4; i++)
+            w[i] = 0;
+        for (int i = 0; i < STR_SLOTS; i++)
+            b->st[i].magic = 0;
+        for (int q = 0; q < 16; q++)
+            for (int i = 0; i < 4; i++)
+                b->mk[q][i].kind = MK_NONE;
+        b->cj.state = CHOP_IDLE;
+        b->cr.op = CHOP_OP_NONE;
+        b->cr.phase = CHOP_PH_IDLE;
+        b->tj.state = TEMPO_IDLE;
+        b->tj.req = b->tj.served = 0;
+        b->magic = STR_BANK_MAGIC;
+    }
+    return b;
+}
+
+/*
+ * Every clip read, bank 2 live (stretch_thunk.S): a pad on a Stretch model reads through str_clip as before (stretch.c's
+ * old stretch_read did exactly this); a Slicer on Stretch Stock reads stock's way unless its segment plays a
+ * Direction. A pad with no Direction latched costs, past the area's look-up, the segment check and two byte tests a
+ * read; a note's first read adds its store's last entry (and on a pad with words, the run of words at its end).
+ */
+int str_read_b2(float rate, uint8_t *pad, int32_t pos, int n, int *used, float *frac, void *out, void **result)
+{
+    struct str_bank *b = str_bank_b2();
+    if (!b)
+        return -1;
+    uint32_t id = *(const uint32_t *)(pad + 0x18);       /* col | row << 8 */
+    unsigned q = ((id >> 8) & 3) * 4 + (id & 3);
+    int model = b->model[q];
+    /* frac = &seg->frac (seg + 0x1c, see below): a note a model read folded (seg + SEG_FOLD) goes on through str_clip
+       on Stock too, for its quiet tail past the source end (owner 25 Dec: +2 instructions a Stock read at most) */
+    if ((model | ((const uint8_t *)frac)[SEG_FOLD - 0x1c]) != 0)
+        return str_clip((uint8_t *)b, pad, model, rate, pos, n, used, frac, out, result);
+    if (!pad[PAD_SLICER])
+        return -1;
+    /* frac is the reading segment's + 0x1c: this hook's one caller is stock's segment render (BL @0x08066622,
+       patches/filter.py clip_read_b), frac = &seg->frac of one of the pad's four segments */
+    uint8_t *seg = (uint8_t *)frac - 0x1c;
+    unsigned hot = b->dhot[q];                       /* before dir_init it may hold anything: a set bit only takes
+                                                        the checked way below */
+    if (seg[SEG_MARK]) {
+        if (!hot)
+            return -1;                               /* a later read of a note, no latch of the pad plays one */
+    } else if (!hot) {                               /* a note's first read, no latch of the pad plays one */
+        uint32_t slice = *(uint32_t *)(seg + SEG_SLICE);
+        if (slice >= DIR_SLICES || !(dir_word((const uint8_t *)(APP_PADS + (q >> 2) * 0xf0u + (q & 3) * 0x30u),
+                                              (int)(slice >> 4)) >> ((slice & 15) * 2) & 3)) {
+            seg[SEG_MARK] = 1;
+            return -1;                               /* its slice is Forward (no word, or its bits 0): stock's */
+        }
+    }
+    uint32_t d = (uint32_t)(seg - (pad + PAD_SEG));
+    if (d > 3 * 0x70 || d % 0x70)
+        return -1;
+    void *obj = *(void **)(pad + PAD_SOURCE);
+    const struct str_dir *ds = dir_latch(b, pad, seg, (int)q, (int)(d / 0x70), pos, *frac, rate, obj);
+    if (!ds || !(rate > 0.0f) || n <= 0 || !obj)
+        return -1;
+    return dir_read(b, pad, obj, ds, rate, pos, n, used, frac, out, result);
 }
 #endif

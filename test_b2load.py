@@ -44,6 +44,11 @@ def check(label, cond, detail=""):
 img = open(IMAGE, "rb").read()
 e = Emu(IMAGE, "out/cave.elf")
 uc = e.uc
+if "diag_restart" in e.sym:
+    # DIAG_RESTART=1 (a diagnostic build, not shipped): restart() first shows its screen for ~8 s by the cycle counter (test_diag.py
+    # proves that part); here it returns at once, so what this file checks - the loader's logic up to SYSRESETREQ - runs
+    # as in any build. diag_snap (three words into backup SRAM's free hole) runs as it is.
+    e.stub(e.sym["diag_restart"])
 uc.mem_map(0x38800000, 0x1000)                      # backup SRAM: the scan mark and the loader's try count live here
 uc.mem_map(0x58024000, 0x1000)                      # RCC / PWR: bkp_enable switches the backup SRAM on
 MARK, TRIES_ID, TRIES_N, SCAN_MARK = 0x388003C8, 0x388003CC, 0x388003D0, 0x4E435332
@@ -536,7 +541,8 @@ poll()
 check("...and carries no mark while the loader has not looked", label() == version, label())
 
 # ---------------------------------------------------------------- the write itself (b2_program, whatever the build)
-fresh(bank=b"")
+# (b2_program acts only on a settled "not paired", pair bits 2 or 3, as b2_load_poll calls it: chk=UNPAIRED below)
+fresh(chk=UNPAIRED, bank=b"")
 r = e.call("b2_program", count=400_000_000)
 ok = uc.reg_read(UC_ARM_REG_R0)
 check("blank bank 2 + the payload on the card: programmed, and it reports clean", ok == 1 and bank2() == payload)
@@ -556,40 +562,46 @@ check("b2_rescan then finds it paired and switches the effects on", state() & 3 
 stale = bytearray(payload)
 stale[100:200] = bytes(100)
 struct.pack_into("<I", stale, 12, 0)
-fresh(bank=bytes(stale) + b"\x55" * 4096, claim=True)
+fresh(chk=UNPAIRED, bank=bytes(stale) + b"\x55" * 4096, claim=True)
 e.call("b2_program", count=400_000_000)
+# the 4 KB of debris lie past the payload; whatever of it falls inside the payload's own sectors is erased, and when the
+# payload ends within 4 KB of a sector's end the rest lies in the next sector, which the loader leaves alone (erased ==
+# PSECT). Every payload up to CYBER2.5 ended more than 4 KB short of a sector end: for those this is the old check exactly
+s_end = (PSECT[-1] + 1) * 0x20000                    # the end of the payload's last sector
+k_in = min(4096, s_end - len(payload))
 check("a claimed bank with an older payload and debris after it is erased first, then replaced",
       uc.reg_read(UC_ARM_REG_R0) == 1 and bank2() == payload and flash.erased == PSECT and not flash.bad
-      and bytes(uc.mem_read(B2 + len(payload), 4096)) == b"\xff" * 4096, flash.bad[:3])
+      and bytes(uc.mem_read(B2 + len(payload), k_in)) == b"\xff" * k_in
+      and bytes(uc.mem_read(B2 + s_end, 4096 - k_in)) == b"\x55" * (4096 - k_in), (flash.bad[:3], k_in))
 
 two = crafted(SECTOR + 64)
-fresh(bank=b"", file=two)
+fresh(chk=UNPAIRED, bank=b"", file=two)
 e.call("b2_program", count=400_000_000)
 check("a payload that runs into sector 1 erases sectors 0 and 1 and no further",
       uc.reg_read(UC_ARM_REG_R0) == 1 and flash.erased == [0, 1] and bank2(len(two)) == two and not flash.bad,
       (flash.erased, flash.bad[:3]))
 
 full = crafted(PAY_LIMIT)
-fresh(bank=b"", file=full)
+fresh(chk=UNPAIRED, bank=b"", file=full)
 e.call("b2_program", count=2_000_000_000)
 check("the largest payload there can be fills sectors 0-5 exactly; SECTOR 6 (the claim) AND SECTOR 7 (the calibration) ARE NEVER ERASED",
       uc.reg_read(UC_ARM_REG_R0) == 1 and flash.erased == list(range(6)) and bank2(PAY_LIMIT) == full and not flash.bad
       and flash.claims == [CLAIM_AT], (flash.erased, flash.bad[:3], flash.claims))
 
 # ---------------------------------------------------------------- when the flash or the card lets it down
-fresh(bank=b"")
+fresh(chk=UNPAIRED, bank=b"")
 flash.stuck_locked = True
 e.call("b2_program", count=400_000_000)
 check("a controller that will not unlock: gives up before erasing anything",
       uc.reg_read(UC_ARM_REG_R0) == 0 and not flash.erased and not flash.words and not flash.bad, flash.bad[:3])
 
-fresh(bank=bytes(stale))
+fresh(chk=UNPAIRED, bank=bytes(stale))
 flash.erase_error = 0
 e.call("b2_program", count=400_000_000)
 check("an erase that reports an error: nothing is programmed, the controller is locked",
       uc.reg_read(UC_ARM_REG_R0) == 0 and not flash.words and flash.locked and not flash.bad, flash.bad[:3])
 
-fresh(bank=b"")
+fresh(chk=UNPAIRED, bank=b"")
 flash.word_error = 4096
 e.call("b2_program", count=400_000_000)
 check("a word that fails to program: it stops there and THE HEADER IS NEVER WRITTEN",
@@ -599,18 +611,18 @@ uc.mem_write(B2CHK, bytes([UNPAIRED | LOOKED]))
 e.call("b2_rescan", count=400_000_000)
 check("...so the half-written bank 2 is not a payload and the effects stay off", state() & 3 == UNPAIRED, state())
 
-fresh(bank=b"")
+fresh(chk=UNPAIRED, bank=b"")
 card.fail_read_at = 8192
 e.call("b2_program", count=400_000_000)
 check("the card failing part way through the write: stops, no header, locked",
       uc.reg_read(UC_ARM_REG_R0) == 0 and 0 not in flash.words and bank2(32) == b"\xff" * 32 and flash.locked)
 
-fresh(bank=bytes(stale), file=bytes(other))
+fresh(chk=UNPAIRED, bank=bytes(stale), file=bytes(other))
 e.call("b2_program", count=400_000_000)
 check("a file that is not this image's payload is refused BEFORE the erase, even asked directly",
       uc.reg_read(UC_ARM_REG_R0) == 0 and not flash.erased and bank2() == bytes(stale))
 
-fresh(bank=b"", file=None)
+fresh(chk=UNPAIRED, bank=b"", file=None)
 e.call("b2_program", count=400_000_000)
 check("no file: nothing happens", uc.reg_read(UC_ARM_REG_R0) == 0 and not flash.erased and not flash.bad)
 
@@ -1012,12 +1024,292 @@ e.call("b2_live", count=400_000_000)
 check("...and the next block's scan goes ahead and pairs", uc.reg_read(UC_ARM_REG_R0) == 1 and state() & 3 == PAIRED)
 if WRITES:
     fresh(mark=NAME_MARK, claim=True)
+    ask("cpu_boot")                                   # the boot starts: a NAMING found here is an earlier boot's
+    uc.mem_write(M, struct.pack("<I", MAGIC))         # ...then the meter's first block (b2chk = 0)
+    uc.mem_write(B2CHK, b"\x00")
+    stale_to = word(MARK)
     again = poll()
-    check("WRITE BUILD - a NAMING mark stuck from an earlier boot + the file on the card: the loader rewrites bank 2, clears it, restarts",
-          again and flash.erased == PSECT and word(MARK) == 0 and state() & 3 == PAIRED and bank2() == payload, (again, flash.erased, state()))
+    check("WRITE BUILD - a NAMING mark stuck from an earlier boot + the file on the card: cpu_boot makes it a dead scan's "
+          "mark, the loader rewrites bank 2, clears it, restarts", stale_to == SCAN_MARK and again and flash.erased == PSECT
+          and word(MARK) == 0 and state() & 3 == PAIRED and bank2() == payload, (hex(stale_to), again, flash.erased, state()))
+
+# ---------------------------------------------------------------- "no verdict yet" is not "not paired" (2.5)
+# 2.5 on the unit: installed, blinked three times, then ran with no bank 2 feature. b2_live() says 0 both for "not
+# paired" and for "no verdict yet" (another task inside the pairing scan, or the screen task naming the effects), and the
+# loader took the second for the first: it erased a good, live bank 2 under running code, the unit reset mid-write, and
+# the try count was spent. Below: the loader waits for a settled verdict; cpu_boot turns an earlier boot's NAMING into a
+# dead scan's mark (so nothing waits for good); b2_program refuses anything but a settled "not paired"; b2_present keeps
+# off a bank the loader has unlocked; and Tools says why bank 2 is off.
+KEY = (struct.unpack_from("<I", payload, 4)[0] ^ word(e.sym["b2_expect_sum"]) ^ 0x54524932) & 0xFFFFFFFF
+CR2_LOCKED = lambda: word(CR2) & LOCK
+
+
+def untouched():
+    return not flash.erased and not flash.words and not flash.claims and not flash.bad and bank2() == payload
+
+
+if WRITES:
+    for what, chk, mk in (("another task inside the pairing scan (B2_SCANNING, its mark up)", SCANNING, SCAN_MARK),
+                          ("another task inside the pairing scan (B2_SCANNING, its mark not up yet)", SCANNING, 0),
+                          ("the screen task naming the effects (mark NAMING, b2chk 0)", 0, NAME_MARK)):
+        fresh(bank=payload, claim=True, chk=chk, mark=mk, tries=(KEY, 1))
+        r1 = poll()
+        first = (r1, untouched(), state() & LOOKED, word(TRIES_N), card.opens, word(MARK))
+        uc.mem_write(B2CHK, bytes([(state() & ~(SCANNING | 3)) | PAIRED]))   # ...the other task's verdict: PAIRED
+        uc.mem_write(MARK, bytes(4))
+        r2 = poll()
+        check(f"RACE - {what}; bank 2 paired, its file on the card, try count 1: the loader does NOT act on 'no verdict "
+              "yet' - no erase, no write, B2_LOOKED down, the card not opened, the count and the mark as they were",
+              first == (False, True, 0, 1, 0, mk), first)
+        check("...and at the next file step, the verdict in (PAIRED): it looks, erases nothing, the count goes to 0",
+              not r2 and untouched() and state() & LOOKED and verdict() == FILE_OK and word(TRIES_N) == 0,
+              (r2, hex(state()), word(TRIES_N)))
+    # the other task's verdict lands between the loader's own b2_live ("not yet") and its decision
+    fresh(bank=payload, claim=True, chk=SCANNING, mark=SCAN_MARK, tries=(KEY, 1))
+    LIVE = e.sym["b2_live"] & ~1
+
+
+    def live_then_paired():
+        uc.mem_write(B2CHK, bytes([(state() & ~(SCANNING | 3)) | PAIRED]))
+        uc.mem_write(MARK, bytes(4))
+        e.ret(0)
+
+
+    e.stubs[LIVE] = live_then_paired
+    r = poll()
+    del e.stubs[LIVE]
+    check("RACE - the other task's scan comes back PAIRED just after the loader's own b2_live said 'not yet': the loader "
+          "goes by the verdict now in b2chk - no erase, the count to 0", not r and untouched() and state() & LOOKED
+          and word(TRIES_N) == 0, (r, hex(state()), word(TRIES_N)))
+
+    # boots A -> B (race) -> C: the owner's unit, from the install on
+    oldp = bytearray(payload)
+    oldp[4] ^= 0x55                                   # the last release's payload: another id
+    fresh(bank=bytes(oldp), claim=True)
+    rA, tA = poll(), word(TRIES_N)
+    reboot()
+    uc.mem_write(B2CHK, bytes([SCANNING]))            # boot B: the screen task's scan under way when the loader asks
+    uc.mem_write(MARK, struct.pack("<I", SCAN_MARK))
+    rB1, eB1 = poll(), list(flash.erased) + flash.words + [n for n in (state() & LOOKED, word(TRIES_N) - 1) if n]
+    uc.mem_write(B2CHK, bytes([(state() & ~(SCANNING | 3)) | PAIRED]))   # ...that scan's verdict lands
+    uc.mem_write(MARK, bytes(4))
+    rB2, eB2, tB = poll(), list(flash.erased) + flash.words, word(TRIES_N)
+    reboot()
+    rC = poll()
+    check("BOOTS A -> B -> C: A rewrites the old payload and restarts (count 1); B, the loader polling inside the "
+          "screen task's scan, erases nothing and clears the count once paired; C: paired, header intact, count 0, "
+          "nothing written", rA and tA == 1 and not rB1 and not eB1 and not rB2 and not eB2 and tB == 0 and not rC
+          and untouched() and state() & 3 == PAIRED and word(TRIES_N) == 0 and bank2(16) == payload[:16],
+          (rA, tA, rB1, eB1[:2], rB2, eB2[:2], tB, rC, hex(state())))
+
+    # an earlier boot's marks never keep the loader waiting
+    fresh(bank=bytes(oldp), claim=True, mark=CLAIM_MARK)
+    r = poll()
+    check("an earlier boot's CLAIMING (the pairing says 'not yet' for good): the loader does not wait - it looks, "
+          "flags B2_FOREIGN and erases nothing, as before", not r and state() & LOOKED and state() & FOREIGN
+          and not flash.erased and word(MARK) == CLAIM_MARK, hex(state()))
+    marks = []
+    for mk in (NAME_MARK, SCAN_MARK, CLAIM_MARK, 0, 0xA5A5A5A5):
+        fresh(mark=mk)
+        flash.locked = False
+        sync()
+        ask("cpu_boot")
+        marks.append((hex(mk), hex(word(MARK)), CR2_LOCKED()))
+    check("cpu_boot: an earlier boot's NAMING becomes a dead scan's mark; SCANNING, CLAIMING (untouched), none and "
+          "garbage stay; bank 2's controller locked in every case",
+          [m[1:] for m in marks] == [(hex(SCAN_MARK), 1), (hex(SCAN_MARK), 1), (hex(CLAIM_MARK), 1), ("0x0", 1),
+                                     ("0xa5a5a5a5", 1)], marks)
+    # a fresh install, a card with no BBEXTRA.BIN, a bank that is not the mod's: as before
+    fresh(bank=b"")
+    r1, t1 = poll(), word(TRIES_N)
+    reboot()
+    r2 = poll()
+    check("a fresh install still writes and restarts ONCE; the next boot is paired and writes nothing",
+          r1 and t1 == 1 and not r2 and not flash.erased and state() & 3 == PAIRED and word(TRIES_N) == 0, (r1, t1, r2))
+    fresh(bank=b"", file=None)
+    r = poll()
+    check("no BBEXTRA.BIN: nothing written, not paired, the effects off (stock behaviour)",
+          not r and not flash.erased and not flash.claims and state() & 3 == UNPAIRED and verdict() == FILE_NONE
+          and ask("b2_live") == 0, hex(state()))
+    fresh(bank=bytes((i * 29 + 3) & 0xFF for i in range(4096)))
+    r = poll()
+    check("a bank that is not the mod's: left alone, B2_FOREIGN", not r and not flash.erased and not flash.claims
+          and state() & FOREIGN, hex(state()))
+
+# pair bits 3 (two scans disagreed: a settled "not paired"), the file this image's, the try count garbage: rewrite + restart
+if WRITES:
+    for bank, nm in ((payload, "the good payload"), (bytes(oldp), "an older payload")):
+        fresh(bank=bank, chk=3, mark=0, tries=(0xA5A5A5A5, 0xA5A5A5A5), claim=True)
+        r = poll()
+        check(f"pair bits 3 (the scans disagreed), {nm} in bank 2, its file on the card, a garbage try count: the loader "
+              "takes it as settled 'not paired' - erases, rewrites, count 1, restarts",
+              r and flash.erased == PSECT and bank2() == payload and word(TRIES_N) == 1 and not flash.bad
+              and state() & LOOKED, (r, flash.erased, word(TRIES_N), hex(state()), flash.bad[:2]))
+# b2_program: only on a settled "not paired" (pair bits 2 or 3)
+got = []
+for chk in (0, PAIRED, UNPAIRED, 3):
+    fresh(bank=b"", chk=chk)
+    r = ask("b2_program")
+    got.append((chk, r, flash.erased == PSECT, card.opens))
+check("b2_program refuses 'no verdict yet' (0) and PAIRED - nothing opened, nothing erased - and writes on UNPAIRED or 3",
+      got == [(0, 0, False, 0), (1, 0, False, 0), (2, 1, True, 1), (3, 1, True, 1)], got)
+# b2_present: no read of bank 2 while the loader has the controller unlocked
+fresh(bank=payload, chk=UNPAIRED | LOOKED)
+flash.locked = False
+sync()
+reads.clear()
+r_unl, n_unl = ask("b2_present"), len(reads)
+flash.locked = True
+sync()
+r_l = ask("b2_present")
+check("b2_present answers 0 and reads nothing while bank 2's controller is unlocked (the loader writing); locked: 1",
+      r_unl == 0 and n_unl == 0 and r_l == 1, (r_unl, n_unl, r_l))
+
+
+# ---------------------------------------------------------------- Tools: why bank 2 is off (2.5)
+# The reason rides after the card's free space in the bar's LEFT label; the load label keeps 2.5's text ("!" + load).
+# In one label, the longest ("!?2S999/999%+99") ran 33 px into the version's letters (fwrig render, 2.5 fix round).
+SPACE_TXT = "12.3 GB"
+
+
+def tools_text(status=0, avg=0, peak=0, late=0, space=SPACE_TXT):
+    uc.mem_write(M + 20, struct.pack("<H", 0))
+    uc.mem_write(M + 28, struct.pack("<HH", avg, peak))
+    uc.mem_write(M + 33, bytes([status, late]))
+    uc.mem_write(0x24063000, space.encode() + b"\0")
+    tools_labels.clear()
+    e.call("cpu_tools", 0x24062174, 0x24063000)
+    d = dict(tools_labels)
+    return d.get(0x24062174, None), d.get(0x24062174 - 0xA0, None)
+
+
+def load_str(status, avg, peak, late):
+    if status == 1:
+        return f"{(avg + 5) // 10}/{(peak + 5) // 10}%" + (f"+{late}" if late else "")
+    return "--%" if status == 2 else ""
+
+
+import random
+rng = random.Random(26)
+loads = [(1, 9990, 9990, 99), (1, 0, 0, 0), (2, 0, 0, 0), (0, 0, 0, 0), (1, 4, 5, 1), (1, 994, 995, 9)] + [
+    (rng.choice((0, 1, 1, 2)), rng.randrange(9991), rng.randrange(9991), rng.choice((0, 0, rng.randrange(100)))) for _ in range(40)]
+bad_paired = []
+for i, ld in enumerate(loads):
+    fresh(bank=payload, chk=PAIRED | LOOKED | ((i & 3) << 4) | (FOREIGN if i & 4 else 0), mark=(0, SCAN_MARK)[i & 1],
+          tries=(KEY, i % 3))
+    t = tools_text(*ld)
+    if t != (SPACE_TXT, load_str(*ld)):
+        bad_paired.append((ld, t))
+check(f"PAIRED: both Tools labels are exactly the old texts for {len(loads)} loads (edges and random), whatever the "
+      "file verdict, marks, flags or count - so the same pixels", not bad_paired, bad_paired[:3])
+fresh(magic=0)
+check("...and before the meter is up: the free space as stock sets it, the load label empty, as before",
+      tools_text(1, 500, 500, 0) == (SPACE_TXT, ""), tools_text(1, 500, 500, 0))
+cases = []
+SNECC, DBECC = 1 << 25, 1 << 26
+for what, kw, sr, want in (
+        ("dead scan's mark", dict(mark=SCAN_MARK), 0, "S"), ("naming mark", dict(mark=NAME_MARK), 0, "N"),
+        ("claiming mark", dict(mark=CLAIM_MARK), 0, "C"), ("foreign", dict(chk=UNPAIRED | FOREIGN, mark=0), 0, "F"),
+        ("uncorrectable ECC latched", dict(mark=0), DBECC | SNECC, "E"), ("corrected ECC latched", dict(mark=0), SNECC, "e"),
+        ("no header", dict(bank=b"", mark=0), 0, "h"), ("another id (a header there: the verdict says the rest)", dict(bank=bytes(oldp) if WRITES else payload, mark=0), 0, "-"),
+        ("none of those", dict(mark=0), 0, "-")):
+    for v in range(4):
+        kw2 = dict(dict(bank=payload, chk=UNPAIRED), **kw)
+        kw2["chk"] = kw2["chk"] | (v << 4) | (LOOKED if v else 0)
+        fresh(tries=(KEY, v % 3), **kw2)
+        flash.sr = sr
+        sync()
+        for ld in loads[:6]:
+            t = tools_text(*ld)
+            exp = (SPACE_TXT + ".+-?"[v] + str(v % 3) + want, "!" + load_str(*ld))
+            if t != exp:
+                cases.append((what, v, ld, t, exp))
+check("NOT PAIRED: the load label '!' + the load as before; the free-space label + the file verdict (. + - ?), the try "
+      "count, the reason (S N C F E e h -)", not cases, cases[:3])
+for what, tr, want in (("another payload's count", (KEY ^ 1, 2), "0"), ("backup SRAM garbage", (0xA5A5A5A5, 0xA5A5A5A5), "0"),
+                       ("count 2", (KEY, 2), "2")):
+    fresh(bank=b"", chk=UNPAIRED, tries=tr, mark=0)
+    t = tools_text()
+    check(f"...the try count digit: {what} reads {want}", t == (SPACE_TXT + "." + want + "h", "!"), t)
+fresh(bank=b"", chk=UNPAIRED, mark=0)
+flash.locked = False
+sync()
+reads.clear()
+t = tools_text()
+n_unl = len(reads)
+flash.locked = True
+sync()
+check("...'h' only while bank 2's controller is locked: unlocked (the loader erasing or writing) reads '-' and bank 2's "
+      "flash is not read at all", t == (SPACE_TXT + ".0-", "!") and n_unl == 0, (t, n_unl))
+fresh(bank=b"", chk=UNPAIRED | (3 << 4) | LOOKED, tries=(KEY, 2), mark=SCAN_MARK)
+t = tools_text(1, 9990, 9990, 99, space="1234567890AB")
+check("...the longest: the free space cut to its first 8 characters + 3, 11 characters and the 0 in cpu_tools' 16-byte "
+      "buffer; the load label '!999/999%+99' as 2.5", t == ("12345678?2S", "!999/999%+99"), t)
+for sp, want in (("117GB", "117GB?2S"), ("", "?2S")):
+    t = tools_text(space=sp)
+    check(f"...free space {sp!r}: the left label reads {want!r}", t == (want, "!"), t)
 
 check("SECTOR 7 (0x081E0000.., the factory calibration) came through every scenario above byte for byte: never erased, "
       "never written", bytes(uc.mem_read(CAL, CAL_SIZE)) == cal and not cal_hits, cal_hits[:4])
+
+# ---------------------------------------------------------------- the race in the booted firmware (fwrig)
+# The whole image booted, the three tasks as fwrig runs them. The screen task asks b2_live() with no verdict yet (any
+# caller can be the first; measured on 2.5, its outline / line / glyph hooks make no b2_live call before the verdict)
+# and is stopped inside the pairing scan, at its first cache
+# invalidate; the disk task's file step runs the loader right there; then the scan finishes. A unit the loader wrote
+# before (claim in sector 6, try count 1) with its file on the card.
+if WRITES:
+    import fwrig
+    from unicorn.arm_const import UC_ARM_REG_SP as _SP
+    sim = fwrig.Sim(fwrig.IMAGE, files={"BBEXTRA.BIN": payload})
+    fe, fu = sim.e, sim.uc
+    fu.mem_write(B2 + CLAIM_AT, struct.pack("<8I", CLAIM, ~CLAIM & 0xFFFFFFFF, 1, 0, 0, 0, 0, 0))
+    fu.mem_write(MARK, struct.pack("<3I", 0, KEY, 1))
+    fu.mem_write(CARD_FOUND, b"\x01")
+    fe.meter_up()                                       # b2chk 0: no verdict, the loader has not looked
+    hits = []
+    fu.hook_add(UC_HOOK_MEM_WRITE, lambda _uc, _a, addr, _s, value, _u: hits.append((hex(addr), hex(value & 0xFFFFFFFF)))
+                if addr == KEYR2 or value & (SER | PG) else None, begin=KEYR2, end=CR2 + 3)
+    fu.hook_add(UC_HOOK_CODE, lambda *_: hits.append("b2_program"), begin=fe.sym["b2_program"] & ~1,
+                end=fe.sym["b2_program"] & ~1)
+    stop = {"armed": True, "at": None}
+
+
+    def in_scan(_uc, _a, _addr, _s, _v, _u):
+        if stop["armed"]:
+            stop["armed"], stop["at"] = False, (fu.mem_read(B2CHK, 1)[0], word_f(MARK))
+            fu.emu_stop()
+
+
+    def word_f(a):
+        return struct.unpack("<I", fu.mem_read(a, 4))[0]
+
+
+    hk = fu.hook_add(UC_HOOK_MEM_WRITE, in_scan, begin=0xE000EF5C, end=0xE000EF5F)   # DCIMVAC: the scan's loop
+    fu.context_restore(sim.tasks["gui"]["ctx"])
+    fu.reg_write(_SP, (fu.reg_read(_SP) - 0x400) & ~7)
+    fu.reg_write(UC_ARM_REG_LR, fwrig.RET | 1)
+    fu.emu_start(fe.sym["b2_live"] | 1, fwrig.RET, count=400_000_000)
+    mid = fu.context_save()
+    fu.hook_del(hk)
+    at_scan_chk, at_scan_mark = stop["at"]
+    ok1, _ = sim.call(fe.sym["b2_load_poll"], on="disk")
+    during = (list(hits), fu.mem_read(B2CHK, 1)[0], word_f(TRIES_N))
+    fu.context_restore(mid)
+    fu.emu_start(fu.reg_read(UC_ARM_REG_PC) | 1, fwrig.RET, count=400_000_000)
+    live = fu.reg_read(UC_ARM_REG_R0)
+    ok2, _ = sim.call(fe.sym["b2_load_poll"], on="disk")
+    after = (list(hits), fu.mem_read(B2CHK, 1)[0], word_f(TRIES_N))
+    ok3 = all(sim.step() for _ in range(3))
+    _, live2 = sim.call(fe.sym["b2_live"], on="audio")
+    check("FIRMWARE (fwrig) - the loader's poll run in the middle of the screen task's pairing scan: no unlock, no erase, "
+          "no b2_program, B2_LOOKED down, the count 1; the scan then pairs; the next poll looks, writes nothing, the "
+          "count 0; and the effects are live after", at_scan_chk & SCANNING and at_scan_mark == SCAN_MARK and ok1
+          and during == ([], at_scan_chk, 1) and live == 1 and ok2 and after[0] == [] and after[1] & LOOKED
+          and after[1] & 3 == PAIRED and after[2] == 0 and ok3 and live2 == 1
+          and bytes(fu.mem_read(B2, len(payload))) == payload, (hex(at_scan_chk), hex(at_scan_mark), during, live,
+                                                                 after, ok3, live2, sim.b.crashes[:2]))
+
 
 print(f"\n{'writes enabled' if WRITES else 'read-only build'}: {fails} failed")
 sys.exit(1 if fails else 0)

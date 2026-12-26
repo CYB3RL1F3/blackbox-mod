@@ -13,7 +13,8 @@ the render is the Mac build's (host, src/osc_dsp.c) for the same note, and its p
 Hold per Launch Mode - Trigger fades out over 20 ms and ends at 60 s, launch 0 (not set yet) too, Gate / Toggle end by
 stock's Release and a Gate note held past 60 s still sounds, Trigger -> Gate after the release still ends at 60 s,
 Gate -> Trigger past 60 s ends 20 ms later; a corrupt Decay (30) is 60 s, never Hold; a note in Sustain at level 0
-ends; a held Gate + Hold note ends when stock takes the pad away (its pad reset, the pad leaving Sample mode) and plays
+ends under Trigger and, held (Gate), is parked (2.6: as stock's sample voice) and sounds again when Sustain rises;
+a held Gate + Hold note ends when stock takes the pad away (its pad reset, the pad leaving Sample mode) and plays
 on to its release when the pad goes Oscillator -> Sample under it; Oscillator over Wavetable when a store has both (no
 table taken); a slot's engine follows its note (kind change -> a new note; a mode change under a sounding note keeps
 its engine); the CPU guard (a heavy 4-note chord at C6-C7: every block's bank-2 instructions under the budget, the
@@ -447,7 +448,8 @@ for k in range(42):
 check("Decay 0.1 s: the note ends at its Decay and stock frees it (4,800 samples = 37.5 blocks)",
       st[35] == 1 and st[41] == 0, st[30:])
 
-# Sustain 0: an envelope that has decayed to silence in Sustain
+# Sustain 0: an envelope that has decayed to silence in Sustain. Under Trigger nothing holds the note: it ends there
+# (as before 2.6), and stock frees it
 fresh_pad(1, A=0.0, D=0.1, S=0.0, R=0.1)
 settings(OSC=1, DECAY=HOLD)
 v = start(60)
@@ -458,9 +460,28 @@ for k in range(120):
     if e.r32(PAD + 0x6C) == 0:
         freed = k
         break
-check(f"Sustain 0 (D 0.1 s): once the envelope sits in Sustain (voice + 0x2c = 3) at level 0 (voice + 0x44 / 0x48) "
-      f"the note ends and stock frees it (after block {freed}, not after 60 s)",
+check(f"Sustain 0 (D 0.1 s, Trigger): once the envelope sits in Sustain (voice + 0x2c = 3) at level 0 (voice + 0x44 / "
+      f"0x48) the note ends and stock frees it (after block {freed}, not after 60 s)",
       freed is not None and freed < 60 and (3, 0.0, 0.0) in stages and stages[-1][0] >= 3, (freed, stages[-6:]))
+# held (Gate; Toggle the same) it is parked as stock's sample voice is (2.6, wt_voice.c park; test_wtlive.py has the rest)
+fresh_pad(2, A=0.0, D=0.1, S=0.0, R=0.1)
+settings(OSC=1, DECAY=HOLD)
+v = start(60)
+stages, freed, quiet = [], None, []
+for k in range(120):
+    stages.append((e.r8(v + 0x2C), round(rf(v + 0x44), 4), round(rf(v + 0x48), 4)))
+    if k == 100:
+        uc.mem_write(PAD + 0x384, struct.pack("<f", 0.5))          # Sustain raised: stock's stage 3 reads it live
+    o = block()
+    if e.r32(PAD + 0x6C) == 0:
+        freed = k
+        break
+    quiet.append(float(np.max(np.abs(o[v][0]))) if v in o else -1.0)
+check(f"Sustain 0 (D 0.1 s, Gate, held): once the envelope sits in Sustain (voice + 0x2c = 3) at level 0 (voice + 0x44 "
+      f"/ 0x48) the note is parked as stock's sample voice is: its voice kept (freed: {freed}), its reader writing silence "
+      f"({sum(1 for q in quiet[:100] if q == 0.0)} blocks); Sustain 0.5 at block 100: it sounds again (peak "
+      f"{max(quiet[101:]):.3f})", freed is None and (3, 0.0, 0.0) in stages and quiet[90:100] == [0.0] * 10
+      and max(quiet[101:]) > 0.1, (freed, stages[-6:], quiet[95:105]))
 fresh_pad(2, A=0.0, D=0.1, S=0.5, R=0.1)
 settings(OSC=1, DECAY=HOLD)
 v = start(60)

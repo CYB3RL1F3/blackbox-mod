@@ -39,12 +39,18 @@ typedef int (*setting_fn)(const void *store, int param);
 #define PRISM_KEY 0x5052534du
 #define MASTER_BYTES (0x56800u + 0x3e110u) /* master.c PRISM_BYTES + EXTRA_BYTES */
 
-uint8_t *j3_block_b2(void)
+uint8_t *master_block_b2(void)
 {
     if (!(RCC_AHB4ENR & BKPRAMEN))
         return 0;
     uint32_t m = PRISM_MEM;
-    if (m < 0xc0000000u || m >= 0xc4000000u - MASTER_BYTES || (m ^ PRISM_KEY) != PRISM_CHECK)
+    return m < 0xc0000000u || m >= 0xc4000000u - MASTER_BYTES || (m ^ PRISM_KEY) != PRISM_CHECK ? 0 : (uint8_t *)m;
+}
+
+uint8_t *j3_block_b2(void)
+{
+    uint8_t *m = master_block_b2();
+    if (!m)
         return 0;
     uint32_t a = *(const volatile uint32_t *)(m + J3_PTR_OFFSET);
     return a >= 0xc0000000u && a <= 0xc4000000u - J3_BYTES ? (uint8_t *)a : 0;
@@ -104,6 +110,7 @@ static __attribute__((noinline)) int osc_points(const uint8_t *store, int layer,
                                                    plays a Saw: osc.h) */
         info->pos = -1;
         info->layers = 0;
+        info->lkey = 0;
         uint32_t s = 0x811c9dc5u; /* FNV-1a over what a picture of it depends on */
         const uint32_t in[6] = {OSC_SIG_TAG, p.shape, p.width, p.sync, p.fm, p.fm_ratio};
         for (int i = 0; i < 6; i++)
@@ -135,6 +142,7 @@ int pad_shape_points(const uint8_t *store, int layer, int16_t *pts, int n, struc
         info->name = wt_wave_names[t + 1];
         info->pos = pm;
         info->layers = WT_FRAMES;
+        info->lkey = (uint32_t)t + 1u;
         uint32_t s = 0x811c9dc5u; /* FNV-1a over what a picture of SHAPE_NOW depends on */
         const uint32_t in[3] = {(uint32_t)t + 1u, (uint32_t)pm, tab != 0};
         for (int i = 0; i < 3; i++)

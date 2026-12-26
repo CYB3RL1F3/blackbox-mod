@@ -79,20 +79,26 @@ void clip_block(struct clip_state *s, int type, float amount, float shape, float
         float *in = s->in[c], *d = s->cut[c];
         float gi = g0, dc_in = s->dc_in[c], dc_out = s->dc_out[c];
         uint32_t p = s->pos;
+        /* 2.5: the history is read from registers, not from the rings (i1..i5 = the last five pushed samples, m1..m5
+           the last five cuts half way between, o1..o3 the last three cuts on a sample): the same values, the same
+           operations in the same order. The rings are still written as before, every entry, so they hold exactly
+           what they did (a block without r leaves the right channel's rings to the next one). */
+        float i1 = in[(p - 1) & 7], i2 = in[(p - 2) & 7], i3 = in[(p - 3) & 7], i4 = in[(p - 4) & 7], i5 = in[(p - 5) & 7];
+        float m1 = d[(2 * p - 2) & 15], m2 = d[(2 * p - 4) & 15], m3 = d[(2 * p - 6) & 15], m4 = d[(2 * p - 8) & 15],
+              m5 = d[(2 * p - 10) & 15];
+        float o1 = d[(2 * p - 1) & 15], o2 = d[(2 * p - 3) & 15], o3 = d[(2 * p - 5) & 15];
         for (int i = 0; i < n; i++, p++) {
             gi += dg;
-            in[p & 7] = x[i] * gi;
-#define IN(k) in[(p - (k)) & 7]
-#define D(k)  d[(2 * p - (k)) & 15]
+            float i0 = in[p & 7] = x[i] * gi;
             /* 96 kHz: the point half way between in[-3] and in[-2], then in[-2] itself */
-            float mid = (3.0f * (IN(0) + IN(5)) - 25.0f * (IN(1) + IN(4)) + 150.0f * (IN(2) + IN(3))) * (1.0f / 256.0f);
-            D(0) = cut(mid, h);
-            d[(2 * p + 1) & 15] = cut(IN(2), h);
+            float mid = (3.0f * (i0 + i5) - 25.0f * (i1 + i4) + 150.0f * (i2 + i3)) * (1.0f / 256.0f);
+            float m0 = d[(2 * p) & 15] = cut(mid, h), o0 = d[(2 * p + 1) & 15] = cut(i2, h);
             /* back to 48 kHz, centred on in[-5] */
-            float off = 0.5f * D(5) + (3.0f * (D(0) + D(10)) - 25.0f * (D(2) + D(8)) + 150.0f * (D(4) + D(6))) * (1.0f / 512.0f);
-            float out = IN(5) + off;
-#undef IN
-#undef D
+            float off = 0.5f * o3 + (3.0f * (m0 + m5) - 25.0f * (m1 + m4) + 150.0f * (m2 + m3)) * (1.0f / 512.0f);
+            float out = i5 + off;
+            i5 = i4, i4 = i3, i3 = i2, i2 = i1, i1 = i0;
+            m5 = m4, m4 = m3, m3 = m2, m2 = m1, m1 = m0;
+            o3 = o2, o2 = o1, o1 = o0;
             if (type == CLIP_DIODE) {                        /* about 5 Hz */
                 dc_out = out - dc_in + 0.99935f * dc_out;
                 dc_in = out;

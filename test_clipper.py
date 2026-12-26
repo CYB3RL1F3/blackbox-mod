@@ -20,7 +20,8 @@ from emu import Emu
 e = Emu("out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin", "out/cave.elf")
 e.uc.mem_map(0x38800000, 0x1000)
 e.uc.mem_map(0x58024000, 0x1000)
-e.uc.mem_map(0xC0000000, 0x90000)
+e.uc.mem_map(0xC0000000, 0xA0000)          # master.c's whole block (0x94910) and, after it, the J3 block (j3.c)
+e.w32(0xC0000000 + 0x56800 + 0x3E104, 0xC0095000)   # j3_alloc: the J3 block's address in master's block (J3_PTR_OFFSET); owner-approved harness fix, 26 Dec
 APP = 0x24020088
 STORE, ARR = APP + 0x8C90, 0x24070000
 OBJ, VT, BUFS, L, R, NEXT, NEXTVT = 0x24060000, 0x24061000, 0x24050000, 0x24064000, 0x24066000, 0x24062000, 0x24063000

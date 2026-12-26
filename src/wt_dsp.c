@@ -673,10 +673,24 @@ static int level_for(float cycles)
     return WT_LEVELS - 1;
 }
 
+/* The phase's fraction between two of a level's samples, 24 bits of it, 0 .. 1 - 2^-24. On the unit one fixed-point
+   conversion (24 fraction bits) gives it: the same value as converting the 24-bit integer and scaling it by 2^-24, both
+   exact (a 24-bit integer is a float as it is, and 2^-24 only moves its exponent), so not a bit of the sound changes */
+static inline float frac24(uint32_t u)
+{
+#if defined(__arm__)
+    float x;
+    __asm__("vmov %0, %1\n\tvcvt.f32.u32 %0, %0, #24" : "=t"(x) : "r"(u));
+    return x;
+#else
+    return (float)u * (1.0f / 16777216.0f);
+#endif
+}
+
 static inline float rd(const int16_t *f0, uint32_t ph, int bits, float fr)
 {
     uint32_t mask = (1u << bits) - 1u, i = ph >> (32 - bits), j = (i + 1u) & mask;
-    float x = (float)((ph << bits) >> 8) * (1.0f / 16777216.0f);
+    float x = frac24((ph << bits) >> 8);
     const int16_t *f1 = f0 + WT_FRAME_LEN;
     float a = f0[i] + (f0[j] - f0[i]) * x, b = f1[i] + (f1[j] - f1[i]) * x;
     return a + (b - a) * fr;
@@ -723,12 +737,18 @@ struct wt_blk {
    shift, mask and offset). Each is the same float operations in the same order as the loop before it had: the
    oscillators summed side by side from 0, then scaled; the centre and the upper side kept as separately rounded
    products (WT_ROUNDED), as they were where each was used on both sides of an out_r branch, so the outputs are bit for
-   bit the ones of before (test_wtrender.py). MONO: both sides into out_l. */
+   bit the ones of before (test_wtrender.py). MONO: both sides into out_l.
+   DIR (Sweep on, the stereo loops): the way pos moves this block, +1 up or -1 down (0: the frame worked out every sample,
+   as before). The frame and its fraction are then worked out again only when pos leaves the frame it was found in:
+   inside it (0 <= pos <= 7, so the clamp leaves it), (int)pos is that frame and pos - frame is the fraction the
+   general sum gives, the very same float subtraction; pos only ever moves one way in a block, so one bound tells.
+   RAMP: the note's first 96 samples' fade-in is checked every sample (0: the caller has none of them in this call). */
 static inline __attribute__((always_inline)) void wt_loop(const int SET, const int K, const int FIXED, const int SAME,
-                                                          const int MONO, struct wt_blk *b, const int16_t *table,
-                                                          float *out_l, float *out_r, int m)
+                                                          const int MONO, const int DIR, const int RAMP,
+                                                          struct wt_blk *b, const int16_t *table, float *out_l,
+                                                          float *out_r, int m)
 {
-    uint32_t t = b->t, p[7], inc[7];
+    uint32_t t = b->t, t0 = t, p[7], inc[7];
     int bits[7], off[7];
     float pos = b->pos, dpos = b->dpos, amp = b->amp, da = b->da, gc = b->gc, gs = b->gs;
     WT_UNROLL for (int o = 0; o < 2 * K + 1; o++) {
@@ -747,18 +767,34 @@ static inline __attribute__((always_inline)) void wt_loop(const int SET, const i
         frx = q - fi;
         fbx = table + fi * WT_FRAME_LEN;
     }
+    float lo = __builtin_inff(), hi = -__builtin_inff(), ffi = 0;  /* DIR: the frame pos is in (none yet) */
     for (int i = 0; i < m; i++, t++) {
         float fr = frx, e = amp;
         const int16_t *fb = fbx;
         if (!FIXED) {
-            float q = pos < 0 ? 0 : pos > WT_FRAMES - 1 ? (float)(WT_FRAMES - 1) : pos;
-            int fi = (int)q;
-            if (fi > WT_FRAMES - 2)
-                fi = WT_FRAMES - 2;
-            fr = q - fi;
-            fb = table + fi * WT_FRAME_LEN;
+            if (DIR && (DIR > 0 ? pos < hi : pos >= lo)) {
+                fr = pos - ffi;                       /* still in the frame of before: q = pos, fi its frame */
+            } else {
+                float q = pos < 0 ? 0 : pos > WT_FRAMES - 1 ? (float)(WT_FRAMES - 1) : pos;
+                int fi = (int)q;
+                if (fi > WT_FRAMES - 2)
+                    fi = WT_FRAMES - 2;
+                fr = q - fi;
+                fb = table + fi * WT_FRAME_LEN;
+                if (DIR) {
+                    fbx = fb;
+                    ffi = (float)fi;
+                    if (q == pos) {                   /* inside the table: [fi, fi + 1), the last frame [6, 7] */
+                        lo = ffi;
+                        hi = fi < WT_FRAMES - 2 ? ffi + 1.0f : 7.0000005f;   /* (the float after 7) */
+                    } else {                          /* clamped (a parked Sweep): worked out every sample */
+                        lo = __builtin_inff();
+                        hi = -__builtin_inff();
+                    }
+                }
+            }
         }
-        if (t < 96u)
+        if (RAMP && t < 96u)
             e *= t * (1.0f / 96.0f);
         float c = rd(fb + off[0], p[0], bits[0], fr) * gc, lo = 0, hi = 0;
         if (K == 1) {
@@ -794,24 +830,49 @@ static inline __attribute__((always_inline)) void wt_loop(const int SET, const i
         if (!FIXED)
             pos += dpos;
     }
-    b->t = t;
+    b->t = RAMP ? t : t0 + (uint32_t)m;
     b->pos = pos;
+    b->amp = amp;
     WT_UNROLL for (int o = 0; o < 2 * K + 1; o++)
         b->ph[o] = p[o];
 }
 
-/* wt_render_set's stereo loops for K: Sweep 0 and every oscillator on one level, one level, or neither */
+/* wt_render_set's stereo loops for K: Sweep 0 and every oscillator on one level, one level, or neither; Sweep up or
+   down. A note's first 96 samples (its fade-in) go through a loop that checks it first, so the loops after it have no
+   fade-in to check: the general loop for oscillators on different levels, else the very loop that follows them, with
+   the check (each gives what the general loop gives: Sweep 0: pos never moves, the frame worked out each sample is the
+   one worked out once; one level: each oscillator's shift, mask and offset are the same; test_wtrender.py). */
 #define WT_SET_LOOPS(K)                                                                                          \
     static inline __attribute__((always_inline)) void wt_set##K(struct wt_blk *b, const int16_t *table,          \
                                                                 float *out_l, float *out_r, int m, int fixed,    \
                                                                 int same)                                        \
     {                                                                                                            \
+        if (b->t < 96u) {                                                                                        \
+            int r = (int)(96u - b->t) < m ? (int)(96u - b->t) : m;                                               \
+            if (fixed && (same || !K))                                                                           \
+                wt_loop(1, K, 1, 1, 0, 0, 1, b, table, out_l, out_r, r);                                         \
+            else if ((same || !K) && b->dpos > 0.0f)                                                             \
+                wt_loop(1, K, 0, 1, 0, 1, 1, b, table, out_l, out_r, r);                                         \
+            else if (same || !K)                                                                                 \
+                wt_loop(1, K, 0, 1, 0, -1, 1, b, table, out_l, out_r, r);                                        \
+            else                                                                                                 \
+                wt_loop(1, K, 0, 0, 0, 0, 1, b, table, out_l, out_r, r);                                         \
+            out_l += r;                                                                                          \
+            out_r += r;                                                                                          \
+            m -= r;                                                                                              \
+        }                                                                                                        \
+        if (m <= 0)                                                                                              \
+            return;                                                                                              \
         if (fixed && (same || !K))                                                                               \
-            wt_loop(1, K, 1, 1, 0, b, table, out_l, out_r, m);                                                   \
+            wt_loop(1, K, 1, 1, 0, 0, 0, b, table, out_l, out_r, m);                                             \
+        else if ((same || !K) && b->dpos > 0.0f)                                                                 \
+            wt_loop(1, K, 0, 1, 0, 1, 0, b, table, out_l, out_r, m);                                             \
         else if (same || !K)                                                                                     \
-            wt_loop(1, K, 0, 1, 0, b, table, out_l, out_r, m);                                                   \
+            wt_loop(1, K, 0, 1, 0, -1, 0, b, table, out_l, out_r, m);                                            \
+        else if (b->dpos > 0.0f)                                                                                 \
+            wt_loop(1, K, 0, 0, 0, 1, 0, b, table, out_l, out_r, m);                                             \
         else                                                                                                     \
-            wt_loop(1, K, 0, 0, 0, b, table, out_l, out_r, m);                                                   \
+            wt_loop(1, K, 0, 0, 0, -1, 0, b, table, out_l, out_r, m);                                            \
     }
 WT_SET_LOOPS(0)
 WT_SET_LOOPS(1)
@@ -823,10 +884,11 @@ WT_SET_LOOPS(3)
    (both in out_l for mono), each at gs; gc and gs keep the level (the centre and the k sides of a channel:
    gc^2 + k gs^2 = 1). The outermost pair is Unison 3's two, phases phase[1] / phase[2]; the inner ones are inner[0..1]
    (below) and inner[2..3] (above). Stereo (the unit's only kind: wt_voice.c gives both channels) takes a loop made for
-   its shape; mono the general one. */
+   its shape; mono the general one. XF (wt_render_xf, a sounding note's live change): 1 the level ramps from where it
+   is to 0 across the block, 2 from 0 to where it ends; 0 (every other caller) as ever, the same code. */
 static inline __attribute__((always_inline)) int render(const int SET, struct wt_voice *v, const int16_t *table,
                                                         float *out_l, float *out_r, int n, float cycles,
-                                                        unsigned detune_cents)
+                                                        unsigned detune_cents, const int XF)
 {
     uint32_t left = v->t < v->dur ? v->dur - v->t : 0;
     int m = left < (uint32_t)n ? (int)left : n;
@@ -878,6 +940,10 @@ static inline __attribute__((always_inline)) int render(const int SET, struct wt
         }
     }
     float a0 = level_at(v, v->t), a1 = level_at(v, v->t + (uint32_t)m);
+    if (XF == 1)
+        a1 = 0;
+    else if (XF == 2)
+        a0 = 0;
     b.da = (a1 - a0) / m;
     b.amp = a0 * (1.0f / 32768.0f);
     b.da *= 1.0f / 32768.0f;
@@ -886,22 +952,22 @@ static inline __attribute__((always_inline)) int render(const int SET, struct wt
     b.dpos = v->dpos;
     if (!out_r) {
         if (k == 0)
-            wt_loop(SET, 0, 0, 0, 1, &b, table, out_l, out_r, m);
+            wt_loop(SET, 0, 0, 0, 1, 0, 1, &b, table, out_l, out_r, m);
         else if (k == 1)
-            wt_loop(SET, 1, 0, 0, 1, &b, table, out_l, out_r, m);
+            wt_loop(SET, 1, 0, 0, 1, 0, 1, &b, table, out_l, out_r, m);
         else if (k == 2)
-            wt_loop(SET, 2, 0, 0, 1, &b, table, out_l, out_r, m);
+            wt_loop(SET, 2, 0, 0, 1, 0, 1, &b, table, out_l, out_r, m);
         else
-            wt_loop(SET, 3, 0, 0, 1, &b, table, out_l, out_r, m);
+            wt_loop(SET, 3, 0, 0, 1, 0, 1, &b, table, out_l, out_r, m);
     } else if (!SET) {
         if (k == 0)
-            wt_loop(0, 0, 0, 0, 0, &b, table, out_l, out_r, m);
+            wt_loop(0, 0, 0, 0, 0, 0, 1, &b, table, out_l, out_r, m);
         else if (k == 1)
-            wt_loop(0, 1, 0, 0, 0, &b, table, out_l, out_r, m);
+            wt_loop(0, 1, 0, 0, 0, 0, 1, &b, table, out_l, out_r, m);
         else if (k == 2)
-            wt_loop(0, 2, 0, 0, 0, &b, table, out_l, out_r, m);
+            wt_loop(0, 2, 0, 0, 0, 0, 1, &b, table, out_l, out_r, m);
         else
-            wt_loop(0, 3, 0, 0, 0, &b, table, out_l, out_r, m);
+            wt_loop(0, 3, 0, 0, 0, 0, 1, &b, table, out_l, out_r, m);
     } else {
         int fixed = b.dpos == 0.0f, same = 1;
         for (int o = 1; o < 2 * k + 1; o++)
@@ -933,7 +999,7 @@ static inline __attribute__((always_inline)) int render(const int SET, struct wt
 int wt_render(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
               unsigned detune_cents)
 {
-    return render(0, v, table, out_l, out_r, n, cycles, detune_cents);
+    return render(0, v, table, out_l, out_r, n, cycles, detune_cents, 0);
 }
 
 int wt_render_set(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
@@ -944,5 +1010,13 @@ int wt_render_set(struct wt_voice *v, const int16_t *table, float *out_l, float 
             out_l[i] = 0.0f;
         return wt_render(v, table, out_l, out_r, n, cycles, detune_cents);
     }
-    return render(1, v, table, out_l, out_r, n, cycles, detune_cents);
+    return render(1, v, table, out_l, out_r, n, cycles, detune_cents, 0);
+}
+
+int wt_render_xf(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
+                 unsigned detune_cents, int in)
+{
+    if (!out_r)                                       /* (the unit's notes are stereo; mono: no ramp) */
+        return wt_render(v, table, out_l, out_r, n, cycles, detune_cents);
+    return render(0, v, table, out_l, out_r, n, cycles, detune_cents, in ? 2 : 1);
 }

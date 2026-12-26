@@ -29,6 +29,7 @@
 #include "j3.h"
 #include "padshape.h"
 #include "wt_voice.h"
+#include "liverec.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*lookup_fn)(void *pool, uint32_t pad_id, int note, int vel, void **out);
@@ -102,15 +103,29 @@ int wt_find_b2(void *pool, uint32_t pad_id, int note, int vel, void **out)
 void ccv_frame(void);   /* ccvis.c: the pad view's knobs follow the MIDI controllers */
 void fxs_frame(void);   /* fxsend.c: the FX grid's "...", the MOD page they open, a CC moving a send */
 void fx34_frame(void);  /* fx34.c: the FX grid's FX 3 / FX 4 page, rows 3 / 4's settings */
+void sqp_frame(uint8_t *j); /* seqpage.c: the MOD page's Seq / Glide rows (j: the J3 block, as below) */
+void padcol_frame(void); /* padcol_draw.c: a coloured pad's playing shade on the Mixer and the FX grid */
+void mon_frame(uint8_t *j); /* monitor.c: the title bar's CPU / RAM readout */
 
+/* The J3 block is looked up once, first: backup SRAM's clock and write access are on from the boot hook (master.c
+   master_alloc -> od.c bkp_enable) and nothing turns them off, so j3()'s switches never act here, and the block's
+   address is written at boot only (j3.c j3_alloc): the frame's callees get the same block they looked up themselves.
+   LIVE REC: lr_frame returns at once while there is no pool (LREC not used since the start), so it is asked only once
+   there is one; liverec_ui.c's per-frame work runs from sqp_frame (lrui_marks), its lrui_frame has nothing to do. */
 void wt_poll_b2(void)
 {
+    uint8_t *j = j3();
+    if (j && ((const struct lr_state *)(j + J3_LREC))->pool)
+        lr_frame();     /* liverec_eng.c: the LIVE REC lanes' life, before anything reads them this frame */
     fxs_frame();
     fx34_frame();       /* after fxs_frame: it wraps the grid's vtable fxs_frame put in (its notify / message slots
                            first, then fxsend.c's) */
-    uint8_t *j = j3();
+    sqp_frame(j);       /* after fxs_frame: a MOD page it opened gets its SEQ rows in the same frame; LREC's Source
+                           row, Take row and knob labels with them (liverec_ui.c) */
+    padcol_frame();
     if (j)
         wt_gui_step(j + J3_WT);
+    mon_frame(j);
     ccv_frame();
 }
 
@@ -118,6 +133,7 @@ void wt_poll_b2(void)
    step waits a pass or two for that - and the step runs as it would have */
 void file_cmd_b2(void *mgr)
 {
+    lr_fileop((const uint8_t *)mgr);   /* liverec_eng.c: a project load next cancels a take and frees the lanes */
     uint8_t *j = j3();
     if (!j || !wt_fileop(j + J3_WT, (uint8_t *)mgr))
         fw_file_step(mgr);
@@ -128,4 +144,5 @@ void padview_draw_b2(uint8_t *view, const uint8_t *dc)
 {
     fw_draw_kids(view, dc);
     wts_header_draw(view, dc);
+    lrui_padview_draw(view, dc);   /* liverec_ui.c: an LREC knob's label state */
 }

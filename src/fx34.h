@@ -13,6 +13,11 @@
 #include <stdint.h>
 
 #define FX34_MAXN  256               /* the longest block processed (the engine's are 128 frames) */
+/* 2.5: the two effects' buses (L and R each, 4 KB) in DTCM, the core's zero-wait RAM, below eqx.h's block: taken from
+   the top of stock's DTCM pool, whose end patches/master.py lowers to FX34_POOL_END (it holds 0xea30 after boot) */
+#define FX34_BUS      0x2001C800u
+#define FX34_BUS_BYTES (2u * 2u * FX34_MAXN * 4u)
+#define FX34_POOL_END 0x1C800u
 #define FL_LINE    1024              /* the flanger's delay line, per channel (a power of two): the longest delay is 15 ms =
                                         720 samples (+ 2 for the interpolation); 2,048 would only cost 8 KB of SDRAM more */
 #define FL_RATES   70                /* rate steps: 0.02 * 500^(i / 69) Hz; step 30 = 0.30 Hz */
@@ -47,6 +52,14 @@ void flanger_run(struct flange_state *s, const struct flange_knobs *k, float *l,
 /* From silence: the state as at boot (the flanger's line cleared) */
 void crusher_reset(struct crush_state *s);
 void flanger_reset(struct flange_state *s);
+
+/* The eight knobs as MIDI targets, X(id, lo, hi): a cell's mod slot (CC, its 0..1 copy, as the Delay's and the Reverb's
+   sums read it) moves the knob the effect plays (fx34.c) to clamp(setting + (hi - lo) x sum(amount / 1000 x CC),
+   lo, hi), rounded (half away from 0); on the 0..1000 knobs that is the Delay's / Reverb's sum exactly. For ccvis.c's
+   FX cell table: X(id, lo, hi) -> {id, 0, SUM_WHOLE, (hi) - (lo), lo, hi}. */
+#define FX34_MOD_TARGETS(X) \
+    X(0x166, 1, 16) X(0x167, 0, 1000) X(0x168, 0, 1000) X(0x169, -24000, 12000) \
+    X(0x16a, 0, FL_RATES - 1) X(0x16b, 0, 1000) X(0x16c, -950, 950) X(0x16d, 0, FL_DELAYS - 1)
 
 /* the knob lists' names (flanger.c) */
 extern const char *const fl_rate_names[FL_RATES];

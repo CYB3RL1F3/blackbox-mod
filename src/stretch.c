@@ -4,7 +4,8 @@
  * Setting: one list per pad (P_STRETCH: Stock, Smooth, Keyframe, Cyclic), on the Clip pad's POS page under Sync, in
  * the pad's own store so it saves with the preset. Stock = 0, so old presets play as they did.
  * The engine side reads it through stretch_tick (one pad per block, from insert_tick) into the SDRAM area, and
- * clip_read (filter.c) asks stretch_read first: -1 = stock's reader (or the machine modes) as before.
+ * clip_read (filter.c) asks stretch_read first (stretch_thunk.S: bank 2's str_read_b2 with bank 2 live, else -1):
+ * -1 = stock's reader (or the machine modes) as before.
  * Memory: STR_BYTES of SDRAM from the firmware's permanent allocator, taken once at boot in master_alloc, apart from
  * the master block so a failed allocation only turns the models off. Its address sits in the master block.
  */
@@ -26,6 +27,7 @@ typedef uint32_t (*perm_alloc_fn)(uint32_t bytes, int one);
 
 #define P_STRETCH  0x14c          /* clean id (unregistered by stock, no stock compare): test_param_ids.py checks it */
 #define STR_BYTES  ((sizeof(struct str_bank) + 0xfffu) & ~0xfffu)
+_Static_assert(STR_BYTES == 0x58000u, "the slice Directions (stretch.h dl) fit the area as it was allocated");
 _Static_assert(2 * ON_CHUNK <= STR_SCRATCH_ALL, "the attack scan reads L and R chunks into the scratch");
 
 uint8_t *master_block(void);      /* master.c */
@@ -177,18 +179,4 @@ int mk_spawn(uint8_t *pad, void *layer, int delay, int idx, int pos, int slot, i
     return r;
 }
 
-/* clip_read (filter.c), before anything else: 1 = read through a model, -1 = not ours */
-int stretch_read(float rate, uint8_t *pad, int32_t pos, int n, int *used, float *frac, void *out, void **result)
-{
-    if (!b2_live())
-        return -1;
-    struct str_bank *b = bank();
-    if (!b)
-        return -1;
-    uint32_t id = *(const uint32_t *)(pad + 0x18);       /* col | row << 8 */
-    unsigned q = ((id >> 8) & 3) * 4 + (id & 3);
-    int model = b->model[q];
-    if (model == STR_STOCK)
-        return -1;
-    return str_clip((uint8_t *)b, pad, model, rate, pos, n, used, frac, out, result);
-}
+/* stretch_read (clip_read's first question): stretch_thunk.S, to str_read_b2 with bank 2 live, else -1 */

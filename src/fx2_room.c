@@ -6,8 +6,11 @@
  */
 #include "fx2.h"
 #include "hicut.h"
+#include "clip.h"
+#include "padshape.h"
 #include "hicut_coef.inc"
 #include "live.h"
+#include "fxedit.h"
 
 #pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")   /* bank 2: built for speed (3.3.y: -5.9 % instructions measured) */
 
@@ -47,6 +50,18 @@ static inline __attribute__((always_inline)) float allpass(float *buf, unsigned 
     return y - g * w;
 }
 
+/*
+ * 2.6: Size glides. Each line is a ring of its 4096 floats written at one shared position (S->line_pos[0]) and read
+ * len samples behind it: the same samples a ring of len floats gives, so while Size holds the output is the same, bit
+ * for bit. Turning Size used to change each line's length at once (and wrap its position): a crackle on every detent.
+ * Now a line whose length changed glides its read point there (fxedit.h room_len: where it read at the end of the last
+ * block), a quarter of the way a block, at least 1/64 of a sample a sample and at most 1/8 (a tape-like bend, as stock's
+ * delay Time), read between samples meanwhile (room_glide: only while one moves). No J3 block: the length at once.
+ */
+static void room_glide(float *const *line, float *const *lap, const float *g, const float *d_from, const float *d_step,
+                       float *state, const float *in, float *outl, float *outr, int n, const struct room_params *rp,
+                       float lpc);
+
 void room(float *state, const float *in, float *outl, float *outr, int n, const struct room_params *rp)
 {
     float *er = BUF(state, 6);
@@ -66,53 +81,80 @@ void room(float *state, const float *in, float *outl, float *outr, int n, const 
         len[k] = l < 64.0f ? 64u : l > 4000.0f ? 4000u : (unsigned)l;     /* each line has 4096 floats */
         g[k] = exp2_fast(-3.0f * 3.321928f * (float)(len[k] + line_ap_len[k]) / (rt60 * FS));
     }
+    struct fxedit *fe = fxedit_b2();
+    int moving = 0;
+    if (fe)
+        for (int k = 0; k < 8; k++)
+            moving |= fe->room_len[k] != (float)len[k];
+    if (moving) {                                       /* a line not where its length says: glide it there */
+        moving = 0;
+        float d_from[8], d_step[8];
+        for (int k = 0; k < 8; k++) {
+            float d = fe->room_len[k], to = (float)len[k];
+            if (!(d >= 64.0f && d <= 4000.0f))
+                d = to;                                 /* (re)started: at its length */
+            float diff = to - d, step = diff * 0.25f, lo = (float)n * (1.0f / 64.0f), hi = (float)n * 0.125f;
+            float a = step < 0.0f ? -step : step, ad = diff < 0.0f ? -diff : diff;
+            if (a < lo)
+                a = ad < lo ? ad : lo;
+            if (a > hi)
+                a = hi;
+            step = diff < 0.0f ? -a : a;
+            d_from[k] = d;
+            d_step[k] = step / (float)n;
+            fe->room_len[k] = ad - a < 1e-3f ? to : d + step;
+            moving |= diff != 0.0f;
+        }
+        if (moving) {
+            room_glide(line, lap, g, d_from, d_step, state, in, outl, outr, n, rp, lpc);
+            return;
+        }
+    }
     float depth = rp->mod, er_lvl = rp->early, side = rp->width;
 
-    unsigned ep = S->er_pos, ip[4], lpos[8], apos[8];
+    unsigned ep = S->er_pos & (ER_LEN - 1), ip[4], w = S->line_pos[0] & 4095u, rp_[8], apos[8];
     float lp[8];
     uint32_t lfo[4] = {S->lfo[0], S->lfo[1], S->lfo[2], S->lfo[3]};
-    for (int k = 0; k < 4; k++)
-        ip[k] = S->in_ap_pos[k];
+    for (int k = 0; k < 4; k++)                         /* (each position inside its line, whatever the state held) */
+        ip[k] = S->in_ap_pos[k] < in_ap_len[k] ? S->in_ap_pos[k] : 0u;
     for (int k = 0; k < 8; k++) {
-        lpos[k] = S->line_pos[k];
-        if (lpos[k] >= len[k])
-            lpos[k] = 0;                     /* Size turned down: wrap into the shorter line */
-        apos[k] = S->line_ap_pos[k];
+        rp_[k] = (w - len[k]) & 4095u;                  /* where the sample len back is */
+        apos[k] = S->line_ap_pos[k] < line_ap_len[k] ? S->line_ap_pos[k] : 0u;
         lp[k] = S->lp[k];
     }
     for (int i = 0; i < n; i++) {
         float x = in[i];
         er[ep] = x;
         float el = 0.0f, erv = 0.0f;
-        for (int t = 0; t < ER_TAPS; t++) {
+        _Pragma("GCC unroll 8") for (int t = 0; t < ER_TAPS; t++) {
             el += er_gain[t] * er[(ep - er_tap_l[t]) & (ER_LEN - 1)];
             erv += er_gain[t] * er[(ep - er_tap_r[t]) & (ER_LEN - 1)];
         }
         ep = (ep + 1) & (ER_LEN - 1);
 
         float d = 0.5f * (el + erv);
-        for (int k = 0; k < 4; k++)
+        __asm__("" : "+t"(d));
+        _Pragma("GCC unroll 8") for (int k = 0; k < 4; k++)
             d = allpass(in_ap[k], &ip[k], in_ap_len[k], k < 2 ? 0.75f : 0.625f, d);
 
         float o[8], rd[8];
-        for (int k = 0; k < 8; k++)
-            rd[k] = line[k][lpos[k]];
-        for (int m = 0; m < 4; m++) {        /* modulated reads: delay = len - depth - wobble, interpolated */
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++)
+            rd[k] = line[k][rp_[k]];
+        _Pragma("GCC unroll 8") for (int m = 0; m < 4; m++) {        /* modulated reads: delay = len - depth - wobble, interpolated */
             int k = mod_line[m];
             lfo[m] += lfo_inc[m];
             float off = depth * (1.0f + tri(lfo[m]));
             int io = (int)off;
             float fr = off - (float)io;
-            unsigned a = lpos[k] + (unsigned)io, ln = len[k];
-            a = a >= ln ? a - ln : a;
-            unsigned b = a + 1 >= ln ? 0 : a + 1;
+            unsigned a = (rp_[k] + (unsigned)io) & 4095u, b = (a + 1) & 4095u;
             rd[k] = line[k][a] + fr * (line[k][b] - line[k][a]);
         }
-        for (int k = 0; k < 8; k++) {
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
             float v = rd[k];
             v = allpass(lap[k], &apos[k], line_ap_len[k], 0.5f, v);
             lp[k] += lpc * (v - lp[k]);
             o[k] = lp[k] * g[k];
+            __asm__("" : "+t"(o[k]));      /* rounded here, as the rolled loop's store */
         }
         /* fast Hadamard 8x8, scaled 1/sqrt(8) */
         float a0 = o[0] + o[1], a1 = o[0] - o[1], a2 = o[2] + o[3], a3 = o[2] - o[3];
@@ -122,15 +164,110 @@ void room(float *state, const float *in, float *outl, float *outr, int n, const 
         const float sc = 0.35355339f;
         float h[8] = {(b0 + b4) * sc, (b1 + b5) * sc, (b2 + b6) * sc, (b3 + b7) * sc,
                       (b0 - b4) * sc, (b1 - b5) * sc, (b2 - b6) * sc, (b3 - b7) * sc};
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++)
+            __asm__("" : "+t"(h[k]));
         float sl = 0.0f, sr = 0.0f;
-        for (int k = 0; k < 8; k++) {
-            line[k][lpos[k]] = d + h[k];
-            lpos[k] = lpos[k] + 1 >= len[k] ? 0 : lpos[k] + 1;
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
+            line[k][w] = d + h[k];
+            rp_[k] = (rp_[k] + 1) & 4095u;
             sl += out_sign_l[k] * o[k];
             sr += out_sign_r[k] * o[k];
         }
+        w = (w + 1) & 4095u;
         float mid = 0.5f * (sl + sr), sd = 0.5f * (sl - sr) * side;
         /* 1.78 = +5 dB: the 3.1.o report, Room sat about 5 dB under the Plate at the same send */
+        outl[i] = 1.78f * (er_lvl * el + 0.3f * (mid + sd));
+        outr[i] = 1.78f * (er_lvl * erv + 0.3f * (mid - sd));
+    }
+    S->er_pos = ep;
+    _Pragma("GCC unroll 8") for (int k = 0; k < 4; k++)
+        S->in_ap_pos[k] = (uint16_t)ip[k];
+    _Pragma("GCC unroll 8") for (int m = 0; m < 4; m++)
+        S->lfo[m] = lfo[m];
+    S->line_pos[0] = (uint16_t)w;
+    _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
+        S->line_ap_pos[k] = (uint8_t)apos[k];
+        S->lp[k] = lp[k];
+    }
+}
+
+/* the sample d back (d >= 1, fractional) in a line's ring, w its write position */
+static inline __attribute__((always_inline)) float ring_at(const float *ln, unsigned w, float d)
+{
+    unsigned di = (unsigned)d;
+    float fr = d - (float)di, x0 = ln[(w - di) & 4095u], x1 = ln[(w - di - 1u) & 4095u];
+    return x0 + fr * (x1 - x0);
+}
+
+/* Room's block while a line's read point glides: as room()'s loop, every line read between samples at d_from[k] +
+   i x d_step[k] (the modulated four that much less their wobble) */
+static void room_glide(float *const *line, float *const *lap, const float *g, const float *d_from, const float *d_step,
+                       float *state, const float *in, float *outl, float *outr, int n, const struct room_params *rp,
+                       float lpc)
+{
+    float *er = BUF(state, 6);
+    float *in_ap[4] = {BUF(state, 0), BUF(state, 1), BUF(state, 2), BUF(state, 3)};
+    float depth = rp->mod, er_lvl = rp->early, side = rp->width;
+    unsigned ep = S->er_pos & (ER_LEN - 1), ip[4], w = S->line_pos[0] & 4095u, apos[8];
+    float lp[8], dcur[8];
+    uint32_t lfo[4] = {S->lfo[0], S->lfo[1], S->lfo[2], S->lfo[3]};
+    for (int k = 0; k < 4; k++)
+        ip[k] = S->in_ap_pos[k] < in_ap_len[k] ? S->in_ap_pos[k] : 0u;
+    for (int k = 0; k < 8; k++) {
+        apos[k] = S->line_ap_pos[k] < line_ap_len[k] ? S->line_ap_pos[k] : 0u;
+        lp[k] = S->lp[k];
+        dcur[k] = d_from[k];
+    }
+    for (int i = 0; i < n; i++) {
+        float x = in[i];
+        er[ep] = x;
+        float el = 0.0f, erv = 0.0f;
+        _Pragma("GCC unroll 8") for (int t = 0; t < ER_TAPS; t++) {
+            el += er_gain[t] * er[(ep - er_tap_l[t]) & (ER_LEN - 1)];
+            erv += er_gain[t] * er[(ep - er_tap_r[t]) & (ER_LEN - 1)];
+        }
+        ep = (ep + 1) & (ER_LEN - 1);
+
+        float d = 0.5f * (el + erv);
+        __asm__("" : "+t"(d));             /* rounded here, as in the rolled loop (room()'s barriers) */
+        _Pragma("GCC unroll 8") for (int k = 0; k < 4; k++)
+            d = allpass(in_ap[k], &ip[k], in_ap_len[k], k < 2 ? 0.75f : 0.625f, d);
+
+        float o[8], rd[8];
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
+            dcur[k] += d_step[k];
+            rd[k] = ring_at(line[k], w, dcur[k]);
+        }
+        _Pragma("GCC unroll 8") for (int m = 0; m < 4; m++) {
+            int k = mod_line[m];
+            lfo[m] += lfo_inc[m];
+            float off = depth * (1.0f + tri(lfo[m]));
+            rd[k] = ring_at(line[k], w, dcur[k] - off);
+        }
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
+            float v = rd[k];
+            v = allpass(lap[k], &apos[k], line_ap_len[k], 0.5f, v);
+            lp[k] += lpc * (v - lp[k]);
+            o[k] = lp[k] * g[k];
+            __asm__("" : "+t"(o[k]));      /* rounded here, as the rolled loop's store */
+        }
+        float a0 = o[0] + o[1], a1 = o[0] - o[1], a2 = o[2] + o[3], a3 = o[2] - o[3];
+        float a4 = o[4] + o[5], a5 = o[4] - o[5], a6 = o[6] + o[7], a7 = o[6] - o[7];
+        float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+        float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+        const float sc = 0.35355339f;
+        float h[8] = {(b0 + b4) * sc, (b1 + b5) * sc, (b2 + b6) * sc, (b3 + b7) * sc,
+                      (b0 - b4) * sc, (b1 - b5) * sc, (b2 - b6) * sc, (b3 - b7) * sc};
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++)
+            __asm__("" : "+t"(h[k]));
+        float sl = 0.0f, sr = 0.0f;
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) {
+            line[k][w] = d + h[k];
+            sl += out_sign_l[k] * o[k];
+            sr += out_sign_r[k] * o[k];
+        }
+        w = (w + 1) & 4095u;
+        float mid = 0.5f * (sl + sr), sd = 0.5f * (sl - sr) * side;
         outl[i] = 1.78f * (er_lvl * el + 0.3f * (mid + sd));
         outr[i] = 1.78f * (er_lvl * erv + 0.3f * (mid - sd));
     }
@@ -139,8 +276,8 @@ void room(float *state, const float *in, float *outl, float *outr, int n, const 
         S->in_ap_pos[k] = (uint16_t)ip[k];
     for (int m = 0; m < 4; m++)
         S->lfo[m] = lfo[m];
+    S->line_pos[0] = (uint16_t)w;
     for (int k = 0; k < 8; k++) {
-        S->line_pos[k] = (uint16_t)lpos[k];
         S->line_ap_pos[k] = (uint8_t)apos[k];
         S->lp[k] = lp[k];
     }
@@ -161,11 +298,16 @@ void room(float *state, const float *in, float *outl, float *outr, int n, const 
  *
  * Without bank 2 it is still in the store and registered (a "---" number, chopmode.c), so a project keeps its value, but
  * it is on no page and nothing runs it: the reverb is the previous BIN's.
- * Where it shows: the cell's store gets it last, after FX OUT's three (fx2_defaults_last), so stock's list fill
- * (FUN_080a50fc, every store entry in order) puts it in the 8th slot of the Plate page, bottom right, which was empty
- * (Type, Decay, Predelay, Damping | Level, Low Cut, Output). Room's page is full with its own four (the knob screen shows
- * 8 slots, FUN_080a87b6), so it is also the 4th knob of the RVB OUT page (fxout_list), bottom right: Level, Low Cut,
- * Output, Hi Cut, for either Type.
+ * Where it shows: in ONE place for every Type, the 4th knob of the RVB OUT page (fxout_list), bottom right: Level,
+ * Low Cut, Output, Hi Cut. The cell's store has it after FX OUT's three (fxout_defaults); munchi_list takes it off the
+ * effect's own page (it was the Plate page's 8th slot until the delay got it too: one place, as Low Cut).
+ *
+ * THE DELAY has the same High Cut (the same setting id in its own store, so it saves with the preset under
+ * "fxouthicut" like the reverb's), the 4th knob of the DLY OUT page, at its return's 48 kHz (hicut_coef48): on the
+ * delay's return bus as stock is about to mix it into its output (fx34.c fx34_mix_b2, tag 1: rename_thunk.S's
+ * dispatcher, bank 2 live), after FX OUT's Level and Low Cut (munchi.cpp), so every delay Type is covered. Off: not a
+ * sample touched (bit for bit as before). Its state: 4 floats + the tag in master.c's SDRAM block (HICUT_DLY_OFFSET);
+ * no block (the boot hook did not run): nothing runs.
  *
  * No clicks: a new cut-off keeps the filter's state and slides the coefficients across one block (a straight line
  * between two stable biquads stays stable: the (a1, a2) stability triangle is convex); switching it on starts the
@@ -174,7 +316,7 @@ void room(float *state, const float *in, float *outl, float *outr, int n, const 
  * fxout.c's state ends there) and 0x38800af4 (R + tag, 12 bytes: live.h's ends there, FX2_OBJ is at 0x38800b00).
  * fx2_core has switched backup SRAM on before it calls here. The tag says the state is ours and which entry it was
  * left at; anything else (a cold start, a reflash) is Off, and the state is cleared when the filter starts.
- * CPU: ~11 instructions a sample a channel when on (~160 samples a block), 0 when Off.
+ * CPU: ~11 instructions a sample a channel when on (~160 samples a block; the delay's ~256), 0 when Off.
  * Calls out: stock's settings lookup, list registrar and plate core, at fixed addresses; nothing in the cave (test_bank2.py).
  */
 #define FN(addr) ((addr) | 1u)
@@ -194,10 +336,12 @@ typedef void (*register_list_fn)(void *table, int param, const char *label, cons
 #define STORE_COUNT   0xa
 
 #define HC_L   ((volatile float *)0x38800a98u)          /* L z1, z2 */
-#define HC_R   ((volatile float *)0x38800af4u)          /* R z1, z2 */
-#define HC_TAG (*(volatile uint32_t *)0x38800afcu)      /* HC_MAGIC | the entry the state was left at */
+#define HC_R   ((volatile float *)0x38800af4u)          /* R z1, z2, then the tag word at 0x38800afc: HC_MAGIC | the entry
+                                                           the state was left at */
 #define HC_MAGIC 0x48430000u                            /* "HC" */
 _Static_assert(LIVE_STATE + sizeof(struct live_state) <= 0x38800af4u, "live.h's state runs into the High Cut's");
+_Static_assert(0x56800u + 0x2d000u + sizeof(struct clip_state) <= HICUT_DLY_OFFSET && HICUT_DLY_OFFSET + 20u <= 0x56800u + 0x2d100u,
+               "the delay's High Cut state is in the clipper area's unused tail (comp.c CLIP_OFFSET, 0x100 bytes)");
 
 /* chopmode_b2.c chop_rows_register (bank 2 present, while the app is built): the registry is one table for every cell */
 void hicut_register(void *table)
@@ -225,11 +369,14 @@ static int sane(float z)
     return z > -1e9f && z < 1e9f;                       /* false for a NaN too */
 }
 
-/* One block of the core's stereo out at 29.8 kHz, in place. Audio task. */
-static void hicut(const uint8_t *store, float *l, float *r, int n)
+/* One block of an effect's stereo wet, in place, with the coefficients at its rate (k0); zl / zr: L z1, z2 / R z1, z2,
+   the tag word after zr's. Audio task. */
+static void hicut(const uint8_t *store, float *l, float *r, int n, const float (*k0)[5], volatile float *zl,
+                  volatile float *zr)
 {
     int c = entry(store);
-    uint32_t tag = HC_TAG;
+    volatile uint32_t *hc_tag = (volatile uint32_t *)(zr + 2);
+    uint32_t tag = *hc_tag;
     int p = (tag & 0xffff0000u) == HC_MAGIC && (tag & 0xffffu) < HICUT_OFF ? (int)(tag & 0xffffu) : HICUT_OFF;
     if (c == HICUT_OFF && p == HICUT_OFF)
         return;                                         /* Off: not a single sample touched */
@@ -237,10 +384,10 @@ static void hicut(const uint8_t *store, float *l, float *r, int n)
         return;
     if (!r)
         r = l;
-    float lz1 = HC_L[0], lz2 = HC_L[1], rz1 = HC_R[0], rz2 = HC_R[1];
+    float lz1 = zl[0], lz2 = zl[1], rz1 = zr[0], rz2 = zr[1];
     if (p == HICUT_OFF || !(sane(lz1) && sane(lz2) && sane(rz1) && sane(rz2)))
         lz1 = lz2 = rz1 = rz2 = 0.0f;                   /* starting: from rest */
-    const float *k = hicut_coef[p == HICUT_OFF ? c : p];
+    const float *k = k0[p == HICUT_OFF ? c : p];
     float b0 = k[0], b1 = k[1], b2 = k[2], a1 = k[3], a2 = k[4];
     if (p == c) {                                       /* steady */
         for (int i = 0; i < n; i++) {
@@ -257,7 +404,7 @@ static void hicut(const uint8_t *store, float *l, float *r, int n)
             }
         }
     } else {                                            /* a change: slide the coefficients, fade the filter in / out */
-        const float *t = hicut_coef[c == HICUT_OFF ? p : c];
+        const float *t = k0[c == HICUT_OFF ? p : c];
         float s = 1.0f / (float)n;
         float d0 = (t[0] - b0) * s, d1 = (t[1] - b1) * s, d2 = (t[2] - b2) * s, e1 = (t[3] - a1) * s, e2 = (t[4] - a2) * s;
         float w = p == HICUT_OFF ? 0.0f : 1.0f, dw = ((c == HICUT_OFF ? 0.0f : 1.0f) - w) * s;
@@ -276,24 +423,104 @@ static void hicut(const uint8_t *store, float *l, float *r, int n)
             }
         }
     }
-    HC_L[0] = lz1;
-    HC_L[1] = lz2;
-    HC_R[0] = rz1;
-    HC_R[1] = rz2;
-    HC_TAG = HC_MAGIC | (uint32_t)c;
+    zl[0] = lz1;
+    zl[1] = lz2;
+    zr[0] = rz1;
+    zr[1] = rz2;
+    *hc_tag = HC_MAGIC | (uint32_t)c;
 }
 
-/* hicut_thunk.S rv_core, bank 2 live: the core fx2_core picked (S->alg, set there just before), then the High Cut */
-void rv_core_b2(float *state, const float *in, float *outl, float *outr, int n)
+/* hicut.h: the delay's return bus (stock's {cap, len, l, r, silent, stereo}), as fx34.c fx34_mix_b2 sees it */
+void hicut_ret(void *bus)
 {
-    const uint8_t *store = 0;
-    uint8_t *obj = FX2_OBJ;
-    if (obj) {
-        unsigned row = (*(uint32_t *)(obj + OBJ_ID) >> 8) & 0xff;
-        if (row < 5)
-            store = (const uint8_t *)(APP_FX + row * 0x18u);
+    const struct {
+        uint32_t cap, len;
+        float *l, *r;
+        uint8_t silent, stereo;
+    } *b = bus;
+    uint8_t *m = master_block_b2();
+    if (!m || !b)
+        return;
+    int n = (int)(b->len ? b->len : b->cap);
+    if (n <= 0 || n > 4096 || b->silent)
+        return;
+    volatile float *z = (volatile float *)(m + HICUT_DLY_OFFSET);
+    hicut((const uint8_t *)APP_FX, b->l, b->stereo ? b->r : 0, n, hicut_coef48, z, z + 2);   /* row 0: the delay */
+}
+
+/* hicut.h: FX3's / FX4's wet (fx34.c), the delay's 48 kHz coefficients, the state in their own block. A tag of 0 (the
+   effect starting, fx34.c: state zeroed) starts the filter from rest at its entry at once (no fade-in from the dry wet) */
+void hicut_wet48(const void *store, float *l, float *r, int n, float *z)
+{
+    uint32_t *tag = (uint32_t *)(z + 4);
+    if (!*tag)
+        *tag = HC_MAGIC | (uint32_t)entry(store);
+    hicut((const uint8_t *)store, l, r, n, hicut_coef48, z, z + 2);
+}
+
+/*
+ * 2.6: a Type switch (Plate <-> Room) while the reverb sounds no longer cuts its tail to silence with a click, and no
+ * longer clears all 12 lines (208 KB) inside one audio block. fx2_core reads the Type through fx_type (fxtype_thunk.S):
+ * with bank 2 live it gets the Type the lines hold (rv_type), so it never clears them itself, and the switch happens here:
+ *   block 1    the old Type once more, faded out across the block;
+ *   blocks 2-3 the lines cleared, half a block each (112 KB, 96 KB: under the delay's 128 KB, which the unit takes in
+ *              a block), the wet silent;
+ *   then       the new Type starts, from empty lines as before (3 blocks, 8 ms, later).
+ * Without bank 2, fx2_core reads stock's lookup and switches as before.
+ */
+#define PARAM_TYPE 0x198
+#define STEP_TAG  0x52530000u                          /* "RS" */
+#define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
+
+static int rv_type(const void *store)
+{
+    if (!(RCC_AHB4ENR & (1u << 28)) || S->magic != MAGIC || S->alg >= ALGS)
+        return fw_setting(store, PARAM_TYPE);           /* not started: fx2_core starts it with the selected Type */
+    return (int)S->alg;
+}
+
+/* fxtype_thunk.S fx_type, bank 2 live: the Type a block plays. 0x198: the reverb's (above); 0x197: the delay's (fx34.c) */
+int dly_type_b2(const void *store, unsigned param);
+int fx_type_b2(const void *store, unsigned param)
+{
+    if (param == PARAM_TYPE)
+        return rv_type(store);
+    return dly_type_b2(store, param);
+}
+
+static void clear_bufs(float *state, int from, int to)
+{
+    for (int i = from; i < to; i++) {
+        float *b = BUF(state, i);                       /* 8 floats a pass, two at a store, as fx2.c clear() */
+        if (b)
+            for (float *e = b + bufs[i].len; b < e; b += 8)
+                __asm__ volatile("strd %1, %1, [%0]\n\tstrd %1, %1, [%0, #8]\n\t"
+                                 "strd %1, %1, [%0, #16]\n\tstrd %1, %1, [%0, #24]" ::"r"(b), "r"(0) : "memory");
     }
-    if (S->alg == ALG_ROOM && store) {                  /* fx2_core sets Room only with bank 2 live and a store */
+}
+
+/* fx2.c clear()'s small state: Room's positions, filters and modulation, from the start */
+static void rv_restart(void)
+{
+    S->er_pos = 0;
+    for (int k = 0; k < 4; k++)
+        S->in_ap_pos[k] = 0;
+    for (int k = 0; k < 8; k++) {
+        S->line_pos[k] = 0;
+        S->line_ap_pos[k] = 0;
+        S->lp[k] = 0.0f;
+    }
+    for (int k = 0; k < 4; k++)
+        S->lfo[k] = (uint32_t)k * 0x40000000u;
+    struct fxedit *fe = fxedit_b2();
+    if (fe)
+        for (int k = 0; k < 8; k++)
+            fe->room_len[k] = 0.0f;                     /* Room's lines start at their size */
+}
+
+static void rv_run(float *state, const float *in, float *outl, float *outr, int n, const uint8_t *store, unsigned alg)
+{
+    if (alg == ALG_ROOM && store) {                     /* Room only with bank 2 live and a store */
         float v_size = (float)fw_setting(store, P_SIZE) * 0.001f;
         struct room_params rp = {
             exp2_fast((v_size - 0.5f) * 2.0f),
@@ -305,5 +532,44 @@ void rv_core_b2(float *state, const float *in, float *outl, float *outr, int n)
     }
     else
         fw_plate_core(state, in, outl, outr, n);
-    hicut(store, outl, outr, n);
+}
+
+/* hicut_thunk.S rv_core, bank 2 live: the core for the Type the lines hold (S->alg, set by fx2_core), then the High
+   Cut; a switch as above */
+void rv_core_b2(float *state, const float *in, float *outl, float *outr, int n)
+{
+    const uint8_t *store = 0;
+    uint8_t *obj = FX2_OBJ;
+    if (obj) {
+        unsigned row = (*(uint32_t *)(obj + OBJ_ID) >> 8) & 0xff;
+        if (row < 5)
+            store = (const uint8_t *)(APP_FX + row * 0x18u);
+    }
+    unsigned alg = S->alg, want = store && fw_setting(store, PARAM_TYPE) == ALG_ROOM ? ALG_ROOM : ALG_PLATE;
+    uint32_t step = S->step;
+    step = (step & 0xffff0000u) == STEP_TAG ? step & 0xffffu : 0;
+    if (want == alg && !step)
+        rv_run(state, in, outl, outr, n, store, alg);
+    else if (!step) {                                   /* the old Type's last block, faded out */
+        rv_run(state, in, outl, outr, n, store, alg);
+        float g = 1.0f, dg = 1.0f / (float)(n > 0 ? n : 1);
+        for (int i = 0; i < n; i++) {
+            g -= dg;
+            outl[i] *= g;
+            outr[i] *= g;
+        }
+        S->step = STEP_TAG | 1u;
+    } else {                                            /* the lines cleared, the wet silent; then the new Type */
+        clear_bufs(state, step == 1 ? 0 : 9, step == 1 ? 9 : 12);
+        for (int i = 0; i < n; i++)
+            outl[i] = outr[i] = 0.0f;
+        if (step == 1)
+            S->step = STEP_TAG | 2u;
+        else {
+            rv_restart();
+            S->alg = want;
+            S->step = 0;
+        }
+    }
+    hicut(store, outl, outr, n, hicut_coef, HC_L, HC_R);
 }

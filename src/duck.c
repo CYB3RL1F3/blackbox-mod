@@ -60,19 +60,22 @@ struct duck_state {
     uint32_t last;                 /* engine sample clock at the previous tick */
     uint8_t trig;                  /* set by the voice-start thunk (offset 8, see duck_thunk.S) */
     uint8_t stage[SOURCES];
-    uint8_t spare;
+    uint8_t blk;                   /* offset 13: groove.c's per-block cache, set to BLK_NEW here at every block (2.5) */
     uint16_t trigs;                /* offset 14: a bit per pad (row * 4 + col), set by the voice-start thunk; lfo.c reads it */
     float value[SOURCES];
     float timer[SOURCES];          /* ms elapsed in the hold or release stage */
 };
 #define D ((volatile struct duck_state *)0x2405ff70u)
 #define MAGIC 0x4455434cu          /* "DUCL": bumped when the state layout or meaning changes */
+#define BLK_NEW 0x80u              /* groove.c: nothing read yet in this block (the Groove, the last conversion) */
 
 /* Replaces the call to the engine's control tick (FUN_08053164). */
 void lfo_tick(uint32_t now);
 void stretch_tick(void);         /* stretch.c: one pad's Stretch setting per block */
 void insert_tick(void);          /* insert.c: one pad's insert settings per block */
 void repeat_tick(uint8_t *engine, const uint32_t *bufs);   /* repeat.c: note repeat's due notes for the coming block */
+int b2_live(void);               /* cpu.c */
+void seqsrc_tick(const uint8_t *engine);   /* seqsrc.c (bank 2): the SEQ sources follow their sequences */
 
 #ifdef CPU_PROF
 void prof_ctl(uint32_t ours, uint32_t stock, unsigned starts);   /* prof.c */
@@ -107,6 +110,7 @@ int duck_block(uint8_t *engine, void *a, void *b)
 
     int trig = D->trig;
     D->trig = 0;
+    D->blk = BLK_NEW;                            /* before the engine's tick, where the sequencer runs */
     for (int i = 0; i < SOURCES; i++) {
         float v = D->value[i], timer = D->timer[i];
         int stage = trig ? ATTACK : D->stage[i];
@@ -140,6 +144,8 @@ int duck_block(uint8_t *engine, void *a, void *b)
         D->timer[i] = timer;
         *(float *)(engine + value_off[i]) = v;
     }
+    if (b2_live())
+        seqsrc_tick(engine);
     lfo_tick(now);
     insert_tick();
     stretch_tick();
@@ -159,8 +165,9 @@ int duck_block(uint8_t *engine, void *a, void *b)
  * KEY (3.1.W) is stock's own per-note source, code 0xe, "key" in the preset format: the engine attaches it on both
  * pad classes (FUN_0805623c: voice + 0x8c; FUN_08067018 case 0xe) but the menu never offered it. Its value is
  * (note - 60) / 60, set when the voice starts (FUN_08058548): 0 at middle C, 0.2 per octave, either side.
+ * SEQ (V2.3, seqsrc.c) is the last entry, here and in the delay / reverb list (patches/duck.py).
  */
-const char *const duck_source_names[16] = {
+const char *const duck_source_names[17] = {
     (const char *)0x080cea68, /* none */ (const char *)0x080cea94, /* VEL  */
     "KEY",
     (const char *)0x080ce644, /* LFO  */ "LFO2", "LFO3",       /* lfo.c */
@@ -169,9 +176,11 @@ const char *const duck_source_names[16] = {
     (const char *)0x080cea88, /* MPAN */ (const char *)0x080cea90, /* CC   */
     "ENV",                                       /* envmod.c: the pad's ADSR; ahead of the duck shapes (by request) */
     "EXP1", "EXP2", "PUMP", "LINR",
+    (const char *)0x080ecd28, /* SEQ: in stock's old table (patches/duck.py), seqsrc.c */
 };
-const uint16_t duck_source_codes[16] = {
+const uint16_t duck_source_codes[17] = {
     0, 0xd, 0xe, 4, 5, 6, 0x19, 0x1a, 0x1c, 0x1d, 0x8000,   /* stock, with key after velocity, lfo2 / lfo3 after the LFO */
     1,                                           /* env1 */
     0x12, 0x11, 0x10, 0xf,                       /* mod4, mod3, mod2, mod1 */
+    0x4000,                                      /* SEQ (V2.3): 0x4000 | glide << 5 | sequence, stepmod.h */
 };

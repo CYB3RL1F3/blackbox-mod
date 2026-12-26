@@ -8,6 +8,10 @@ random wow / hiss / dropout sequences line up sample for sample.
 Checked: the difference stays far below the signal (and below hearing) on his defaults, a hard Drive / Color patch,
 everything worn (Wobble, Noise, Worn, Low, Heavy, Widen), a knob turned during play; level at defaults;
 cost per frame.
+2.5 (the speed-up: each stage's state in locals, fewer passes over the buffer): every output bit and the whole instance
+after it pinned to CYBERBOX 2.4's (IDENTITY below: sha256 of each block's output, every Comp / Age / Speed / Widen value
+on two knob sets, random knobs moving, block sizes that split the 128-frame chunks, dropouts forced); its cost ceilings
+(the heaviest setting found, and the defaults) fail on 2.4's code.
 NOT run: master.c (tapescam(), the dispatch, the knob pages and INFO paging), the Prism <-> TapeScam switch on the unit
 (shared memory).
 """
@@ -163,6 +167,91 @@ h = e.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, _: cnt.__setitem__(0, cnt[0] + 
 block()
 e.uc.hook_del(h)
 print(f"     cost at the defaults: {cnt[0] / N:.0f} instructions per frame = {cnt[0] / N / 101.25:.1f} %")
+
+
+# ---- 2.5: identical output, lower cost
+import hashlib
+import itertools
+SZ = 0x4380                                          # sizeof(tapescam_instance_t): its layout is unchanged
+OFF_RATE, OFF_MINREST, OFF_REST = 0x358, 0x374, 0x378
+
+
+def mix(frames, seed):
+    t = np.arange(frames) / 48000.0
+    g = np.random.default_rng(seed)
+    x = 0.5 * np.sin(2 * np.pi * 55 * t) * np.exp(-(t % 0.25) * 9) + 0.1 * g.standard_normal(frames) + 0.08 * np.sin(2 * np.pi * 3000 * t)
+    return (1.6 * x).astype(np.float32), (1.6 * (0.9 * x + 0.05 * g.standard_normal(frames))).astype(np.float32)
+
+
+def hashes(settings_at, nblocks, n=128, seed=1, poke=None):
+    xl, xr = mix(nblocks * max(n, 1) + 1, seed)
+    e.uc.mem_write(MEM, b"\0" * SZ)
+    out = []
+    for b in range(nblocks):
+        e.uc.mem_write(L, xl[b * n:(b + 1) * n].tobytes())
+        e.uc.mem_write(R, xr[b * n:(b + 1) * n].tobytes())
+        e.uc.mem_write(PAR, fw_params(settings_at(b)))
+        if poke and b >= 1:
+            poke(b)
+        e.w32(STACK, n)
+        e.call("tapescam_block", MEM, PAR, L, R, n, count=20_000_000)
+        out.append(hashlib.sha256(bytes(e.uc.mem_read(L, 4 * n)) + bytes(e.uc.mem_read(R, 4 * n))).hexdigest()[:16])
+    out.append(hashlib.sha256(bytes(e.uc.mem_read(MEM, SZ))).hexdigest()[:16])
+    return out
+
+
+HARD = dict(drive=0.8, color=0.6, tone=0.3, wobble=0.7, noise=0.5, input=1.0, output=0.5)
+SOFT = dict(drive=0.3, color=0.1, tone=0.9, wobble=0.2, noise=0.05, input=0.4, output=0.8)
+H = []
+for ks, (comp, age, speed, widen) in itertools.product((HARD, SOFT), itertools.product(range(3), range(3), range(3), range(2))):
+    H += hashes(lambda b, p=dict(DEFAULTS, **ks, comp=comp, age=age, speed=speed, widen=widen): p, 2)
+g = np.random.default_rng(1234)
+for k in range(12):                                  # random knobs, moving from block 2; sizes that split his chunks
+    p0 = dict(DEFAULTS, **{m: float(g.random()) for m in ("input", "drive", "color", "wobble", "tone", "output")},
+              noise=float(g.random()) * 0.6, comp=int(g.integers(3)), age=int(g.integers(3)), speed=int(g.integers(3)),
+              widen=int(g.integers(2)))
+    steps = g.random((8, 7))
+    H += hashes(lambda b, p0=p0, steps=steps: p0 if b < 2 else dict(p0, **dict(zip(
+        ("input", "drive", "color", "wobble", "tone", "output", "noise"), map(float, steps[b % 8])))),
+        8, n=(129, 200, 37, 128)[k % 4], seed=100 + k)
+
+
+def force_dropouts(b):                               # a dropout every few ms (rate and rest poked into the instance)
+    e.uc.mem_write(MEM + OFF_RATE, struct.pack("<f", 3000.0))
+    e.uc.mem_write(MEM + OFF_MINREST, struct.pack("<f", 0.004))
+    if b == 1:
+        e.uc.mem_write(MEM + OFF_REST, struct.pack("<f", 0.0))
+
+
+for age, comp in itertools.product((1, 2), range(3)):
+    H += hashes(lambda b, p=dict(DEFAULTS, **HARD, comp=comp, age=age, speed=age): p, 12, seed=5, poke=force_dropouts)
+digest = hashlib.sha256("".join(H).encode()).hexdigest()[:16]
+IDENTITY = "e3a430e6d40a5f89"                   # CYBERBOX 2.4's tapescam.c on these blocks
+check(f"identical to 2.4, bit for bit: {len(H)} block outputs and instances, digest {digest}", digest == IDENTITY,
+      (digest, IDENTITY))
+
+
+def cost(p, n_warm=3):
+    xl, xr = mix(128 * 8, 2)
+    e.uc.mem_write(MEM, b"\0" * SZ)
+    e.uc.mem_write(PAR, fw_params(p))
+    c = [0]
+    for b in range(n_warm + 1):
+        e.uc.mem_write(L, xl[b * 128:(b + 1) * 128].tobytes())
+        e.uc.mem_write(R, xr[b * 128:(b + 1) * 128].tobytes())
+        if b == n_warm:
+            h = e.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, _: c.__setitem__(0, c[0] + 1))
+        e.w32(STACK, 128)
+        e.call("tapescam_block", MEM, PAR, L, R, 128, count=20_000_000)
+    e.uc.hook_del(h)
+    return c[0]
+
+
+heavy = cost(dict(DEFAULTS, **SOFT, comp=1, age=1, speed=1, widen=0))
+light = cost(DEFAULTS)
+check(f"cost, the heaviest setting found (Used, Std, Lite, Widen Off, every knob on): {heavy:,} instructions a 128-frame "
+      f"block (2.4: 180,351), under 160,000", heavy < 160_000, heavy)
+check(f"cost at the defaults: {light:,} instructions a block (2.4: 71,612), under 64,000", light < 64_000, light)
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

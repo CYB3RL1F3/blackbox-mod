@@ -102,11 +102,13 @@ struct surface
 #define GUI_HOLDER 0x280  /* theme.c: +0x38 / +0x39 = redraw / full redraw wanted */
 
 void touchload_install(uint8_t *gui); /* touchload.c: the sample browser's names answer a tap */
+void stepmod_frame(uint8_t *gui);     /* stepmod.c: MOD in the mode list, the MOD editor, its engine sync */
 
 /* theme.c's compose hook calls this before every frame. Nonzero = it loaded the shades (on a frame redrawn whole). */
 int padcol_clut_b2(uint8_t *gui)
 {
     touchload_install(gui);
+    stepmod_frame(gui);
     if (!gui || !gui[GUI_HOLDER + 0x38])
         return 0; /* only on a frame that draws everything anyway (a screen
                      shown, a theme change): never a redraw of our own, so
@@ -142,14 +144,21 @@ int padcol_clut_b2(uint8_t *gui)
 }
 
 /* ---- the grids ----
- * Pads (screen view vtable 0x080f0e50) and the Sequence Grid (0x080f0e90) both draw the shared pad cell (FUN_080a43b8,
- * also the Mixer's and two more views'), so every hook here first checks whose cell it is: cell + 0x2c = the parent
- * view. A Pads cell's pad: the stock ref at cell + 0x34 ({0x080eaf38, row << 4 | col}). A grid cell's sequence: the
- * same id with 0x100, layer 0. */
+ * Pads (screen view vtable 0x080f0e50), the Sequence Grid (0x080f0e90), the Mixer (0x080f0f10) and the FX grid (both
+ * pages; its vtable is stock's 0x080f0808 or fxsend.c's / fx34.c's copy, all with stock's tick 0x080ac3b5 in word 0)
+ * draw the shared pad cell (FUN_080a43b8, as do the layer grid and EXT, which stay stock's), so every hook here first
+ * checks whose cell it is: cell + 0x2c = the parent view. A Pads cell's pad: the stock ref at cell + 0x34 ({0x080eaf38,
+ * row << 4 | col}). A grid cell's sequence: the same id with 0x100, layer 0. A Mixer or FX grid cell's pad: where it
+ * sits (view + 0x3ac / + 0x34, + row x 0x680 + col x 0x1a0, rows 0..3: the FX grid's FX cells are its row 4), the same
+ * pad as the Pads cell at that row and column (ccvis.c, fx34.c). */
 #define APP ((uint8_t *)0x24020088u)
 #define REF_TAG 0x080eaf38u
 #define VT_PADS 0x080f0e50u
 #define VT_SEQGRID 0x080f0e90u
+#define VT_MIXER 0x080f0f10u
+#define FXGRID_TICK 0x080ac3b5u /* the FX grid's vtable word 0 */
+#define MX_CELLS 0x3acu
+#define FX_CELLS 0x34u
 #define CELL_PARENT 0x2c
 #define CELL_ID 0x38
 #define CELL_STATUS 0x190   /* playback: 0..1099 = playing (its progress), -100 idle, -200 / 1100 other states */
@@ -160,24 +169,55 @@ int padcol_clut_b2(uint8_t *gui)
 #define LABEL_COLOUR_B 0x11b
 #define LABEL_COLOUR_C 0x173
 
-static unsigned owner(const uint8_t *cell)
+/* A pad cell's three label colours: stock's 3, or the one that reads on its colour (padcol_label: 15 or 2). Any other
+   colour is not ours and stays (ccvis.c's cyan for a Mixer value a controller drives, put back after the draw). */
+static void labels(uint8_t *cell, int colour)
+{
+    static const uint16_t at[3] = {LABEL_COLOUR_A, LABEL_COLOUR_B, LABEL_COLOUR_C};
+    for (int i = 0; i < 3; i++)
+    {
+        uint8_t *l = cell + at[i];
+        if (*l == 3 || *l == 15 || *l == 2)
+            *l = (uint8_t)colour;
+    }
+}
+
+/* where a view's pad cells start: the Mixer's and the FX grid's; 0 for any other view */
+static uint32_t pad_cells(const uint8_t *view)
+{
+    const uint32_t *vt = *(const uint32_t *const *)view;
+    return (uint32_t)vt == VT_MIXER ? MX_CELLS : vt[0] == FXGRID_TICK ? FX_CELLS
+                                                                      : 0u;
+}
+
+/* 1 = a Pads cell, 2 = a Sequence Grid cell, 3 = a Mixer or FX grid pad cell, 0 = none of ours; *id = its row << 4 |
+   col */
+static unsigned owner(const uint8_t *cell, unsigned *id)
 {
     const uint8_t *p = *(uint8_t *const *)(cell + CELL_PARENT);
     if (!p)
         return 0;
     uint32_t vt = *(const uint32_t *)p;
-    return vt == VT_PADS ? 1u : vt == VT_SEQGRID ? 2u
-                                                 : 0u;
+    if (vt == VT_PADS || vt == VT_SEQGRID)
+    {
+        *id = cell[CELL_ID];
+        return vt == VT_PADS ? 1u : 2u;
+    }
+    uint32_t first = pad_cells(p), at = (uint32_t)(cell - p) - first;
+    if (!first || at % 0x1a0u || at >= 4u * 0x680u)
+        return 0;
+    *id = at / 0x680u << 4 | at % 0x680u / 0x1a0u;
+    return 3;
 }
 
-static const void *store_of(const uint8_t *cell, unsigned who)
+static const void *store_of(unsigned id, unsigned who)
 {
     struct
     {
         uint32_t tag;
         uint16_t id, pad;
-    } ref = {REF_TAG, (uint16_t)(*(const uint16_t *)(cell + CELL_ID) & 0xffu), 0};
-    if (who == 1)
+    } ref = {REF_TAG, (uint16_t)id, 0};
+    if (who != 2)
         return fw_pad_store(APP, &ref);
     ref.id |= 0x100u;
     return fw_seq_cell(APP, &ref, 0); /* a sequence cell's store is its first 16 bytes */
@@ -185,7 +225,7 @@ static const void *store_of(const uint8_t *cell, unsigned who)
 
 static int playing(const uint8_t *cell, unsigned who)
 {
-    return who == 1 ? (uint32_t)*(const int32_t *)(cell + CELL_STATUS) < 1100u : cell[CELL_SEQ_ON] != 0;
+    return who != 2 ? (uint32_t)*(const int32_t *)(cell + CELL_STATUS) < 1100u : cell[CELL_SEQ_ON] != 0;
 }
 
 /* Replaces the cell draw's idle and selected fills (bl FUN_0808ea22 @0x080a444c colour 1, @0x080a4440 colour 4). The
@@ -193,11 +233,11 @@ static int playing(const uint8_t *cell, unsigned who)
 void padcol_fill_b2(const int32_t *rect, int colour, void *canvas)
 {
     uint8_t *cell = (uint8_t *)rect - 4;
-    unsigned who = owner(cell), c = who ? padcol_of(store_of(cell, who)) : 0u;
+    unsigned id = 0, who = owner(cell, &id), c = who ? padcol_of(store_of(id, who)) : 0u;
     if (!c)
     {
-        if (who == 1)
-            cell[LABEL_COLOUR_A] = cell[LABEL_COLOUR_B] = cell[LABEL_COLOUR_C] = 3; /* a colour taken off */
+        if (who & 1)
+            labels(cell, 3); /* a colour taken off */
         fw_fill(rect, colour, canvas);
         return;
     }
@@ -220,8 +260,8 @@ void padcol_fill_b2(const int32_t *rect, int colour, void *canvas)
         fw_outline(in1, 4, canvas);
         fw_outline(in2, 4, canvas);
     }
-    if (who == 1)
-        cell[LABEL_COLOUR_A] = cell[LABEL_COLOUR_B] = cell[LABEL_COLOUR_C] = (uint8_t)padcol_label(c, lit);
+    if (who & 1)
+        labels(cell, padcol_label(c, lit));
 }
 
 /* Replaces the Pads tick's status setter (bl FUN_080a4f38 @0x080b47d0, per pad per frame): a coloured pad that starts or
@@ -230,19 +270,53 @@ void padcol_fill_b2(const int32_t *rect, int colour, void *canvas)
    sounds on the cell's pad, the cell shows it playing, at the start of its strip (0: no sample, so no progress). Every
    other status - a Sample, Clip, Slicer, ChopShop, Granular or MultiSam pad's own - is stock's, untouched. */
 #define STATUS_IDLE (-100)
+static int32_t heard(unsigned id, int32_t status)
+{
+    const uint8_t *j = status == STATUS_IDLE ? j3_block_b2() : 0;
+    return j && wt_play_sounds(j + J3_WT, (id >> 2 & 0xcu) | (id & 3u)) ? 0 : status;
+}
+
 void padcol_status_b2(uint8_t *cell, int32_t status)
 {
-    if (status == STATUS_IDLE)
-    {
-        const uint8_t *j = j3_block_b2();
-        unsigned id = cell[CELL_ID];
-        if (j && wt_play_sounds(j + J3_WT, (id >> 2 & 0xcu) | (id & 3u)))
-            status = 0;
-    }
+    unsigned id = 0;
     int was = playing(cell, 1);
-    fw_cell_status(cell, status);
-    if (playing(cell, 1) != was && owner(cell) == 1 && padcol_of(store_of(cell, 1)))
+    fw_cell_status(cell, heard(cell[CELL_ID], status));
+    if (playing(cell, 1) != was && owner(cell, &id) == 1 && padcol_of(store_of(id, 1)))
         cell[CELL_FULL] = 1;
+}
+
+/* Once a GUI frame (wavetable_b2.c wt_poll_b2), with the Mixer or the FX grid on screen: their pad cells have no status
+   of their own (stock sets it only on the Pads screen: its tick, bl @0x080b47d0), so a COLOURED pad's is worked out here
+   as that tick does (FUN_0809a96c, an Oscillator / Wavetable note too) into the cell's status word, which nothing else
+   reads on these two views, and the cell is redrawn whole when it starts or stops playing, for its other shade. An Auto
+   pad costs its colour look-up and nothing more; any other screen, two loads. */
+typedef void (*progress_fn)(int32_t *out, uint8_t *app, const void *ref);
+#define fw_progress ((progress_fn)FN(0x0809a96c))
+#define GUI_PTR (*(uint8_t *const volatile *)0x24002e6cu)
+#define GUI_VIEW 0x2b4
+void padcol_frame(void)
+{
+    uint8_t *gui = GUI_PTR, *v = gui ? *(uint8_t **)(gui + GUI_VIEW) : 0;
+    uint32_t first = v ? pad_cells(v) : 0u;
+    if (!first)
+        return;
+    for (unsigned id = 0; id < 0x34u; id += (id & 3u) == 3u ? 13u : 1u)
+    {
+        uint8_t *cell = v + first + (id >> 4) * 0x680u + (id & 3u) * 0x1a0u;
+        if (!padcol_of(store_of(id, 1)))
+            continue;
+        struct
+        {
+            uint32_t tag;
+            uint16_t id, pad;
+        } ref = {REF_TAG, (uint16_t)id, 0};
+        int32_t out[3];
+        fw_progress(out, APP, &ref);
+        int was = playing(cell, 3);
+        *(int32_t *)(cell + CELL_STATUS) = heard(id, out[2]);
+        if (playing(cell, 3) != was)
+            cell[CELL_FULL] = 1;
+    }
 }
 
 /* The Sequence Grid's dot matrix (padcol_thunk.S, from bl FUN_0808ea22 @0x080c196e): the empty-step dots of a coloured
@@ -274,7 +348,7 @@ int padcol_dot_b2(const uint8_t *ov, const uint8_t *dot, const int32_t *slot)
         if (row < 4 && col < 4)
         {
             const uint8_t *cell = view + 0x34 + row * 0x680 + col * 0x1a0;
-            unsigned c = padcol_of(store_of(cell, 2));
+            unsigned c = padcol_of(store_of(cell[CELL_ID], 2));
             if (c)
                 return padcol_index(c, !playing(cell, 2));
         }

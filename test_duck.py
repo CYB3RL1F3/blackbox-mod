@@ -55,13 +55,14 @@ labels = [e.cstr(p) for p in words(img, names, 16, "I")]
 check("list reads none VEL KEY LFO LFO2 LFO3 PTCH MODW MVOL MPAN CC ENV EXP1 EXP2 PUMP LINR",
       labels == ["none", "VEL", "KEY", "LFO", "LFO2", "LFO3", "PTCH", "MODW", "MVOL", "MPAN", "CC", "ENV", "EXP1", "EXP2", "PUMP", "LINR"], labels)
 check("duck codes are mod4, mod3, mod2, mod1", words(img, codes, 16, "H")[12:] == [0x12, 0x11, 0x10, 0xF])
-check("the three list-length patches say 16", img[0x0808CB3E - BASE] == 0x10 and img[0x080B67CC - BASE] == 0x10 and img[0x080B7994 - BASE] == 0x10)
+check("the three list-length patches say 17 (SEQ, the 17th: test_seqsrc.py)", img[0x0808CB3E - BASE] == 0x11 and img[0x080B67CC - BASE] == 0x11 and img[0x080B7994 - BASE] == 0x11)
 
 # ---------------------------------------------------------------- block hook + envelope
 e.uc.mem_map(0x38800000, 0x1000)                         # backup SRAM + its clock: lfo.c looks for its memory there
 e.uc.mem_map(0x58024000, 0x1000)                         # (none here: the LFOs stay idle; test_lfo.py covers them)
 e.uc.mem_write(STATE, b"\xa5" * 64)                      # uninitialised RAM
-e.stub(0x08053164, lambda: e.calls.append(("process", e.arg(0), e.arg(1), e.arg(2))), value=0x1234)
+BLK_SEEN = []                                            # duck_state.blk as the engine's tick (the sequencer) finds it
+e.stub(0x08053164, lambda: (BLK_SEEN.append(e.r8(STATE + 13)), e.calls.append(("process", e.arg(0), e.arg(1), e.arg(2)))), value=0x1234)
 clock = 1_000_000
 
 
@@ -83,6 +84,14 @@ check("block hook calls the engine process with its arguments and returns its re
       c == [("process", ENGINE, 0x111, 0x222)] and e.uc.reg_read(UC_ARM_REG_R0) == 0x1234, c)
 block(10)
 check("idle: all four sources at 0", values() == [0, 0, 0, 0], values())
+seen = []
+for v in (0x01, 0x07, 0x00, 0x83):                       # what groove.c left from the last block (Groove, kept conversion)
+    e.uc.mem_write(STATE + 13, bytes([v]))
+    BLK_SEEN.clear()
+    block()
+    seen += BLK_SEEN
+check("every block starts the sequencer's cache afresh: duck_state.blk = 0x80 before the engine's tick (groove.c, 2.5)",
+      seen == [0x80] * 4, seen)
 
 
 def voice_start(sym, original, pad_id):
@@ -208,8 +217,8 @@ check("and returns to the base value", abs(read_param() - 0.75) < 1e-6, read_par
 # ---------------------------------------------------------------- ENV: the pad's ADSR as a source (src/envmod.c)
 labels = [e.cstr(p) for p in words(img, names, 16, "I")]
 check("ENV sits right after CC, ahead of the duck shapes, code 1 (the preset format's 'env1')", labels[11] == "ENV" and words(img, codes, 16, "H")[11] == 1, (labels, words(img, codes, 16, "H")))
-check("the three list counts are 16", img[0x0808CB3E - BASE:0x0808CB40 - BASE] == bytes.fromhex("1021") and img[0x080B67CC - BASE:0x080B67CE - BASE] == bytes.fromhex("102b")
-      and img[0x080B7994 - BASE:0x080B7996 - BASE] == bytes.fromhex("1020"))
+check("the three list counts are 17", img[0x0808CB3E - BASE:0x0808CB40 - BASE] == bytes.fromhex("1121") and img[0x080B67CC - BASE:0x080B67CE - BASE] == bytes.fromhex("112b")
+      and img[0x080B7994 - BASE:0x080B7996 - BASE] == bytes.fromhex("1120"))
 
 PAD2, VOICE, BASEV, CMD2 = 0x24068000, 0x2406A000, 0x2406C000, 0x2406D000
 e.uc.mem_write(PAD2, bytes(0x800))

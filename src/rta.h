@@ -7,7 +7,7 @@
 #define RTA_BYTES  0x10000u
 #define RTA_N      2048                                 /* FFT length: 42.7 ms, 23.4 Hz a bin */
 #define RTA_COLS   320                                  /* one value per pixel column of the EQ graph */
-#define RTA_MAGIC  0x52544131u                          /* "RTA1" */
+#define RTA_MAGIC  0x52544132u                          /* "RTA2": the window and bit-reverse tables too */
 
 struct rta_state {
     uint32_t magic;
@@ -21,6 +21,8 @@ struct rta_state {
     uint16_t lo[RTA_COLS], hi[RTA_COLS];                /* column -> bins: hi == 0 means interpolate lo .. lo + 1 */
     float fr[RTA_COLS];
     float db[RTA_COLS];          /* what is shown, dB with the tilt */
+    float win[RTA_N / 2 + 1];    /* Hann window, n = 0 .. N / 2 (the rest mirrors it) */
+    uint16_t rev[RTA_N / 2];     /* 10-bit bit reversal: where frame pair n lands before the FFT's butterflies */
 };
 _Static_assert(sizeof(struct rta_state) <= RTA_BYTES, "master.c gives the RTA RTA_BYTES");
 

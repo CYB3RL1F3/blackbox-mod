@@ -18,6 +18,10 @@ e.uc.mem_map(0x38800000, 0x1000)                      # the real backup SRAM: 4 
 e.uc.mem_map(0x58024000, 0x1000)                      # RCC + PWR, for bkp_enable
 e.uc.mem_map(0x50003000, 0x1000)                      # WWDG1
 e.uc.mem_map(0x30000000, 0x1000)                      # a fake exception frame
+e.uc.mem_map(0x50001000, 0x1000)                      # LTDC, all zero: no layer set up (FAULT_SHOW's screen reads it)
+# FAULT_SHOW=1 (the release build, test_diag.py): the recorders draw and HOLD instead of resetting, so where this file
+# expects the reset it expects the hold instead - no SYSRESETREQ, the watchdog fed - and bkp_flush is compiled out.
+FS = "diag_screen" in e.sym
 
 BKP_END = 0x38801000
 FAULT, WDG, BOOT, SP_LOW = 0x38800F78, 0x38800FB8, 0x38800FD8, 0x38800FE8
@@ -78,8 +82,12 @@ check("EXC_RETURN, the frame pointer and r0-r3 are recorded",
       [hex(x) for x in (rec[8], rec[9], *rec[11:15])])
 check("the frame was marked readable", rec[10] == 1)
 check("the stack watermark is carried into the record", rec[15] == 0x2403FF00, hex(rec[15]))
-check("it asked for the reset (AIRCR: SYSRESETREQ with the key)", words(0xE000ED0C, 1)[0] == (0x5FA << 16) | 4,
-      hex(words(0xE000ED0C, 1)[0]))
+if FS:
+    check("FAULT_SHOW: it did NOT ask for a reset (it holds on its screen) and fed the watchdog",
+          words(0xE000ED0C, 1)[0] == 0 and words(WWDG_CR, 1)[0] == 0xFF, hex(words(0xE000ED0C, 1)[0]))
+else:
+    check("it asked for the reset (AIRCR: SYSRESETREQ with the key)", words(0xE000ED0C, 1)[0] == (0x5FA << 16) | 4,
+          hex(words(0xE000ED0C, 1)[0]))
 
 # --- THE CACHE. On hardware backup SRAM is write-back cached, so a record followed at once by a reset never
 # reaches the SRAM: 3.2.o, 3.2.q and 3.2.r all lost every record that way, and this suite passed each time because
@@ -96,12 +104,19 @@ e.uc.hook_del(hk)
 reset_at = next((i for i, (a, _) in enumerate(order) if a == AIRCR_REG), None)
 cleaned = {v & ~31 for a, v in order[:reset_at] if a == DCCMVAC} if reset_at is not None else set()
 need = {a & ~31 for a in range(FAULT, FAULT + 64, 4)} | {a & ~31 for a in range(AUD, RING_IDX + 4, 4)}
-check(f"the record's cache lines are cleaned to the SRAM before the reset is asked for ({len(cleaned)} lines)",
-      reset_at is not None and need <= cleaned, f"missing {[hex(a) for a in sorted(need - cleaned)]}")
-check("...and nothing is cleaned after it, when it would be too late",
-      reset_at is not None and not [1 for a, _ in order[reset_at + 1:] if a == DCCMVAC])
-dis = subprocess.run(["arm-none-eabi-objdump", "-d", "--disassemble=bkp_flush", "out/cave.elf"], capture_output=True, text=True).stdout
-check("a DSB follows the cleaning (in bkp_flush), so the writes have completed and are not just queued", "dsb" in dis)
+if FS:
+    check("FAULT_SHOW: no reset is ever asked for, so there is nothing for the cache to lose (bkp_flush is compiled out)",
+          reset_at is None and "bkp_flush" not in e.sym)
+    dis = subprocess.run(["arm-none-eabi-objdump", "-d", "--disassemble=diag_draw", "out/cave.elf"], capture_output=True,
+                         text=True).stdout
+    check("FAULT_SHOW: the screen's own cache cleaning ends in a DSB", "dsb" in dis)
+else:
+    check(f"the record's cache lines are cleaned to the SRAM before the reset is asked for ({len(cleaned)} lines)",
+          reset_at is not None and need <= cleaned, f"missing {[hex(a) for a in sorted(need - cleaned)]}")
+    check("...and nothing is cleaned after it, when it would be too late",
+          reset_at is not None and not [1 for a, _ in order[reset_at + 1:] if a == DCCMVAC])
+    dis = subprocess.run(["arm-none-eabi-objdump", "-d", "--disassemble=bkp_flush", "out/cave.elf"], capture_output=True, text=True).stdout
+    check("a DSB follows the cleaning (in bkp_flush), so the writes have completed and are not just queued", "dsb" in dis)
 
 # --- THE CASE 3.2.q COULD NOT SURVIVE: a stacking fault, where the frame pointer is garbage.
 # The hardware could not push the frame, so dereferencing it faults again and locks the CPU up - no record at all,
@@ -130,8 +145,12 @@ check("xPSR says which context it was (0 = thread mode)", rec[3] == 0)
 check(f"stamp A's age is recorded ({rec[4]:,}), past the supervisor's 3,749 limit", rec[4] == 11_240 and rec[4] > 3749)
 check(f"stamp B's age is recorded ({rec[5]}), inside the limit - so A is the task that stopped", rec[5] == 6)
 check("the watchdog's own CR and SR are recorded", rec[7] == 0x3F | (1 << 16), f"{rec[7]:#010x}")
-check("EWIF is cleared, so the handler does not re-enter for the last tick", words(WWDG_SR, 1)[0] == 0)
-check("it did NOT refresh the counter, so the reset still happens on schedule", words(WWDG_CR, 1)[0] == 0x3F)
+if FS:
+    check("FAULT_SHOW: it holds on its screen instead - the counter refreshed (0xff), EWIF left, no reset asked for",
+          words(WWDG_CR, 1)[0] == 0xFF and words(WWDG_SR, 1)[0] == 1 and words(0xE000ED0C, 1)[0] == 0)
+else:
+    check("EWIF is cleared, so the handler does not re-enter for the last tick", words(WWDG_SR, 1)[0] == 0)
+    check("it did NOT refresh the counter, so the reset still happens on schedule", words(WWDG_CR, 1)[0] == 0x3F)
 
 # --- two rings, one per task: a burst from the GUI must not flush the audio task's trail
 e.uc.mem_write(AUD, bytes(RING_LEN * 4))
@@ -170,6 +189,7 @@ e.w32(RING_IDX, 0x0102)
 e.w32(BOOT, 0)
 e.w32(BOOT + 8, 7)
 e.w32(RCC_RSR, 0x14000000)                              # WWDG1RSTF | D1RSTF, as a watchdog reset leaves it
+e.w32(WWDG_CR, 0x3F)                                    # the counter as it runs (FAULT_SHOW's hold above refreshed it)
 e.w32(WWDG_CFR, 0x387F)
 e.w32(NVIC_ISER0, 0)
 e.uc.mem_write(NVIC_IPR0, b"\xFF")

@@ -5,8 +5,9 @@
  * Points 1-4 stay stock's: the EQ record's parameters 0x118..0x12b (gain, frequency, Q, on, type x 4), its own audio
  * stage (vtable 0x080cfc40, process FUN_08047600) and its own screen code. Points 5-60 live in one block of DTCM, the
  * core's zero-wait RAM, taken from the top of stock's DTCM pool: patches/master.py lowers that pool's limit
- * (FUN_080443a8, cmp.w r2, #0x1f800 @0x080443c6) to EQX_POOL_END. The pool holds 0xea30 bytes after boot (emulated),
- * so it keeps 0xedd0 free; what does not fit there goes on to malloc, then SDRAM, as it always did.
+ * (FUN_080443a8, cmp.w r2, #0x1f800 @0x080443c6) to EQX_POOL_END; 2.5: to fx34.h FX34_POOL_END, 4 KB lower, for FX3 /
+ * FX4's buses. The pool holds 0xea30 bytes after boot (emulated), so it keeps 0xddd0 free; what does not fit there goes
+ * on to malloc, then SDRAM, as it always did.
  *
  * Written by three tasks: the GUI (edits, on the EQ screen), the disk task (project load) and the audio task (its own
  * part only). The block's first word is cleared by bank 1 whenever the EQ record is reset to its defaults (New, every
@@ -18,7 +19,8 @@
 
 #define EQX_BASE      0x2001D800u   /* DTCM: [EQX_BASE, EQX_BASE + EQX_BYTES) */
 #define EQX_BYTES     0x2000u
-#define EQX_POOL_END  0x1D800u      /* stock's DTCM pool now ends here (was 0x1F800; 0x1F800..0x20000 is the main stack's) */
+#define EQX_POOL_END  0x1D800u      /* stock's DTCM pool ended here up to 2.4 (stock: 0x1F800; 0x1F800..0x20000 is the main
+                                       stack's); 2.5: FX3 / FX4's buses below it (fx34.h), the pool ends below them */
 #define EQX_MAGIC     0x36585145u   /* "EQX6" */
 #define EQX_SLOTS     56            /* points 5..60 */
 #define EQX_MAX       60
@@ -60,14 +62,14 @@ struct eqx {
     struct eqx_set set[2];
     float cur[EQX_SLOTS][5];        /* audio: the coefficients in use, gliding to the set's */
     float st[EQX_SLOTS][4];         /* audio: L s1 s2, R s1 s2 */
-    uint8_t run[EQX_SLOTS], seen[EQX_SLOTS];
+    uint8_t run[EQX_SLOTS], seen[EQX_SLOTS];   /* audio: run bit 0 the slot's filter runs, bit 1 it has settled */
     uint32_t astamp;                /* audio: the set stamp it last went through */
-    uint8_t nrun, apad[3];          /* audio: slots still running (gliding out) */
+    uint8_t nrun, apad[3];          /* audio: slots still running (gliding out); apad[0]: one past the last of them */
     float sum[EQX_COLS];            /* GUI: the extra points' response, dB, summed */
     float resp[EQX_COLS];           /* GUI: the selected extra point's response, dB (its share of sum) */
 };
 _Static_assert(sizeof(struct eqx) <= EQX_BYTES, "struct eqx outgrew its DTCM block");
 _Static_assert(EQX_BASE + EQX_BYTES == 0x20000000u + 0x1F800u, "the block ends where stock's pool used to");
-_Static_assert(EQX_BASE == 0x20000000u + EQX_POOL_END, "the block starts where the pool now ends");
+_Static_assert(EQX_BASE == 0x20000000u + EQX_POOL_END, "the block starts where the pool ended up to 2.4");
 
 #endif

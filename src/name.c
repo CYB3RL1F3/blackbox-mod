@@ -17,15 +17,21 @@ typedef void (*store_add_fn)(void *store, int param, int value);
 #define fw_register_num  ((register_num_fn)FN(0x0808c12c))
 #define fw_store_add     ((store_add_fn)FN(0x08093ef6))
 
-static const uint16_t name_id[NAME_WORDS] = {0x185, 0x187, 0x18a};   /* registered by no one else, in stock or in the
-                                                                        mod (test_param_ids.py); rename.c has the same
-                                                                        three. 0x185 / 0x187 are NOT free in the engine:
-                                                                        padcolour.c P_COLOR says where they act */
+static const uint16_t name_id[NAME_WORDS + 1] = {0x185, 0x187, 0x18a, 0x195};   /* registered by no one else, in
+                                                                        stock or in the mod (test_param_ids.py); rename.c
+                                                                        has the same three. 0x185 / 0x187 are NOT free in
+                                                                        the engine: padcolour.c P_COLOR says where they
+                                                                        act. The 4th: a sequence's EUCLID setting (2.5,
+                                                                        euclid.c: 0 / 1 / 2, added by padcolour.c
+                                                                        seq_defaults), registered here, with the names'
+                                                                        range (on no page: the loader does not clamp), so
+                                                                        it saves and loads; never sent to the engine
+                                                                        (euclid_thunk.S) */
 
 void name_register(void *table)
 {
-    static const char *const xml[NAME_WORDS] = {"name1", "name2", "name3"};
-    for (int k = 0; k < NAME_WORDS; k++)
+    static const char *const xml[NAME_WORDS + 1] = {"name1", "name2", "name3", "euclid"};
+    for (int k = 0; k < NAME_WORDS + 1; k++)
         fw_register_num(table, name_id[k], 1, "Name:", 0, 0x7fffffff, xml[k]);
 }
 

@@ -25,18 +25,18 @@ defaults out with bank 2 and without it. Runs said to have the skip OFF stub j3_
         1 only from the file), no other cell type, no value off the default even when it is another setting's default,
         0, or the default in its low 16 bits only (wtsweep="0", wtpos="9", wtsweep="66536" are written). The count
         taken out equals the stores' own count of such settings (a repeated id counted once, with the value set last);
-        the CYBERBOX project has every one of the 16 both at and off its default.
+        the CYBERBOX project has every one of the 17 both at and off its default.
     (b) the CYBERBOX project's two files (stock's and savexml's) loaded through the real loader FUN_08096ad8, each into
         a block whose every store value was scribbled first, give identical stores in all 715 cells (20 pads, 80
         pattern layers, 32 sections, 5 FX, song, seqmod, 576 assets), with no scribbled value left, equal to the
         project as it was before the save
     (c) the skip table agrees with the defaults hooks: FUN_08094a1c on a fresh cell of type 3, 0x4c and 0x47 (stock's
-        defaults with chop_defaults, padcol_defaults / seq_defaults and name_defaults hooked in) holds each of the 16
+        defaults with chop_defaults, padcol_defaults / seq_defaults and name_defaults hooked in) holds each of the 17
         ids where it applies, added by the hook j3_xml.c names, at the value specified above; j3_xml_default(type, id,
         that default) = 1 and = 0 off it (default +1, -1, and +-0x10000 / +0x7fff0000, whose low 16 bits are the
         default's) for each; and it is 0 for every other setting in every cell type's defaults (ids 8 / 9 / 0xb in
         types 0x43 / 0x39 among them), for LFO 1 at stock's values on an empty pad (which holds none: as stock and
-        JOEBOX 2) and for the 16 at their pad defaults on any type they do not apply to. The 16 xml names are the
+        JOEBOX 2) and for the 17 at their pad defaults on any type they do not apply to. The 17 xml names are the
         registry's, each held by one id only.
   - WITHOUT BANK 2 (erased): a project that uses none of CYBERBOX's settings (a fresh one, the heavy project) saves
     byte for byte as with bank 2 live, which is stock's file less the CYBERBOX attributes (none of their names is in
@@ -327,6 +327,9 @@ def heavy_xml():
     return "\n".join(o).encode()
 
 
+POKED_NOTES = []                 # the note events poke() wrote (their +0x14 left 0)
+
+
 def poke(r):
     """Reach the writer's branches that a loaded project rarely does, by editing the loaded data directly."""
     e = r.e
@@ -384,13 +387,19 @@ def poke(r):
     hdl, cnt = e.r32(lst) & 0xFFFFFFFF, e.r32(lst + 4)
     pool = e.r32(e.r32(lst + 0x10) & 0xFFFFFFFF) & 0xFFFFFFFF
     kinds = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255]
+    POKED_NOTES.clear()
     for i in range(min(cnt, 48)):
         slot = e.r16(hdl + i * 2) & 0x3FFF
+        note = kinds[i % len(kinds)] == 1
+        # a note's last word (+0x14) is a ratchet's hit count since CYBER2.6 (src/ratchet.h), which savexml writes as
+        # value2 and stock's writer drops: 0 on the notes here, where stock's writer is the oracle; poked below
         ev = struct.pack("<BBHIIIHHHH", kinds[i % len(kinds)], (0, 1, 134, 255)[i % 4], (0, 1, 0xFFFF, 300)[i % 4],
                          (0, 959, 960, 0xFFFFFFFF, 0x80000000)[i % 5], (0, 959, 960, 0xFFFFFFFF, 0x7FFFFFFF)[i % 5],
                          0xDEADBEEF, (0, 127, 0xFFFF)[i % 3], (0, 1, 0x8000, 0xFFFF)[i % 4],
-                         (0, 0xFFFF)[i % 2], (0, 3, 0xFFFF)[i % 3])
+                         0 if note else (0, 0xFFFF)[i % 2], 0 if note else (0, 3, 0xFFFF)[i % 3])
         e.uc.mem_write(pool + slot * 0x18, ev)
+        if note:
+            POKED_NOTES.append(pool + slot * 0x18)
     # modulation: sources with the CC bit and stray high bits, codes with no name, extremes of slot and amount
     for cell in (pad0, DATA + 0x1780):
         ml, mn = e.r32(cell + 0x10) & 0xFFFFFFFF, e.r16(cell + 0x14)
@@ -407,16 +416,18 @@ def poke(r):
 # 0x4c = an empty pad, 0x47 = a pattern layer). The strip takes the defaults from the hooks themselves (FUN_08094a1c,
 # check (c)), and (c) holds them to these.
 J3 = {0x181: 0, 0x185: 0, 0x187: 0, 0x18A: 0,                          # Color, the name: pads and sequences
+      0x195: 0,                                                         # EUCLID (2.5): sequences
       0x18B: 0, 0x192: 0, 0x193: 1000, 0x163: 9, 0x165: 0,             # Wavetable: pads
       0x13D: 0, 0x13E: 50, 0x13F: 0, 0x140: 0, 0x141: 0, 0x142: 1,     # Oscillator: pads
       0x164: 0}                                                         # Wavetable's Unison: pads
-J3_NAMES = {0x181: "color", 0x185: "name1", 0x187: "name2", 0x18A: "name3", 0x18B: "wtwave", 0x192: "wtpos",
+J3_NAMES = {0x181: "color", 0x185: "name1", 0x187: "name2", 0x18A: "name3", 0x195: "euclid", 0x18B: "wtwave", 0x192: "wtpos",
             0x193: "wtsweep", 0x163: "wtdecay", 0x165: "wtdetune", 0x13D: "oscshape", 0x13E: "oscwidth", 0x13F: "oscsub",
             0x140: "oscsync", 0x141: "oscfm", 0x142: "oscfmratio", 0x164: "wtunison"}
-APPLIES = {3: list(J3), 0x4C: list(J3), 0x47: list(J3)[:4]}
+PAD_J3 = [i for i in J3 if i != 0x195]                              # a pad's store never holds 0x195
+APPLIES = {3: PAD_J3, 0x4C: PAD_J3, 0x47: list(J3)[:5]}
 HOOK = {**dict.fromkeys((0x18B, 0x192, 0x193, 0x163, 0x165, 0x13D, 0x13E, 0x13F, 0x140, 0x141, 0x142, 0x164),
                          "chop_defaults"),
-        0x181: "padcol_defaults", **dict.fromkeys((0x185, 0x187, 0x18A), "name_defaults")}
+        0x181: "padcol_defaults", **dict.fromkeys((0x185, 0x187, 0x18A), "name_defaults"), 0x195: "seq_defaults"}
 # LFO 1 (stock's settings, a Sample pad's): written whatever its value, on an empty Oscillator / Wavetable pad too
 LFO1 = {8: 0, 9: 100, 0xA: 0, 0xB: 1000, 0xC: 0, 0xD: 0}
 LFO1_NAMES = {8: "lfowave", 9: "lforate", 0xA: "lforatebeatsync", 0xB: "lfoamount", 0xC: "lfobeatsync", 0xD: "lfokeytrig"}
@@ -539,7 +550,7 @@ def j3_project():
         col, row = divmod(n, 4)
         typ, fname = ("sample", f"\\J3\\pad {n:02d}.wav") if n % 2 else ("samtempl", "")
         nm = {**J3_NAMES, **LFO1_NAMES}
-        attrs = "".join(f' {nm[i]}="{value(i, n, n // 2 + k)}"' for k, i in enumerate(list(J3) + list(LFO1)))
+        attrs = "".join(f' {nm[i]}="{value(i, n, n // 2 + k)}"' for k, i in enumerate(PAD_J3 + list(LFO1)))
         o.append(f'<cell row="{row}" column="{col}" layer="0" filename="{fname}" type="{typ}">'
                  f'<params gaindb="{-10 * n}"{attrs}/><slices/></cell>')
     for s in range(80):
@@ -580,7 +591,7 @@ CODE = {v.encode(): k for k, v in types.items()}
 reg = ec.r32(REGISTRY) & 0xFFFFFFFF
 names = {i: ec.cstr(ec.r32(reg + i * 0x1C + 0x18) & 0xFFFFFFFF) for i in range(500) if ec.r16(reg + i * 0x1C)}
 holders = {i: [k for k, v in names.items() if v == names.get(i)] for i in J3}
-check("the 16 CYBERBOX settings' xml names are the registry's, each held by that id alone (the loader sets every id "
+check("the 17 CYBERBOX settings' xml names are the registry's, each held by that id alone (the loader sets every id "
       "of a name); cell types 3 / 0x4c / 0x47 are \"sample\" / \"samtempl\" / \"noteseq\"",
       all(names.get(i) == J3_NAMES[i] and holders[i] == [i] for i in J3)
       and (types.get(3), types.get(0x4C), types.get(0x47)) == ("sample", "samtempl", "noteseq"),
@@ -631,12 +642,12 @@ for t, d in dflt.items():
             if j3(t, i, v):
                 bad.append((hex(t), hex(i), v))
     for i in J3:
-        if i not in APPLIES.get(t, ()) and j3(t, i, J3[i]):
-            bad.append((hex(t), hex(i), J3[i]))
+        if i not in APPLIES.get(t, ()) and j3(t, i, J3[i]) and not (i == 0x195 and t in (3, 0x4C)):
+            bad.append((hex(t), hex(i), J3[i]))      # (0x195 on a pad: in j3_xml.c's pad range, never in a pad's store)
 check(f"(c) j3_xml_default is 0 for the {n} other settings at their defaults in all {len(dflt)} cell types' defaults "
       f"(stock's and JOEBOX 2's; LFO 1 of a Sample pad {[dflt[3].get(i) for i in range(8, 0xE)]}; lfo 0x43's "
       f"8 / 9 / 0xb = {[dflt[0x43].get(i) for i in (8, 9, 0xB)]}, flangerdist 0x39's 9 = {dflt[0x39].get(9)}), and for "
-      f"the 16 at their pad defaults on every type they do not apply to",
+      f"the 17 at their pad defaults on every type they do not apply to",
       not bad and n > 0 and dflt[0x43].get(0xB) == 1000 and dflt[3].get(9) == 100, bad[:8])
 lfo_bad = [(hex(t), hex(i)) for t in (3, 0x4C) for i, v in LFO1.items() if j3(t, i, v)]
 check(f"(c) LFO 1 is never left out: an empty pad's defaults hold none of it (ids 8..0xd: "
@@ -754,8 +765,8 @@ check(f"heavy project, the skip off: byte-identical ({len(zero[1]):,} B; {c[0]} 
       and c[5] > 0, (len(zero[1]), len(old[1]), c))
 want, cut = strip(old[1], dflt, CODE)
 check(f"(a) heavy project, bank 2 live: savexml's file is stock's less exactly its {cut[0]} CYBERBOX attributes, all at "
-      f"their defaults (20 pads x 16, 80 pattern layers x 4), and no lfo* on an empty pad (it has none, as in JOEBOX 2)",
-      new[0] == 1 and new[1] == want and cut == held(r.e, dflt) == (20 * 16 + 80 * 4, 0)
+      f"their defaults (20 pads x 16, 80 pattern layers x 5), and no lfo* on an empty pad (it has none, as in JOEBOX 2)",
+      new[0] == 1 and new[1] == want and cut == held(r.e, dflt) == (20 * 16 + 80 * 5, 0)
       and not re.search(LFO1_ON_EMPTY, new[1]),
       (new[0], cut, held(r.e, dflt), where(new[1], want)))
 heavy_live, heavy_all = new[1], zero[1]
@@ -795,6 +806,22 @@ check(f"poked project: a name set three times on one <params> is ONE attribute w
       f"keeps it (feedback=\"33\")", first.count(b" feedback=") == 1 and b' feedback="33"' in first, first[:200])
 for k in (b"inputiocon=", b"outputiocon=", b"-2147483648", b"4294967295", b'step="4473924"'):
     check(f"poked project reaches {k.decode()}", k in new[1])
+# Ratchets (CYBER2.6, src/ratchet.h): a note's +0x14 word, the hit count, is written as value2 (as an int, after cond)
+# when it is non-zero, and only then; stock's writer drops it. Extremes in the poked notes' words: the file is the one
+# above with exactly those attributes added, on those notes, in their order.
+V2 = (0x3FFFF, 0xFFFFFFFF, 2, 8)
+for k, a in enumerate(POKED_NOTES):
+    r.e.w32(a + 0x14, V2[k % len(V2)])
+rat = r.save(SAVEXML, skip=False)
+got = []
+plain = re.sub(rb'(<seqevent [^>]*type="note"[^>]*?) value2="(-?\d+)"/>', lambda m: got.append(int(m.group(2))) or m.group(1) + b"/>",
+               rat[1])
+want_v2 = [struct.unpack("<i", struct.pack("<I", V2[k % len(V2)]))[0] for k in range(len(POKED_NOTES))]
+check(f"poked project, notes with a ratchet word ({len(POKED_NOTES)} notes: {want_v2}): savexml's file is the same file with "
+      f"value2 on exactly those notes", rat[0] == 1 and plain == zero[1] and got == want_v2 and len(got) >= 2,
+      (rat[0], got, want_v2, where(plain, zero[1]) if plain != zero[1] else None))
+for k, a in enumerate(POKED_NOTES):
+    r.e.w32(a + 0x14, 0)
 
 # ---- a CYBERBOX project: its settings at their defaults and off them
 jx = j3_project()
@@ -807,7 +834,7 @@ for typ, cnt, raw in s0[:len(PADS) + len(LAYERS)]:
             seen[(typ, pid)].add(v)
 thin = [(hex(t), hex(i), sorted(v)) for (t, i), v in seen.items()
         if not ({J3[i], 0, 9, 100, 1000, J3[i] + 0x10000} <= v and len(v - {J3[i]}) >= 4)]
-check("CYBERBOX project: each of the 16 settings, in every cell type it applies to, is held at its default and off it, "
+check("CYBERBOX project: each of the 17 settings, in every cell type it applies to, is held at its default and off it, "
       "at 0, 9, 100, 1000 and its default + 0x10000 among others", not thin, thin[:6])
 
 

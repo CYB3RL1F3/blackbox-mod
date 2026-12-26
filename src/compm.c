@@ -6,6 +6,8 @@
  */
 #include <stdint.h>
 
+#include "fxedit.h"
+
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")   /* O2 measured +5 % instructions here (3.3.y) */
 
 #define MODELS 5
@@ -43,12 +45,21 @@ struct comp_state {
     float ms;                    /* RMS detector: mean square */
     uint32_t la_pos;
     float la[LA_MAX][2];
+    /* 2.6: into and out of Limit without a gap. fill: frames since a fresh Limit started (its look-ahead line filling,
+       up to LA_MAX + XF_IN); leave: LEAVE_MARK while a switch from Limit to Smash still has to splice Limit's last
+       frames in, from la[LA_KEEP..] at gain leave_g (smash.c). Past Smash's state (smash_reset clears that much) */
+    uint32_t fill, leave;
+    float leave_g;
 };
 #define S ((volatile struct comp_state *)0x38800400u)
 /* 596 bytes: up to 3.3.g this ran 4 bytes into usbdev.c's state at 0x38800650, and Limit's lookahead wrote its last
    slot over the USB SETUP packet. usbdev.c moved to 0x38800680; this keeps it from coming back. */
 _Static_assert(0x38800400u + sizeof(struct comp_state) <= 0x38800680u, "comp.c's state runs into usbdev.c's at 0x38800680");
 #define MAGIC 0x434f4d31u        /* "COM1" */
+#define LIMIT 6                  /* the list value */
+#define XF_IN 56                 /* a fresh Limit: undelayed for its first LA_MAX frames, then to the delayed over these */
+#define LEAVE_MARK 0x4c4d5458u   /* "LMTX" */
+#define LA_OFF 20                /* la's offset in the state */
 
 /* log2 / exp2, bit tricks with quadratic correction (error ~0.005 / ~0.3%) */
 static inline __attribute__((always_inline)) float log2f_fast(float x)
@@ -74,7 +85,7 @@ static inline __attribute__((always_inline)) float exp2f_fast(float x)
     return v.f;
 }
 
-static float computer(const struct model *m, float level_db)
+static inline __attribute__((always_inline)) float computer(const struct model *m, float level_db)
 {
     float over = level_db - m->thresh, slope = m->ratio > 0.0f ? 1.0f / m->ratio - 1.0f : -1.0f;
     if (m->knee > 0.0f && 2.0f * over > -m->knee && 2.0f * over < m->knee) {
@@ -84,10 +95,11 @@ static float computer(const struct model *m, float level_db)
     return over > 0.0f ? slope * over : 0.0f;
 }
 
-static void process(const struct model *m, float *l, float *r, int n)
+static inline __attribute__((always_inline)) void process(const struct model *m, float *l, float *r, int n,
+                                                         const int fresh)
 {
     float gr = S->gr, ms = S->ms;
-    uint32_t pos = S->la_pos;
+    uint32_t pos = S->la_pos, fill = fresh ? S->fill : 0;
     for (int i = 0; i < n; i++) {
         float xl = l[i] * m->pre, xr = r[i] * m->pre;
         float level;
@@ -113,6 +125,15 @@ static void process(const struct model *m, float *l, float *r, int n)
             S->la[pos][1] = xr;
             if (++pos >= (uint32_t)m->lookahead)
                 pos = 0;
+            if (fresh) {                 /* the line empty behind these frames: the undelayed input, then a fade over */
+                float w = (float)((int)fill - LA_MAX + 1) * (1.0f / XF_IN);
+                if (w < 1.0f) {
+                    w = w < 0.0f ? 0.0f : w;
+                    dl = xl + w * (dl - xl);
+                    dr = xr + w * (dr - xr);
+                }
+                fill++;
+            }
         }
         float yl = dl * g, yr = dr * g;
         if (m->mix < 1.0f) {
@@ -127,11 +148,36 @@ static void process(const struct model *m, float *l, float *r, int n)
     S->gr = gr;
     S->ms = ms;
     S->la_pos = pos;
+    if (fresh)
+        S->fill = fill;
+}
+
+/* Limit's next frames, its look-ahead line read out, crossfaded into what Out 1 holds now (another model's output, the
+   dry signal, stock's compressor, or Smash's) over those frames: the switch out of Limit no longer jumps 1.5 ms.
+   g: Limit's last gain (makeup 1, mix 1); pos: the line's oldest frame; k: frames to splice. */
+static void limit_out(float g, uint32_t pos, uint32_t k, float *l, float *r, int n)
+{
+    for (int i = 0; i < n && i < (int)k; i++) {
+        float ol = S->la[pos][0] * g, orr = S->la[pos][1] * g, w = (float)(i + 1) / (float)k;
+        ol = ol > CEILING ? CEILING : ol < -CEILING ? -CEILING : ol;
+        orr = orr > CEILING ? CEILING : orr < -CEILING ? -CEILING : orr;
+        l[i] = ol + w * (l[i] - ol);
+        r[i] = orr + w * (r[i] - orr);
+        if (++pos >= LA_MAX)
+            pos = 0;
+    }
 }
 
 /* One block of model `model` (2 .. 6, the list value) on Out 1, Comp Thresh `off` dB (-24 .. +12). Up to 3.3.x this was
-   inline in comp_process. The state starts over when the model changes or anything else used the block. */
-void comp_model_block(unsigned model, float off, float *l, float *r, int n)
+   inline in comp_process. The state starts over when the model changes or anything else used the block.
+   2.6: built twice. comp_model_steady is the block as it was (every block runs it, but a fresh Limit's first); its
+   copy for a fresh Limit plays the undelayed input until the look-ahead line holds its 72 frames, then fades to the
+   delayed over XF_IN frames (the line started empty: Out 1 went silent for 1.5 ms). Global, so each is built as the
+   one function was. */
+void comp_model_steady(unsigned model, float off, float *l, float *r, int n);
+void comp_model_fresh(unsigned model, float off, float *l, float *r, int n);
+static inline __attribute__((always_inline)) void model_block(unsigned model, float off, float *l, float *r, int n,
+                                                             const int fresh)
 {
     if (S->magic != MAGIC || S->model != model) {
         S->gr = 0.0f;
@@ -141,6 +187,8 @@ void comp_model_block(unsigned model, float off, float *l, float *r, int n)
             S->la[i][0] = S->la[i][1] = 0.0f;
         S->model = model;
         S->magic = MAGIC;
+        if (fresh)
+            S->fill = 0;
     }
     if (n > 0) {
         struct model m = models[model - 2];
@@ -148,6 +196,136 @@ void comp_model_block(unsigned model, float off, float *l, float *r, int n)
             m.thresh += off;
         else
             m.pre *= exp2f_fast(-off * 0.16610f);            /* Limit: lower threshold = more push into the ceiling */
-        process(&m, l, r, n);
+        process(&m, l, r, n, fresh);
     }
+}
+
+void comp_model_steady(unsigned model, float off, float *l, float *r, int n)
+{
+    model_block(model, off, l, r, n, 0);
+}
+
+void comp_model_fresh(unsigned model, float off, float *l, float *r, int n)
+{
+    model_block(model, off, l, r, n, 1);
+}
+
+/* comp.c comp_process, models 2 .. 6 with bank 2 live */
+void comp_model_block(unsigned model, float off, float *l, float *r, int n)
+{
+    struct fxedit *fe = fxedit_b2();
+    int change = S->magic != MAGIC || S->model != model;
+    /* out of Limit (it ran the block before, so its line holds what was to come, not a state from before a boot): the
+       next model starts clean but for the line, then Limit's last frames are spliced into what it gives */
+    int from_limit = change && S->magic == MAGIC && S->model == LIMIT && n > 0 && fe && fe->comp_last == LIMIT;
+    float gr = S->gr;
+    if (from_limit) {
+        S->gr = 0.0f;
+        S->ms = 0.0f;
+        S->model = model;
+        change = 0;
+    }
+    int fresh = model == LIMIT && (change || (fe && fe->comp_last == LIMIT && S->fill < LA_MAX + XF_IN));
+    if (fe)
+        fe->comp_ran = (uint8_t)model;
+    S->leave = 0;
+    if (fresh)
+        comp_model_fresh(model, off, l, r, n);
+    else
+        comp_model_steady(model, off, l, r, n);
+    if (from_limit) {                                        /* (no look-ahead after it: the line is as Limit left it) */
+        limit_out(exp2f_fast(gr * 0.16610f), S->la_pos, LA_MAX, l, r, n);
+        for (int i = 0; i < LA_MAX; i++)
+            S->la[i][0] = S->la[i][1] = 0.0f;
+        S->la_pos = 0;
+    }
+}
+
+/*
+ * 2.6: comp.c clip_stage, once a block after the compressor's stage, with bank 2 live: it counts the blocks for the
+ * steps above (which model ran this block and the one before), and a switch from Limit to Off or Stock (Limit ran the
+ * block before, no model this one) splices Limit's last frames into Out 1, as a switch to another model does above.
+ * Smash takes the models' block over first: smash.c does the same there (comp_leave_smash, comp_leave_splice).
+ * obj / bufs: the compressor stage's, for Out 1's buffer through stock's helpers, as comp.c's out1.
+ */
+typedef void *(*buf_of_fn)(void *bufs, unsigned idx);
+typedef int (*frames_fn)(void *buf);
+typedef void (*chans_fn)(void *buf, float **l, float **r);
+typedef unsigned (*index_fn)(int *obj);
+#define FN(addr) ((addr) | 1u)
+#define fw_buf_of        ((buf_of_fn)FN(0x0805f37c))
+#define fw_frames        ((frames_fn)FN(0x0804d8e8))
+#define fw_stereo        ((chans_fn)FN(0x0804d9c0))
+#define DEFAULT_INDEX_FN 0x08046a15u
+void comp_leave_b2(int *obj, void *bufs)
+{
+    struct fxedit *fe = fxedit_b2();
+    if (!fe)
+        return;
+    unsigned ran = fe->comp_ran, last = fe->comp_last;
+    fe->comp_ran = 0;
+    fe->comp_last = (uint8_t)ran;
+    if (S->magic != MAGIC) {
+        S->leave = 0;                                        /* (Smash's: its splice is done or not wanted now) */
+        return;
+    }
+    if (ran || last != LIMIT || S->model != LIMIT || !obj)
+        return;
+    index_fn index = *(index_fn *)(*obj + 0x54);
+    unsigned out = (uint32_t)index == DEFAULT_INDEX_FN ? *(uint16_t *)((uint8_t *)obj + 0x1e) : index(obj);
+    void *buf = fw_buf_of(bufs, out);
+    float *l = 0, *r = 0;
+    int n = buf ? fw_frames(buf) : 0;
+    if (n > 0)
+        fw_stereo(buf, &l, &r);
+    if (n > 0 && l && r)
+        limit_out(exp2f_fast(S->gr * 0.16610f), S->la_pos, LA_MAX, l, r, n);
+    S->model = 0;                                            /* no model: the next one starts clean */
+}
+
+/* smash.c smash_reset, before it clears its state (the models' block: bytes of it): a switch from Limit (it ran the
+   block before) keeps Limit's next frames in order where Smash's state does not reach, la[keep..]: the line rotated
+   in place (three reversals), then moved up. */
+static void la_swap(uint32_t a, uint32_t b)
+{
+    float t0 = S->la[a][0], t1 = S->la[a][1];
+    S->la[a][0] = S->la[b][0];
+    S->la[a][1] = S->la[b][1];
+    S->la[b][0] = t0;
+    S->la[b][1] = t1;
+}
+
+static void la_reverse(uint32_t a, uint32_t b)               /* [a, b) */
+{
+    while (a + 1 < b)
+        la_swap(a++, --b);
+}
+
+void comp_leave_smash(uint32_t bytes)
+{
+    struct fxedit *fe = fxedit_b2();
+    S->leave = 0;
+    uint32_t keep = (bytes - LA_OFF + 7u) / 8u, pos = S->la_pos;
+    if (!fe || fe->comp_last != LIMIT || S->magic != MAGIC || S->model != LIMIT || keep >= LA_MAX || pos >= LA_MAX)
+        return;
+    la_reverse(0, pos);                                      /* the oldest frame first */
+    la_reverse(pos, LA_MAX);
+    la_reverse(0, LA_MAX);
+    for (uint32_t i = LA_MAX - keep; i-- > 0;) {             /* frames 0 .. LA_MAX - keep - 1 up to keep .. */
+        S->la[keep + i][0] = S->la[i][0];
+        S->la[keep + i][1] = S->la[i][1];
+    }
+    S->leave_g = exp2f_fast(S->gr * 0.16610f);
+    S->fill = keep;                                          /* (where they start) */
+    S->leave = LEAVE_MARK;
+}
+
+/* smash.c smash_block, its output in hand: those frames spliced into it (Smash's state reaches la[keep - 1] at most) */
+void comp_leave_splice(float *l, float *r, int n)
+{
+    if (S->leave != LEAVE_MARK)
+        return;
+    S->leave = 0;
+    if (n > 0 && l && r && S->fill < LA_MAX)
+        limit_out(S->leave_g, S->fill, LA_MAX - S->fill, l, r, n);
 }

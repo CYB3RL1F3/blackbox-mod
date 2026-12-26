@@ -90,8 +90,17 @@ static inline float smash_soft(float x)
     return SMASH_CEIL * x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
 }
 
+#ifdef __arm__                                              /* the firmware (host/ builds this file alone) */
+void comp_leave_smash(uint32_t bytes);                       /* compm.c (2.6): from Limit, its last frames kept */
+void comp_leave_splice(float *l, float *r, int n);           /* ... and spliced into Smash's output */
+#else
+#define comp_leave_smash(bytes) ((void)(bytes))
+#define comp_leave_splice(l, r, n) ((void)(l), (void)(r), (void)(n))
+#endif
+
 void smash_reset(struct smash_state *s, uint32_t magic)
 {
+    comp_leave_smash(sizeof *s);
     for (unsigned i = 0; i < sizeof *s / 4; i++)
         ((volatile uint32_t *)s)[i] = 0;
     s->magic = magic;
@@ -112,6 +121,7 @@ void smash_block(struct smash_state *s, float depth, float time, float push, flo
     float *ch[2] = {l, r};
     for (int i = 0; i < n; i++) {
         float band[2][3];
+#pragma GCC unroll 2   /* 2.5: both loops unrolled, so band, ms, g, att, rel and out sit in registers (-10 %, same sums) */
         for (int c = 0; c < 2; c++) {
             float (*z)[2] = s->z[c];
             float x = ch[c][i] * push;
@@ -122,6 +132,7 @@ void smash_block(struct smash_state *s, float depth, float time, float push, flo
             band[c][2] = biquad(xo_hp2, z[7], biquad(xo_hp2, z[6], rest));
         }
         float yl = 0.0f, yr = 0.0f;
+#pragma GCC unroll 3
         for (int b = 0; b < 3; b++) {
             const struct smash_band *p = &bands[b];
             float a = band[0][b], c = band[1][b];
@@ -157,4 +168,5 @@ void smash_block(struct smash_state *s, float depth, float time, float push, flo
         s->g[b] = g[b];
     }
     s->lim = lim;
+    comp_leave_splice(l, r, n);                              /* (from Limit: its last frames into what Smash gives) */
 }

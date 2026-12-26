@@ -32,6 +32,8 @@ struct str_src {
     /* n frames from pos into l / r (r may be 0 for mono); anything outside lo..len-1 reads as 0 */
     void (*fetch)(const struct str_src *s, float *l, float *r, int n, int32_t pos);
     uint64_t *prof;                                  /* firmware: str_bank.prof (cycles in the fetch, frames); host: 0 */
+    int32_t ms, me;                                  /* Reversed (stretch_dsp.c fetch_rev): the slice the source is
+                                                        mirrored in; 0 / 0 otherwise */
 };
 
 struct str_grain {                                   /* a read head: position = i + f */
@@ -112,6 +114,13 @@ struct str_mark {
     int32_t start, span, slot;   /* source frames at the slice's start, its source length, its length on the clock */
     uint8_t kind, folded, spare[2];   /* folded: stock's silent tail was moved into the hold (the model fills it) */
 };
+/* A Slicer slice's Direction (2.6, stretch_dsp.c dir_latch): latched per pad, per stock segment, at the slice's trigger */
+enum { DIR_FWD, DIR_REV, DIR_GLITCH, DIR_RANDOM };
+struct str_dir {
+    int32_t s, e, l, slice;      /* the slice's start / end (source frames), Glitch's loop length, the slice's index */
+    uint8_t dir, fade, spare[2]; /* the Direction this trigger plays (Random already rolled); Glitch's fade, frames */
+};
+#define DIR_MAGIC 0x44495231u    /* "DIR1": dl and rng set up (bank 2; bank 1's clear stops at the scratch) */
 struct str_bank {
     uint32_t magic, seq, scan;
     uint8_t model[16];           /* each pad's Stretch, as stretch_tick last read it */
@@ -128,11 +137,24 @@ struct str_bank {
     /* every build (bank 2 is the same for P and normal): DWT cycles in the models, read over USB. [0] cycles in the
        source fetch, [1] frames fetched (per channel pair), [2] cycles in str_clip in all, [3] output frames rendered */
     uint64_t prof[4];
+    /* bank 2 only (stretch_dsp.c), behind everything bank 1 reads: the slice Directions' latches */
+    uint32_t dmagic;             /* DIR_MAGIC = rng and dl are set up */
+    uint32_t rng;                /* Random's own xorshift32 (stock's rand() is never called) */
+    struct str_dir dl[16][4];    /* per pad, per stock segment */
+    uint8_t dhot[16];            /* per pad: bit i = dl[pad][i] plays a Direction (not Forward); 0 = every read of
+                                    the pad is stock's but a new note's first */
 };
+/* A stock segment's byte the spawn clears (patches/filter.py: FUN_08065290's and FUN_08065550's spawn store the +0x3c
+   flag as a word, so +0x3d .. +0x3f, which stock never reads or writes, are 0 at every spawn). stretch_dsp.c sets it at
+   the note's first read: 0 = this read is the note's first (the trigger, when it sits on the slice's start) */
+#define SEG_MARK 0x3f
 
 /* bank 2: one clip segment read through a model; -1 = stock reads it */
 int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int n, int *used, float *frac, void *out,
              void **result);
+/* bank 2, through stretch_thunk.S (rn_hook) with bank 2 live: filter.c read_any's first question, every clip read.
+   The pad's Stretch model (str_clip), or a Slicer slice's Direction; -1 = stock reads it */
+int str_read_b2(float rate, uint8_t *pad, int32_t pos, int n, int *used, float *frac, void *out, void **result);
 
 /*
  * Render n output frames of a segment. start = the slice's first source frame (a change resets the state), span =

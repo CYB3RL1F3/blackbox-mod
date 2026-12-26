@@ -11,8 +11,9 @@
  * needle's end marks the setting itself. The pad editing view: its Main / LFO / LFO+ knobs and its list pages' rows
  * (Pan on Conf; Start, Length, Loop Start, Loop End on Pos); the Waveform screen (screen 0x12, view vtable 0x080f0004):
  * its four corner knobs; an FX cell's knob page (screens 0x23 / 0x24, view vtable 0x080f07bc: Delay, Reverb); the Mixer:
- * each pad's Level text and Pan marker. A sequence's slots are not followed (its sums run only in its player). Sound: unchanged (nothing here is read by the
- * engine). LFOs and the other non-MIDI sources are left out (the knobs would wobble).
+ * each pad's Level text and Pan marker; FX3's and FX4's knob pages (the same view, rows 3 / 4: fx34.h's targets); a
+ * sequence's screen (screen 0x1f..0x21, view vtable 0x080f0f50) and its step screen (screen 0x17, view vtable 0x080f0084):
+ * their Step Len and Step Count knobs. Sound: unchanged (nothing here is read by the engine). LFOs and the other non-MIDI sources are left out (the knobs would wobble).
  *
  * HOW, without one byte of bank 1:
  *  - once a GUI frame, wt_poll_b2 (bank 2, theme.c's compose hook, before the frame is drawn) calls ccv_frame. On any
@@ -32,13 +33,24 @@
  * 0x1a / 0x1c / 0x1d) read the pad's engine object (its pads in column order, 0x1390 bytes each, from engine + 0x10810
  * -> + 8: the floats FUN_080596b0 writes at + 0x128 / + 0x130 / + 0x138 for the pad's MIDI In channel). A CC above 119
  * never reaches the table (the engine ignores it too).
+ * A SEQUENCE: its player (vtable 0x080d0744, FUN_0805c518) has three sums, the modulation alone, which its slot dispatch
+ * @0x0805c108 binds for Step Count (+ 0x278, -1..1), Step Len (+ 0x2ac, 0..1) and Transpose (+ 0x2e0; on no knob these
+ * screens show); the binder FUN_0804e7fc hands it a CC's 0..1 copy (the -1..1 one only for Pitch and Filter). Step
+ * Count plays (int)(setting + 512 x sum), fused, 1..512 (FUN_0805d8c4 @0x0805dd14); Step Len the index + (int)(15 x the
+ * sum to the nearest 1/15), 0..14, when that is not 0 (FUN_0805cac0, FUN_0806fbd8). The slots are the active layer's
+ * (setting 0xc0 of layer 0's store picks it, as the app's set path FUN_0809fa50 does).
+ * LREC (liverec.h): an LREC slot is a hand on the knob, shown as a MIDI slot is: its lane's value (+ 4, the float the
+ * engine's sum reads) while its take plays (LR_U_PLAYING) on the lane's own pad, nothing otherwise.
  * CPU: GUI task only; the audio task runs none of it. Per frame on the two screens: one pass over the shown pads' MIDI
  * slots (a few loads each). Per change: a walk of the view's widgets. Per draw of a widget whose heard value differs:
  * one value format and a copy back.
  */
 #include <stdint.h>
+#include "fx34.h"
 #include "j3.h"
+#include "liverec.h"
 #include "padshape.h"
+#include "stepmod.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*setting_fn)(const void *store, int param);
@@ -60,6 +72,11 @@ typedef void (*vfn)(void);
 #define fw_cos      ((trig_fn)FN(0x080c7958))
 #define fw_sin      ((trig_fn)FN(0x080c7f4c))
 #define fw_pixel    ((pixel_fn)FN(0x0808f524))
+typedef int (*fmt_fn)(char *to, unsigned n, const char *fmt, ...);
+typedef void (*ltext_fn)(uint8_t *label, const char *text);
+#define fw_snprintf ((fmt_fn)FN(0x080c89f4))
+#define fw_lab_text ((ltext_fn)FN(0x080c3b98))     /* a label's text (+ 0x31, 31 characters at most) */
+#define STEP_LEN_NAMES ((const char *const *)0x080ecaa8u)   /* Step Len's list (its registration, FUN_0808c0d8) */
 
 #define GUI         (*(uint8_t *const volatile *)0x24002e6cu)
 #define GUI_VIEW    0x2b4
@@ -115,6 +132,8 @@ struct tgt {
 #define SUM_PITCH 1
 #define SUM_LEVEL 2
 #define SUM_POS 3
+#define SUM_STEPS 4     /* Step Count: the sum alone, -1..1; (int)(setting + k x sum), fused; lo..hi */
+#define SUM_STEPLEN 5   /* Step Len: the sum alone, 0..1, to the nearest 1/k; + (int)(k x that), lo..hi, unless 0 */
 #define LEVEL_OFF (-96000)
 static const struct tgt tgts[] = {
     {0x11, 0, SUM_WHOLE, 1000, 0, 1000},         /* Res */
@@ -144,8 +163,23 @@ static const struct tgt fx_tgts[] = {
     {0x37, 0, SUM_WHOLE, 1000, 0, 1000},         /* Reverb decay */
     {0x3a, 0, SUM_WHOLE, 1000, 0, 1000},         /* Damping */
     {0x3b, 0, SUM_WHOLE, 1000, 0, 1000},         /* Pre-delay */
+    /* FX3 / FX4 (rows 3 / 4, fx34.h FX34_MOD_TARGETS): the whole range per 1.0 of the sum, as the 0..1000 knobs above */
+    {0x166, 0, SUM_WHOLE, 15, 1, 16},            /* Bits */
+    {0x167, 0, SUM_WHOLE, 1000, 0, 1000},        /* Crush */
+    {0x168, 0, SUM_WHOLE, 1000, 0, 1000},        /* Drive */
+    {0x169, 0, SUM_WHOLE, 36000, -24000, 12000}, /* Gain: mdB */
+    {0x16a, 0, SUM_WHOLE, FL_RATES - 1, 0, FL_RATES - 1},     /* Rate: a step */
+    {0x16b, 0, SUM_WHOLE, 1000, 0, 1000},        /* Depth */
+    {0x16c, 0, SUM_WHOLE, 1900, -950, 950},      /* Feedback */
+    {0x16d, 0, SUM_WHOLE, FL_DELAYS - 1, 0, FL_DELAYS - 1},   /* Delay: a step */
 };
 #define NO_PAD 0xffu
+/* a sequence's (pad SEQ_PAD): its player's sums, the modulation alone (see the top) */
+static const struct tgt seq_tgts[] = {
+    {0x85, 0, SUM_STEPLEN, 15, 0, 14},           /* Step Len: its list index */
+    {0x86, 0, SUM_STEPS, 512, 1, 512},           /* Step Count */
+};
+#define SEQ_PAD 0xfeu
 
 #define LIVE_PADVIEW 1
 #define LIVE_MIXER 2
@@ -167,8 +201,8 @@ static struct ccv *state(void)
 
 static const struct tgt *tgt_of(unsigned id, unsigned pad)
 {
-    const struct tgt *t = pad < 16u ? tgts : fx_tgts;
-    int n = pad < 16u ? NT : (int)(sizeof fx_tgts / sizeof fx_tgts[0]);
+    const struct tgt *t = pad < 16u ? tgts : pad == SEQ_PAD ? seq_tgts : fx_tgts;
+    int n = pad < 16u ? NT : pad == SEQ_PAD ? 2 : (int)(sizeof fx_tgts / sizeof fx_tgts[0]);
     for (int i = 0; i < n; i++)
         if (t[i].id == id)
             return &t[i];
@@ -187,15 +221,45 @@ static void srcs_get(struct srcs *x)
     x->p0 = c && *(const uint32_t *)c == PADS_VT ? *(const uint8_t *const *)(c + 8) : 0;
 }
 
+/* LREC (src 0x2000..0x3fff): its lane's value while the take plays, on its own pad only (pad: col * 4 + row; a pasted
+   pad's copy of another pad's code, before liverec_eng.c gives it a lane of its own, shows nothing). Asked only for an
+   LREC code. No call in it (liverec_eng.c lr_lane_of's lookup, written out: the J3 block as padshape.c's
+   master_block_b2 / j3_block_b2 find it, its pool, the lane, its generation): source() stays a leaf, so its callers'
+   loops keep the registers they had (a call there costs every slot of every pass) */
+#define LR_PRISM_MEM (*(const uint32_t *)0x38800f70u)   /* padshape.c master_block_b2 (plain loads: source() stays a
+                                                          function of memory only, as before, for its callers) */
+#define LR_PRISM_CHECK (*(const uint32_t *)0x38800f74u)
+#define LR_MASTER_BYTES (0x56800u + 0x3e110u)
+static inline __attribute__((always_inline)) const float *lr_source(unsigned src, unsigned pad)
+{
+    if (pad >= 16u || LR_LANE(src) >= LR_LANES || !(*(const uint32_t *)0x580244e0u & (1u << 28)))
+        return 0;
+    uint32_t m = LR_PRISM_MEM;
+    if (m < 0xc0000000u || m >= 0xc4000000u - LR_MASTER_BYTES || (m ^ 0x5052534du) != LR_PRISM_CHECK)
+        return 0;
+    uint32_t j = *(const uint32_t *)(m + J3_PTR_OFFSET);
+    if (j < 0xc0000000u || j > 0xc4000000u - J3_BYTES)
+        return 0;
+    const struct lr_pool *p = ((const struct lr_state *)(j + J3_LREC))->pool;
+    if (!p || p->magic != LR_POOL_MAGIC)
+        return 0;
+    const struct lr_lane *l = &p->lane[LR_LANE(src)];
+    return l->bound != LR_FREE && l->gen == LR_GEN(src) && (l->ui & LR_U_PLAYING) &&
+           l->owner == LR_OWN_PAD((pad & 3u) * 4u + (pad >> 2)) ? &l->value : 0;
+}
+
 /* a MIDI source's value as the engine reads it; 0 = not a MIDI source (or nothing behind it). pad: 0..15, NO_PAD: CCs only */
 static const float *source(const struct srcs *x, unsigned src, int bi, unsigned pad)
 {
-    if (src & 0x8000u) {
-        unsigned cc = src & 0x7fu;
-        if (cc > 0x77u || !x->midi)
-            return 0;
-        const uint8_t *t = *(const uint8_t *const *)(x->midi + (bi ? 0x2f4u : 0x2b4u) + ((src >> 5) & 0x3cu));
-        return t ? (const float *)(t + cc * 8u + 4u) : 0;
+    if (src >= LR_SRC) {                      /* MIDI CC (0x8000 up), SEQ (0x4000 up), LREC (0x2000 up) */
+        if (src & 0x8000u) {
+            unsigned cc = src & 0x7fu;
+            if (cc > 0x77u || !x->midi)
+                return 0;
+            const uint8_t *t = *(const uint8_t *const *)(x->midi + (bi ? 0x2f4u : 0x2b4u) + ((src >> 5) & 0x3cu));
+            return t ? (const float *)(t + cc * 8u + 4u) : 0;
+        }
+        return src < STEPMOD_SRC ? lr_source(src, pad) : 0;   /* LREC; SEQ is no hand */
     }
     unsigned k = src - 0x1au;                 /* Mod Wheel 0, MIDI Vol 2, MIDI Pan 3 */
     if ((k != 0u && k != 2u && k != 3u) || !x->p0 || pad >= 16u)
@@ -235,6 +299,23 @@ static int heard_of(const uint8_t *store, unsigned pad, const struct tgt *t, int
             return 0;
         fr += t->hi;
         *out = p < 0 ? 0 : p > fr ? fr : p;
+        return 1;
+    }
+    if (t->mode >= SUM_STEPS) {
+        int h;
+        if (t->mode == SUM_STEPS) {
+            h = (int)__builtin_fmaf(sum < -1.0f ? -1.0f : sum > 1.0f ? 1.0f : sum, (float)t->k, (float)v);
+        } else {
+            const float q = 0.0666666701f;          /* FUN_0805cac0's 1 / 15 */
+            sum = sum < 0.0f ? 0.0f : sum > 1.0f ? 1.0f : sum;
+            h = (int)((float)(int)(sum / q + 0.5f) * q * (float)t->k);
+            if (!h) {
+                *out = v;
+                return 1;
+            }
+            h += v;
+        }
+        *out = h < t->lo ? t->lo : h > t->hi ? t->hi : h;
         return 1;
     }
     if (t->mode == SUM_PITCH)
@@ -360,6 +441,12 @@ static void rk_any(uint8_t *k, const uint8_t *dc, const void *clip, int whole)
     save(b, k + RK_B, RK_B_N);
     save(l, k + RK_C, RK_C_N);
     fw_rk_value(k, h);
+    if (t->mode == SUM_STEPLEN) {        /* a list: the setter leaves its value texts empty; the list's name for h */
+        char line[32];
+        fw_lab_text(k + 0x9c, STEP_LEN_NAMES[h]);
+        fw_snprintf(line, sizeof line, "%s %s", (const char *)(k + RK_C + LABEL_TEXT), STEP_LEN_NAMES[h]);
+        fw_lab_text(k + 0xf4, line);
+    }
     k[0x9c + LABEL_COLOUR] = PAL_CYAN;
     k[0xf4 + LABEL_COLOUR] = PAL_CYAN;
     if (whole)
@@ -396,8 +483,9 @@ static int driven(const struct slot *sl, unsigned n, unsigned id, unsigned pad)
     if (!tgt_of(id, pad))
         return 0;
     for (unsigned i = 0; i < n; i++)
-        if (sl[i].dest == id && ((sl[i].src & 0x8000u) || sl[i].src == 0x1au || sl[i].src == 0x1cu || sl[i].src == 0x1du))
-            return 1;
+        if (sl[i].dest == id && (sl[i].src >= LR_SRC ? sl[i].src >= 0x8000u || sl[i].src < STEPMOD_SRC
+                                                   : sl[i].src == 0x1au || sl[i].src == 0x1cu || sl[i].src == 0x1du))
+            return 1;                         /* a MIDI source or LREC (a hand) */
     return 0;
 }
 
@@ -416,11 +504,9 @@ static void mark_label(uint8_t *l)
 #define CELL_SAVE   0xc8
 #define CELL_SAVE_N 0xc0
 typedef void (*text_fn)(uint8_t *cell, const char *text);
-typedef int (*fmt_fn)(char *to, unsigned n, const char *fmt, ...);
 #define fw_cell_draw ((draw_fn)FN(0x080a43b8))
 #define fw_cell_text ((text_fn)FN(0x080a4e4c))
 #define fw_cell_pan  ((kv_fn)FN(0x080a4ec4))
-#define fw_snprintf  ((fmt_fn)FN(0x080c89f4))
 #define MX_FMT_NEG   (*(const char *const *)0x080b5c64u)   /* FUN_080b5b0c's own formats: "-%d.%01d" */
 #define MX_FMT_POS   (*(const char *const *)0x080b5c68u)   /* "+%d.%01d" */
 
@@ -525,6 +611,36 @@ static void mixer_frame(struct ccv *c, uint8_t *view)
 #define FV_REF      0x488
 #define FV_BIG0     0x490
 #define FX_STORES   (0x24020088u + 0x2fc0u)   /* an FX cell's store, 0x18 bytes a row */
+#define VT_SEQ      0x080f0f50u   /* a sequence's screen: its ref (u16 layer << 8 | row << 4 | col: the one it hands */
+#define SQ_REF      0x12ac        /* stock's store getter FUN_08097ce8) at + 0x12ac, its four corner knobs (Step Len, */
+#define SQ_KNOB0    0x728         /* Step Count, two without a setting) 0x2e0 apart */
+#define VT_STEPS    0x080f0084u   /* its step screen: its ref at + 0x38, its rows 0x328 apart */
+#define SS_REF      0x38
+#define SS_ROW0     0xb68
+#define SEQ_STORES  (0x24020088u + 0x1c00u)   /* + row * 0x370 + col * 0xb0 + layer * 0x2c (FUN_08097ce8) */
+
+/* the MIDI slots and their sources' values folded into sig (a function of its own: its loop keeps its registers) */
+static __attribute__((noinline)) uint32_t slots_sig(const struct slot *sl, unsigned n, unsigned pad, uint32_t sig)
+{
+    struct srcs x;
+    srcs_get(&x);
+    for (unsigned i = 0; i < n; i++) {
+        const float *s = source(&x, sl[i].src, 0, pad);    /* a CC's 0..1 copy: the -1..1 one moves with it */
+        if (s)
+            sig = (sig ^ ((uint32_t)sl[i].src << 16 | sl[i].dest) ^ (uint32_t)sl[i].amount ^ *(const uint32_t *)s) *
+                  0x01000193u + i;
+    }
+    return sig;
+}
+
+/* the followed views but the pad view and the Waveform screen, by their vtable: a multiplicative hash (3 bits) names the
+   one candidate, so one compare tells any other screen */
+#define VT_HASH(vt) ((uint32_t)(vt) * 0xa75dbu >> 29)
+static const uint32_t followed[8] = {
+    [VT_HASH(VT_MIXER)] = VT_MIXER, [VT_HASH(VT_FXVIEW)] = VT_FXVIEW, [VT_HASH(VT_SEQ)] = VT_SEQ,
+    [VT_HASH(VT_STEPS)] = VT_STEPS, [VT_HASH(VT_PADVIEW)] = VT_PADVIEW, [VT_HASH(VT_WAVE)] = VT_WAVE};
+_Static_assert((1u << VT_HASH(VT_MIXER) | 1u << VT_HASH(VT_FXVIEW) | 1u << VT_HASH(VT_SEQ) | 1u << VT_HASH(VT_STEPS) |
+                1u << VT_HASH(VT_PADVIEW) | 1u << VT_HASH(VT_WAVE)) == 0x7du, "the six followed views: six slots");
 
 /* wt_poll_b2, once a GUI frame (bank 2 live) */
 void ccv_frame(void)
@@ -534,28 +650,11 @@ void ccv_frame(void)
     if (!c)
         return;
     uint32_t vt = view ? *(const uint32_t *)view : 0u;
-    if (vt == VT_MIXER) {
-        mixer_frame(c, view);
-        return;
-    }
     unsigned id, pad, nbig = 0, big0 = PV_BIG0, nrow = 0, row0 = PV_ROW0, rstep = PV_ROW_N;
     uint32_t sig = 0;
     uint8_t *store;
-    if (vt == VT_FXVIEW) {
-        id = *(const uint16_t *)(view + FV_REF);
-        if ((id & 0xf0fu) != 0x300u || (id >> 4 & 0xfu) > 4u)
-            goto off;                    /* a sequence's or a section's page: not followed */
-        store = (uint8_t *)(FX_STORES + (id >> 4 & 0xfu) * 0x18u);
-        pad = NO_PAD;
-        nbig = 8;
-        big0 = FV_BIG0;
-    } else {
-        if (vt == VT_PADVIEW)
-            id = *(const uint16_t *)(view + PV_PAD);
-        else if (vt == VT_WAVE)
-            id = *(const uint16_t *)(view + WV_PAD);
-        else
-            goto off;
+    if (vt == VT_PADVIEW || vt == VT_WAVE) {
+        id = *(const uint16_t *)(view + (vt == VT_PADVIEW ? PV_PAD : WV_PAD));
         unsigned row = id >> 4, col = id & 0xfu;
         if (id > 0x33u || col > 3u)
             goto off;
@@ -571,6 +670,36 @@ void ccv_frame(void)
             row0 = WV_KNOB0;
             rstep = WV_KNOB_N;
         }
+    } else {
+        if (followed[VT_HASH(vt)] != vt)
+            goto off;                    /* any other screen */
+        if (vt == VT_MIXER) {
+            mixer_frame(c, view);
+            return;
+        }
+        if (vt == VT_FXVIEW) {
+            id = *(const uint16_t *)(view + FV_REF);
+            if ((id & 0xf0fu) != 0x300u || (id >> 4 & 0xfu) > 4u)
+                goto off;                /* a sequence's or a section's page: not followed */
+            store = (uint8_t *)(FX_STORES + (id >> 4 & 0xfu) * 0x18u);
+            pad = NO_PAD;
+            nbig = 8;
+            big0 = FV_BIG0;
+        } else {                         /* a sequence's screen or its step screen */
+            id = *(const uint16_t *)(view + (vt == VT_SEQ ? SQ_REF : SS_REF));
+            if ((id & 0xffccu) != 0x100u)
+                goto off;                /* a sequence: layer 1, row and column 0..3 */
+            store = (uint8_t *)(SEQ_STORES + (id >> 4 & 3u) * 0x370u + (id & 3u) * 0xb0u);
+            unsigned layer = (unsigned)fw_setting(store, 0xc0);
+            if (layer > 3u)
+                goto off;
+            store += layer * 0x2cu;
+            sig = (uint32_t)(uintptr_t)store;   /* another layer: another signature */
+            pad = SEQ_PAD;
+            nrow = 4;
+            row0 = vt == VT_SEQ ? SQ_KNOB0 : SS_ROW0;
+            rstep = vt == VT_SEQ ? WV_KNOB_N : PV_ROW_N;
+        }
     }
     if (vt != VT_PADVIEW) {              /* these views rebind their knobs in place: their ids into the signature */
         for (unsigned i = 0; i < nbig; i++)
@@ -580,15 +709,7 @@ void ccv_frame(void)
     }
     const struct slot *sl = *(const struct slot *const *)(store + 0x10);
     unsigned n = sl ? *(const uint16_t *)(store + 0x14) : 0u;
-    sig ^= id * 0x9e3779b1u ^ (uint32_t)(uintptr_t)view;
-    struct srcs x;
-    srcs_get(&x);
-    for (unsigned i = 0; i < n; i++) {
-        const float *s = source(&x, sl[i].src, 0, pad);    /* a CC's 0..1 copy: the -1..1 one moves with it */
-        if (s)
-            sig = (sig ^ ((uint32_t)sl[i].src << 16 | sl[i].dest) ^ (uint32_t)sl[i].amount ^ *(const uint32_t *)s) *
-                  0x01000193u + i;
-    }
+    sig = slots_sig(sl, n, pad, sig ^ id * 0x9e3779b1u ^ (uint32_t)(uintptr_t)view);
     if (c->live == LIVE_PADVIEW && c->sig == sig && c->view == view)
         return;
     c->sig = sig;

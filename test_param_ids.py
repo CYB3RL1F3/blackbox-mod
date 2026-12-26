@@ -76,5 +76,21 @@ for want, who, sym in ((0x144, "Theme", "theme_register"), (0x145, "Groove", "gr
     if sym in e.sym:                                       # only builds that have the feature
         check(f"{who} is on {want:#x}, once", sum(1 for i, _ in ours if i == want) == 1, [n for i, n in ours if i == want])
 
+# the MOD page's Seq / Glide rows (src/seqpage.c): registry lists bank 2 writes itself (no registration hook to run),
+# so their ids are held here: below the registry's 0x1f4 ids (FUN_0808c0a8 drops any other), never stock's, never ours
+import re as _re
+_ids = {k: int(v, 16) for k, v in _re.findall(r"#define (P_MODSEQ|P_MODGLIDE) (0x[0-9a-f]+)u", open("src/seqpage.c").read())}
+check("Seq / Glide (seqpage.c P_MODSEQ / P_MODGLIDE) on two ids below 0x1f4, free in stock and in ours",
+      len(_ids) == 2 and len(set(_ids.values())) == 2 and all(i < 0x1F4 and i not in stock and all(i != j for j, _ in ours)
+                                                              for i in _ids.values()), _ids)
+# 2.6: a Slicer slice's Direction (src/slicedir.h): the row P_DIR and the 8 words, registered by bank 2 (chopmode_b2.c),
+# each once, none stock's, none of the ids stock's set handler / the global cell act on (0x181..0x188, 0x19a, 0x1e5),
+# none of the other ids ours use unregistered (solo 0x1f1..0x1f3, Live 0x1f0)
+import os as _os
+_sd = {k: int(v, 16) for k, v in _re.findall(r"#define (P_DIRW\d|P_DIR)\s+(0x[0-9a-f]+)", open("src/slicedir.h").read())} \
+    if _os.path.exists("src/slicedir.h") else {}
+check(f"the slice Direction's 9 ids ({' '.join(hex(v) for v in sorted(_sd.values()))}): each registered once, free in "
+      f"stock, none special-cased", len(_sd) == 9 and all(sum(1 for i, _ in ours if i == v) == 1 for v in _sd.values())
+      and not set(_sd.values()) & (stock | set(range(0x181, 0x189)) | {0x19A, 0x1E5, 0x1F0, 0x1F1, 0x1F2, 0x1F3}), _sd)
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

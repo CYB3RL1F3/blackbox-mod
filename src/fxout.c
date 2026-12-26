@@ -6,6 +6,8 @@
  *   Level    -12 .. +12 dB (param 0x149, TYPE_DB, milli-dB), default +4 dB (picked in testing)
  *   Low Cut  Off, 30 .. 600 Hz, a 12 dB/oct high-pass on the wet only (param 0x14a), default Off
  *   Output   Out 1 / Out 2 / Out 3: which output the return is mixed into (param 0x148, 3.3.x), default Out 1 = stock.
+ *   Hi Cut   Off, 500 Hz .. 12 kHz, a 12 dB/oct low-pass on the wet only (P_HICUT, hicut.h; fx2_room.c, bank 2 live:
+ *            only then on the page), default Off
  *            The engine adds the delay's bus 10 and the reverb's bus 11 into Out 1's bus 0 (FUN_08053164 @0x08053506 /
  *            0x08053516, then the Master FX / compressor / clipper run on bus 0 only, then bus 0 / 1 / 2 go to
  *            Out 1 / 2 / 3 and all of them to Phones). fxret_mix adds it to bus 1 or 2 instead: such a return skips the
@@ -13,6 +15,8 @@
  *            are on Out 1 and the returns could not leave it.)
  * in its own cell's store, so both save with the preset. One pair of ids serves both cells: a setting is looked up in
  * the cell's own store, and the two cells' stores are separate.
+ * FX3 / FX4 (FX cell rows 3 / 4, fx34.c, bank 2) have the same page and the same four ids in their stores, at 0 dB,
+ * Off, Out 1, Off (how they came back before it); fx34.c runs them on their wet and heads their page CRSH OUT / FLNG OUT.
  *
  * Where it runs: FX1 = the delay slot's own bus right after the slot has run (munchi.cpp: the bus holds the wet and
  * nothing else then, which is what Motion already relies on), so every Type is covered, stock Delay included.
@@ -77,8 +81,10 @@ int b2_live(void);               /* cpu.c */
 
 struct fxout_state {
     uint32_t magic;
-    uint8_t page[2];                 /* 1 = the OUT page is up for that effect (0 delay, 1 reverb) */
-    uint8_t built;                   /* the page being built: 0 none of ours, 1 delay, 2 reverb (GUI task) */
+    uint8_t page;                    /* bit k: the OUT page is up for effect k + 1 (delay, reverb, FX3 or FX4: one
+                                        knob screen shows one cell, and opening another drops the page) */
+    uint8_t _p;                      /* (was the reverb's page flag: a state left by an older image reads as none) */
+    uint8_t built;                   /* the page being built: 0 none of ours, 1 delay, 2 reverb, 3 FX3 / FX4 (GUI) */
     uint8_t _r;
     float g[2];                      /* the gain each effect ended its last block at */
     int32_t cut[2];                  /* the Low Cut entry the filter state belongs to */
@@ -92,7 +98,7 @@ static void start(void)
     bkp_enable();
     if (S->magic == MAGIC)
         return;
-    S->page[0] = S->page[1] = 0;
+    S->page = 0;
     S->built = 0;
     for (int k = 0; k < 2; k++) {
         S->g[k] = 1.0f;
@@ -119,6 +125,9 @@ void fxout_defaults(void *store)
     fw_store_add(store, P_OUT_LEVEL, LEVEL_DEF);
     fw_store_add(store, P_OUT_CUT, 0);
     fw_store_add(store, P_OUT_DEST, 0);
+    fw_store_add(store, P_HICUT, HICUT_OFF);   /* the High Cut (fx2_room.c), last. In the store with bank 2 or without
+                                                  (registered either way, chopmode.c), so a project keeps its value; shown
+                                                  only with bank 2 live, on the OUT page */
 }
 
 /* fxret_thunk.S: replaces the engine's "Out 1 += this return" (FUN_0804da6c(out1, ret)); which = 0 delay, 1 reverb.
@@ -126,8 +135,9 @@ void fxout_defaults(void *store)
 typedef void *(*bus_fn)(void *bufs, int ch);
 #define fw_bus ((bus_fn)FN(0x0805f37c))
 /* stock's FUN_0804da6c(to, ret) through rename_thunk.S's dispatcher: with bank 2 live, fx34.c also runs FX3 / FX4 after
-   the reverb's return (tag 2) and adds their wet into Out 1 */
-void fx34_mix(void *dst, void *src, unsigned tag, void *out1);
+   the reverb's return (tag 2) and adds their wet into the output their OUT page picks; it gets the bus table (Out 1 is
+   its bus 0: stock's own Out 1 here, FUN_0805f37c(bufs, 0) @0x080534f0) */
+void fx34_mix(void *dst, void *src, unsigned tag, void *bufs);
 void fxret_mix(void *out1, void *ret, void *bufs, int which)
 {
     int dest = fw_setting((const void *)(APP_FX + (unsigned)(which & 1) * 0x18u), P_OUT_DEST);
@@ -137,7 +147,7 @@ void fxret_mix(void *out1, void *ret, void *bufs, int which)
         if (b)
             to = b;
     }
-    fx34_mix(to, ret, (unsigned)which + 1u, out1);
+    fx34_mix(to, ret, (unsigned)which + 1u, bufs);
 }
 
 /* 2^x for |x| < 8, to ~1e-4: whole part by exponent bits, fraction by a cubic */
@@ -161,12 +171,16 @@ static float level_gain(int mdb)
 }
 
 /*
- * One block of an effect's wet, in place. which: 0 = delay (48 kHz), 1 = reverb (29.8 kHz). store: that effect's
- * settings. Audio task. Level ramps from the last block's gain to this one's across the block (no zipper).
+ * One block of an effect's wet, in place. which: 0 = delay (48 kHz), 1 = reverb (29.8 kHz); + 2: the block is known to
+ * be all +0.0 (munchi.cpp: the delay rested), so with the filter at rest (+0.0) the result is the block itself, +0.0
+ * at any level, and the work is skipped once the level and filter state are kept (2.5, test_fxdr.py). store: that effect's settings. Audio task. Level ramps from the
+ * last block's gain to this one's across the block (no zipper).
  */
 void fxout_run(int which, const void *store, float *l, float *r, int n)
 {
-    if (which < 0 || which > 1 || n <= 0 || !l)
+    const int quiet = which >> 1;
+    which &= 1;
+    if (n <= 0 || !l)
         return;
     start();
     float g1 = store ? level_gain(fw_setting(store, P_OUT_LEVEL)) : 1.0f;
@@ -177,11 +191,18 @@ void fxout_run(int which, const void *store, float *l, float *r, int n)
     if (!(g0 > 0.0f && g0 < 8.0f))   /* also catches a NaN left in the state */
         g0 = g1;
     S->g[which] = g1;
-    if (cut != S->cut[which]) {      /* a different filter: start it from rest */
+    if (cut != S->cut[which]) {      /* switched on or off: the filter from rest (as stock's own filter on / off,
+                                        FUN_080601f8); another cut-off keeps its state, as stock's (no click a detent).
+                                        Without bank 2 every change starts from rest, as before (rule 12) */
+        if (!cut || !S->cut[which] || !b2_live())
+            for (int i = 0; i < 4; i++)
+                S->z[which][i] = 0.0f;
         S->cut[which] = cut;
-        for (int i = 0; i < 4; i++)
-            S->z[which][i] = 0.0f;
     }
+    typedef uint32_t __attribute__((may_alias)) bits;
+    const bits *zb = (const bits *)(const void *)S->z[0];   /* quiet: the delay's (which 0) */
+    if (quiet && !(zb[0] | zb[1] | zb[2] | zb[3]))
+        return;                      /* +0.0 in, +0.0 state: +0.0 out (times any level), the state stays +0.0 */
     if (cut) {
         const float *c = fxout_coef[which][cut - 1];
         float b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4];
@@ -217,17 +238,22 @@ void fxout_run(int which, const void *store, float *l, float *r, int n)
 
 /* ---- the page (GUI task) ---- */
 
-/* munchi_list, once it knows the cell: 1 = delay, 2 = reverb, 0 = neither. Returns 1 when it built the OUT page. */
+/* munchi_list, once it knows the cell: 1 = delay, 2 = reverb, 0 = neither (then FX cell rows 3 / 4, FX3 / FX4, are
+   told by their store, 3: fx34.c, with bank 2 live; without it nothing opens their page). Returns 1 when it built the
+   OUT page. */
+#define APP_FX3 (APP_FX + 3u * 0x18u)
 int fxout_list(void *list, const void *store, int which)
 {
     start();
+    if (!which && (unsigned)store - APP_FX3 <= 0x18u)
+        which = 3;
     S->built = (uint8_t)which;
-    if (which < 1 || which > 2 || !S->page[which - 1])
+    if (which < 1 || !(S->page >> (which - 1) & 1))
         return 0;
-    /* Level, Low Cut, Output; the reverb's also High Cut (fx2_room.c, bank 2 live) as the 4th knob, bottom right: Room's
-       own page is full, so this is where Room shows it */
+    /* Level, Low Cut, Output; and High Cut (fx2_room.c, bank 2 live) as the 4th knob, bottom right: its one place, for the
+       delay, every reverb Type and FX3 / FX4 (fx34.c runs their four) */
     static const uint16_t ids[4] = {P_OUT_LEVEL, P_OUT_CUT, P_OUT_DEST, P_HICUT};
-    unsigned k = which == 2 && b2_live() ? 4 : 3;
+    unsigned k = b2_live() ? 4 : 3;
     fw_list_clear(list);
     for (unsigned i = 0; i < k; i++)
         fw_list_add(list, ids[i], fw_setting(store, ids[i]));
@@ -249,7 +275,7 @@ void fxout_open(uint8_t *screen, const uint8_t *msg)
 {
     start();
     if (screen && msg && *(const uint16_t *)(screen + 0x367c) != *(const uint16_t *)(msg + 4))
-        S->page[0] = S->page[1] = 0;
+        S->page = 0;
     fw_screen_open(screen, msg);
 }
 
@@ -257,7 +283,7 @@ void fxout_open(uint8_t *screen, const uint8_t *msg)
 void fxout_leave(void)
 {
     start();
-    S->page[0] = S->page[1] = 0;
+    S->page = 0;
 }
 
 /* fx_screen_msg, after the rebuild: the tab (and, on the OUT page, the header) for what was built */
@@ -269,15 +295,15 @@ void fxout_after_build(uint8_t *screen)
     start();
     uint8_t *tab = screen + SCREEN_TAB;
     int which = S->built;
-    if (which < 1 || which > 2) {    /* a master / insert page: the tab as the constructor left it */
+    if (which < 1) {                 /* a master / insert page: the tab as the constructor left it */
         fw_label(tab, "");
         *(uint32_t *)(tab + BUTTON_ID) = 0;
         return;
     }
-    int out = S->page[which - 1];
+    int out = S->page >> (which - 1) & 1;
     fw_label(tab, out ? "FX" : "OUT");
     *(uint32_t *)(tab + BUTTON_ID) = OUT_TAB_ID;
-    if (out)
+    if (out && which < 3)            /* FX3 / FX4: fx34.c heads the page (CRSH OUT / FLNG OUT), before it is drawn */
         fw_label(screen + SCREEN_HEADER, which == 1 ? "DLY OUT" : "RVB OUT");
 }
 
@@ -288,8 +314,8 @@ int fxout_tap(const uint16_t *msg)
         return 0;
     start();
     int which = S->built;
-    if (which < 1 || which > 2)
+    if (which < 1)
         return 0;
-    S->page[which - 1] ^= 1;
+    S->page ^= (uint8_t)(1u << (which - 1));
     return 1;
 }

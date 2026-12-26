@@ -22,6 +22,9 @@ struct shape_info {
                                     Oscillator: -1) */
     int layers;                  /* how many layers past SHAPE_NOW (0: none, an Oscillator) */
     uint32_t sig;                /* changes whenever a picture of SHAPE_NOW would; never 0 */
+    uint32_t lkey;               /* what layers 1..layers are a function of (with n): equal keys, equal points for as
+                                    long as a layer is SHAPE_OK (a Wavetable: its table + 1, its table being drawn
+                                    the same each time from its number); 0: nothing to go by */
 };
 
 /* n points of one cycle from phase 0, -32767..32767 = -1..1 of full scale, as the pad plays it (not fitted: a screen
@@ -29,6 +32,7 @@ struct shape_info {
    read under the handshake with the disk task (wt_voice.c wt_table_in); an Oscillator's cycle is computed (no table). */
 int pad_shape_points(const uint8_t *store, int layer, int16_t *pts, int n, struct shape_info *info);
 
+uint8_t *master_block_b2(void);  /* master.c's master_block, as bank 2 finds it (0: none, or backup SRAM's clock off) */
 uint8_t *j3_block_b2(void);      /* j3.c's j3_block, as bank 2 finds it (it cannot call into the cave) */
 
 /* the two screens (bank 2) */

@@ -99,3 +99,20 @@ insert_info_thunk:
     mov     r3, r0
     pop     {r0, lr}
     bx      lr
+
+/*
+ * 2.6: the app's set posts a value to the engine (bl FUN_0804c59c @0x0809fbe2, FUN_0809fa50's shared post). With
+ * bank 2 live, insedit.c ins_post_b2 posts it the same way and then brings the edited pad's insert / LFO 2-3 /
+ * Stretch entry up to date (so the edit is heard in the next block); without it, stock's post, with every argument
+ * register, the two stack arguments and lr as the set left them (rename_thunk.S rn_hook).
+ */
+    .global ins_post
+    .thumb_func
+    .type ins_post, %function
+ins_post:
+    adr.w   r12, .Lins_post
+    b.w     rn_hook
+
+    .balign 4
+.Lins_post:
+    .word   0x0804c59d, ins_post_b2   /* stock's post; bank 2 adds the pad's entry (insedit.c) */

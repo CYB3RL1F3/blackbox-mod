@@ -22,7 +22,12 @@
  * And fx34.c's two (14 bytes each): stock's "bus += bus" where a pad's mix goes into its output bus (meter.c's thunk)
  * and where the delay / reverb returns go into Out 1 (fxout.c fxret_mix), which feeds FX3 / FX4 and adds their wet;
  * and the loader's "type and defaults" of a cell, after which FX cell rows 3 / 4 get FX3's / FX4's settings. The
- * audio-side one passes r2 / r3 on untouched (fx34_mix_b2's tag and Out 1) and touches no VFP register.
+ * audio-side one passes r2 / r3 on untouched (fx34_mix_b2's tag and the bus table) and touches no VFP register.
+ * And seqsrc.c's three (14 bytes each, audio task): the slot setups of Sample / Multi pads (envmod.c's calls of
+ * FUN_08056810), of Clip / Slicer pads (envmod.c's call of FUN_08067018) and of the delay / reverb (bl @0x0805218c),
+ * where a SEQ slot gets its state; without bank 2 stock's own setup (which drops a SEQ code: the slot does nothing).
+ * And seqpage.c's two (14 bytes each): a modulation source's name in preset.xml (savexml.c) and the loader's name to
+ * code, which add the SEQ source's "seq<N>g<G>" (without bank 2: stock's names alone, as before).
  */
     .syntax unified
     .thumb
@@ -75,6 +80,12 @@ rn_hook:
     HOOK eqx_cell
     HOOK fx34_mix
     HOOK fx34_type
+    HOOK seq_setup
+    HOOK seq_setup_b
+    HOOK seq_fx
+    HOOK sx_src_name
+    HOOK sx_src_code
+    HOOK dfill
 
     .balign 4
     .global rn_pairs             /* (for test_rename.py) */
@@ -102,8 +113,19 @@ rn_pairs:
 .Lfx_send:        .word 0x0804db4d, fx_send_b2          /* a pad's mix into an FX bus (bl @0x0805aa2a / 0x0805aa42 /
                                                            0x08068bb0 / 0x08068c04: the FX 1 / FX 2 sends; fxsend.c) */
 .Leqx_cell:       .word 0x08095afd, eqx_cell_b2         /* the loader's FX cell <modsource> reader (bl @0x08096f76):
-                                                           then the EQ record's points 5-60 (eqx.c) */
+                                                           then the EQ record's points 5-60 (eqx.c); and the pad
+                                                           cells' (bl @0x08096e7c): a Slicer's slice Directions */
 .Lfx34_mix:       .word 0x0804da6d, fx34_mix_b2         /* bus += bus (meter.c meter_add: a pad's mix into its output
                                                            bus; fxout.c fxret_mix: the returns into Out 1) */
 .Lfx34_type:      .word 0x08093f21, fx34_type_b2        /* a cell's type + defaults (bl @0x08095986, the loader): then
                                                            FX3 / FX4's defaults in rows 3 / 4 (fx34.c) */
+.Lseq_setup:      .word 0x08056811, seqsrc_setup_b2     /* a Sample / Multi pad's slot setup (envmod.c env_mod_setup) */
+.Lseq_setup_b:    .word 0x08067019, seqsrc_setup_b_b2   /* a Clip / Slicer pad's (envmod.c env_mod_setup_b) */
+.Lseq_fx:         .word 0x080519e1, seqsrc_fx_b2        /* the engine's FX cell slot setup (bl @0x0805218c: delay,
+                                                           reverb) */
+.Lsx_src_name:    .word 0x0808e3d1, sx_src_name_b2      /* a modulation source's xml name (savexml.c modsources):
+                                                           SEQ as "seq<N>g<G>" (seqpage.c) */
+.Lsx_src_code:    .word 0x0808e3f5, sx_src_code_b2      /* ... and back (bl @0x08095b9a / 0x0809632c, the loader's
+                                                           <modsource> readers) */
+.Ldfill:          .word 0x08041c69, dfill_b2            /* a rect fill's DMA2D set-up (bl @0x0808f95e, FUN_0808f920 on
+                                                           an orientation 1 surface): small L8 rects on the CPU (dfill.c) */

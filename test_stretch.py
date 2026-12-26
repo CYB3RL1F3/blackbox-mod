@@ -223,17 +223,25 @@ is_stock("joined mid-slice (model switched on while it played): stock until the 
 pad(); segment(0, int(5 * SPS), 5, active=0)
 is_stock("no live segment at that position: stock")
 
-# --- the model changed while a slice plays: stock for the rest of it (no jump back to the slice start)
-pad(); setting(1)
-segment(0, int(7 * SPS), 7)
-ok, used, frac, _, _ = read(int(7 * SPS), 0.0, 1.0)
+# --- the model changed while a slice plays. Owner-decided change (25 Dec 2026, "a Stretch model change applies from the
+# next slice"): the slice plays on through the model it started with, to its end, and the next slice takes the new one.
+# Up to the 2.6 base the rest of the slice went to stock's reader (a jump in the sound and the tempo).
+def mid_switch(to):
+    pad(); setting(1)
+    segment(0, int(7 * SPS), 7)
+    ok, used, frac, _, _ = read(int(7 * SPS), 0.0, 1.0)
+    setting(to)
+    segment(0, int(7 * SPS) + used, 7)
+    return read(int(7 * SPS) + used, frac, 1.0)
+
+
+a, b, c = mid_switch(1), mid_switch(2), mid_switch(0)           # c: the rest of it through stock's reader
+check("Smooth -> Keyframe in the middle of a slice: the slice plays on through Smooth, not stock's reader",
+      a == b and a[3] != c[3], (a == b, a[3] != c[3]))
 setting(2)
-setting(0)
-a = read(int(7 * SPS) + used, frac, 1.0)
-setting(2)
-segment(0, int(7 * SPS) + used, 7)
-b = read(int(7 * SPS) + used, frac, 1.0)
-check("Smooth -> Keyframe in the middle of a slice: stock's reader for the rest of it", a == b)
+l, r, _ = play(8, 1.0, 2)
+ml, _ = mac(int(8 * SPS + 0.5), 1.0, 2, 2 * N)
+check("...and the next slice plays through Keyframe", max(abs(x - y) for x, y in zip(l, ml)) < 2e-4)
 
 # --- a new slice after a mid-slice join: the model takes over
 pad(); setting(1)
@@ -423,6 +431,186 @@ e.uc.mem_write(SEG + 0x70 + 8, struct.pack("<q", 23300))
 ok, used, frac, l, r, res = readm(23300, 0.0, 1.0, 1)
 check("folded slice, Stretch changed mid-slice, read past the slice's source end (23300 > 23200): silence (not slice 4)",
       ok == 1 and max(abs(v) for v in l + r) == 0.0 and used == 256, (ok, used, max(abs(v) for v in l + r)))
+
+# ---- Stretch set to Stock mid-slice (owner 25 Dec: the fix approved at +2 instructions a Stock read at most): a folded
+# slice a model read stays silent past its source end, as the model switch above; every other Stock read is stock's own,
+# sample for sample with its bookkeeping: the same read with the note's byte (stretch_dsp.c SEG_FOLD) clear, which every
+# build reads stock's way
+SEG1 = SEG + 0x70
+FOLD = SEG1 + 0x3E                                # stretch_dsp.c SEG_FOLD, in the word every spawn clears (patches/filter.py)
+END = 18000 + 5200                                # the slice's source end
+b2n, b2on = [0], [False]
+e.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, u: b2n.__setitem__(0, b2n[0] + 1) if b2on[0] else None,
+              begin=0x08100000, end=0x081BFFFF)   # bank 2's instructions only (str_read_b2 and what it calls there)
+
+
+def newnote(model, slicer=1, reads=4, folded=True):
+    """seg 1 spawned on the slice [18000, 23200) under model (Stock: 0), the spawn's flag word cleared as FUN_08065290's
+    str.w does (fake_spawn leaves it), read `reads` blocks from its start, then Stretch set to Stock"""
+    setting(model)
+    spawn(18000, 6000, 5200, slicer=slicer)
+    if not folded:
+        e.uc.mem_write(MK + (Q * 4 + 1) * 16 + 13, b"\0")
+    e.uc.mem_write(SEG1 + 0x3C, bytes(4))
+    segment(1, 18000, 3)
+    pos, frac = 18000, 0.0
+    for _ in range(reads):
+        _, used, frac, _, _, _ = readm(pos, frac, 1.0, 1)
+        pos += used
+        e.uc.mem_write(SEG1 + 8, struct.pack("<q", pos))
+    setting(0)
+
+
+def rd(pos, frac=0.0, rate=1.0, n=N, ref=False):
+    """a read of seg 1 at pos (its out buffers filled with a pattern first); ref: the note's byte clear for this one read
+    (stock's own read), then put back. (ok, used, frac, result, samples of the result buffer)"""
+    keep = bytes(e.uc.mem_read(FOLD, 1))
+    if ref:
+        e.uc.mem_write(FOLD, b"\0")
+    e.uc.mem_write(SEG1 + 8, struct.pack("<q", pos))
+    fr = SEG1 + 0x1C
+    for buf, d, rr in ((SCR, SCRD, SCRR), (OUT, OUTD, OUTR)):
+        e.uc.mem_write(buf, struct.pack("<IIIIBB", 4096, 4096, d, rr, 0, 1))
+    for a in (SCRD, SCRR, OUTD, OUTR):
+        e.uc.mem_write(a, b"\x5a" * (4 * n))
+    e.uc.mem_write(VARS, struct.pack("<iI", -1, 0))
+    e.uc.mem_write(fr, struct.pack("<f", frac))
+    e.uc.reg_write(UC_ARM_REG_S0, fstr(rate))
+    for k, v in enumerate((n, VARS, fr, SCR, OUT, VARS + 4)):
+        e.w32(STACK + 4 * k, v)
+    e.uc.reg_write(UC_ARM_REG_R11, VOICE)
+    b2on[0], b2n[0] = True, 0
+    e.call("clip_read_b", PAD, 0, pos, 0, count=50_000_000)
+    b2on[0] = False
+    ok = e.uc.reg_read(UC_ARM_REG_R0)
+    used, res = struct.unpack("<iI", e.uc.mem_read(VARS, 8))
+    nfrac = struct.unpack("<f", e.uc.mem_read(fr, 4))[0]
+    dl, dr = (OUTD, OUTR) if res == OUT else (SCRD, SCRR)
+    smp = bytes(e.uc.mem_read(dl, 4 * n)) + bytes(e.uc.mem_read(dr, 4 * n))
+    e.uc.mem_write(FOLD, keep)
+    return ok, used, nfrac, res, smp
+
+
+def peak(smp):
+    return max(abs(v) for v in struct.unpack(f"<{len(smp) // 4}f", smp))
+
+
+for model, name in ((1, "Smooth"), (2, "Keyframe"), (3, "Cyclic")):
+    newnote(model)
+    a, r = rd(END + 100), rd(END + 100, ref=True)
+    check(f"Stretch {name} -> Stock mid-slice, folded slice: a read past its source end ({END + 100} > {END}) is silent "
+          f"(stock's own read there: slice 4, peak {peak(r[4]):.3f}), used / frac as stock's",
+          a[0] == 1 and a[4] == bytes(8 * N) and a[1:3] == r[1:3] and peak(r[4]) > 0.1, (a[:3], r[:3], peak(a[4])))
+newnote(1)
+check("... the note's byte is set by the model's reads", e.uc.mem_read(FOLD, 1) == b"\1")
+edge = [(p, rd(p) == rd(p, ref=True)) for p in (18000, 18000 + 2048, END - 256, END - 1)]
+check("... before the source end (18000, 20048, 22944, 23199): stock's own read, sample for sample",
+      all(ok for _, ok in edge), edge)
+a = rd(END)
+check("... at the source end exactly (23200): silent", a[4] == bytes(8 * N) and a[1] == N, a[:3])
+s0 = e.r32(AREA + 4)                              # struct str_bank's seq: the model slots' clock
+rd(END - 1024)
+rd(END + 100)
+check("... a Stock read of the folded note leaves the model slots' clock (b->seq) as it was", e.r32(AREA + 4) == s0,
+      (s0, e.r32(AREA + 4)))
+
+# random positions, fractions, rates and lengths over each model's note: silent from the source end on, stock's own read
+# sample for sample before it. The silent read's bookkeeping is str_quiet's, as every other quiet fallback's: used as
+# stock's, frac = p - (int)p with p = frac + n x rate in one float32 rounding (vfma); stock's own frac can differ in its
+# last bits (it steps per frame), which only the silent rest of the note carries
+import random
+from fractions import Fraction
+rnd = random.Random(20261225)
+
+
+def f32(x):
+    return struct.unpack("<f", struct.pack("<f", float(x)))[0]
+
+
+bad, nq = [], 0
+for model in (1, 2, 3):
+    newnote(model)
+    for _ in range(40):
+        p = rnd.randrange(18000, 30000)
+        f = struct.unpack("<f", struct.pack("<f", rnd.random()))[0]
+        rt = struct.unpack("<f", struct.pack("<f", rnd.uniform(0.25, 2.0)))[0]
+        n = rnd.choice((1, 2, 7, 64, 128, 256))
+        a, r = rd(p, f, rt, n), rd(p, f, rt, n, ref=True)
+        if p >= END:
+            nq += 1
+            q = f32(Fraction(n) * Fraction(rt) + Fraction(f))
+            good = a[0] == 1 and a[4] == bytes(8 * n) and a[1] == r[1] == int(q) and a[2] == f32(q - int(q))
+        else:
+            good = a == r
+        if not good:
+            bad.append((model, p, f, rt, n, a[:3], r[:3]))
+check(f"random reads after the switch (120: {nq} past the end): silent past it, stock's own read before it", not bad, bad[:3])
+
+# the reads it must leave alone: stock's own, sample for sample (the same read with the byte clear)
+newnote(0)
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("a note spawned on Stock: its byte 0, a read past the source end is stock's own (slice 4)",
+      e.uc.mem_read(FOLD, 1) == b"\0" and a == r and peak(a[4]) > 0.1, (a[:3], r[:3]))
+newnote(1, folded=False)
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("a model's note whose record is not folded: its byte 0, stock's own read past the end",
+      e.uc.mem_read(FOLD, 1) == b"\0" and a == r and peak(a[4]) > 0.1, (a[:3], r[:3]))
+newnote(1)
+spawn(18000, 6000, 5200)                          # the next spawn on seg 1, Stock: its flag word cleared, as stock's spawn
+e.uc.mem_write(SEG1 + 0x3C, bytes(4))
+segment(1, 18000, 3)
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("the segment spawned again on Stock: its byte 0 again, stock's own read past the end",
+      e.uc.mem_read(FOLD, 1) == b"\0" and a == r and peak(a[4]) > 0.1, (a[:3], r[:3]))
+e.uc.mem_write(FOLD, b"\1")                      # a byte set with no record (a spawn Stock made): nothing to keep
+a = rd(END + 100)
+check("the byte set with no record behind it: stock's own read", a == r, (a[:3], r[:3]))
+newnote(1)
+e.uc.mem_write(SEG1 + 0x10, struct.pack("<q", 30000))
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("a folded note with a segment end set (stock fades it): stock's own read, as str_clip's fallback", a == r, (a[:3], r[:3]))
+newnote(1, slicer=0)
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("a Clip on Sync = Slice (kind CLIP), Smooth -> Stock: silent past the source end, stock's own read before it",
+      a[4] == bytes(8 * N) and a[1:3] == r[1:3] and peak(r[4]) > 0.1 and rd(END - 1) == rd(END - 1, ref=True),
+      (a[:3], r[:3]))
+setting(0)
+pad(); segment(0, int(2 * SPS), 2)
+e.uc.mem_write(VARS + 4 + 0x22, b"\1")           # a frac outside the pad's segments with that byte set (no unit caller)
+a = read(int(2 * SPS), 0.0, 1.0)
+e.uc.mem_write(VARS + 4 + 0x22, b"\0")
+check("a Stock read with frac outside the pad's segments and that byte set: stock's own read",
+      a == read(int(2 * SPS), 0.0, 1.0))
+
+# cost (bank 2's instructions a Stock read; stock's reader not counted). The base: 120 a Slicer read, 113 a Clip read
+newnote(0)
+rd(END - 1024)
+c_slicer = b2n[0]
+pad(); segment(0, int(2 * SPS), 2)
+b2on[0], b2n[0] = True, 0
+read(int(2 * SPS), 0.0, 1.0)
+b2on[0] = False
+c_clip = b2n[0]
+print(f"     bank 2 instructions a Stock read: Slicer {c_slicer}, Clip {c_clip}")
+check(f"cost: a Stock read, at most 2 more bank 2 instructions than the base (owner 25 Dec): Slicer {c_slicer} (<= 122), "
+      f"Clip {c_clip} (<= 115)", c_slicer <= 122 and c_clip <= 115, (c_slicer, c_clip))
+
+# WITHOUT BANK 2: no record, nothing folded, the byte never read: stock's own read everywhere
+saved = bytes(e.uc.mem_read(0x08100000, 0x40000))
+e.uc.mem_write(0x08100000, b"\xff" * 0x40000)    # BBEXTRA.BIN never written
+e.meter_up()
+newnote(1)
+rec = mk(Q, 1)
+a, r = rd(END + 100), rd(END + 100, ref=True)
+check("without bank 2: Smooth records nothing (kind 0), the hold unfolded (4800 / 900), the byte 0, stock's own read "
+      "past the end (slice 4)", rec[3] == 0 and e.r32(SEG1 + HOLD) == 4800 and e.r32(SEG1 + TAIL) == 900 and
+      e.uc.mem_read(FOLD, 1) == b"\0" and a == r and peak(a[4]) > 0.1, (rec, a[:3], r[:3]))
+e.uc.mem_write(MK + (Q * 4 + 1) * 16, struct.pack("<iiiBB", 18000, 5200, 6000, 1, 1))
+e.uc.mem_write(FOLD, b"\1")
+a = rd(END + 100)
+check("without bank 2: a folded record and the byte set (planted): stock's own read", a == r, (a[:3], r[:3]))
+e.uc.mem_write(0x08100000, saved)
+e.meter_up()
 
 img = open(IMAGE, "rb").read()
 check("Slicer POS page: 'Stretch:' (0x14c) in the last slot of both table copies",

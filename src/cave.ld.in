@@ -43,6 +43,7 @@ SECTIONS {
    */
   .cave   : {
     *(.text .text.* .rodata .rodata.*)
+    *(.diag .diag.*)   /* FAULT_SHOW's screen (fault.c), last: its code moves nothing else in the cave */
   } > CAVE
   /DISCARD/ : { *(.data .data.* .bss .bss.* COMMON .ARM.exidx* .comment) }
 }

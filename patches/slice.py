@@ -83,6 +83,8 @@ PATCHES = [
     hook(0x080A5A5A, 0x080BD74E, "chop_show_wave"),     # the Waveform screen's Mode popup highlight
     hook(0x080B8AA2, 0x080BD74E, "chop_show_pad"),      # the pad view's Mode popup highlight
     hook(0x080B8956, 0x08098D40, "chop_pages"),         # the pad view's pages: Chop + Roll on ChopShop's POS page
+    hook(0x080C523A, 0x08098D40, "chop_pages"),         # the Tools view's pages (FUN_080c5180): with bank 2, Monitoring
+                                                        # last on Main (monitor.c); without it stock's page (2.6)
     hook(0x0809DD28, 0x08093ECC, "chop_header_mode"),   # a fresh WAV header's mode: ChopShop stays ChopShop
     hook(0x0809DEF2, 0x080B5758, "chop_header_post"),   # ... and its refresh: chop the new sample
 ]

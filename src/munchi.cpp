@@ -65,6 +65,7 @@ int b2_present(void);            /* cpu.c: the same question for the Type list's
 void fxout_register(void *table);                         /* fxout.c: the FX OUT page's Level + Low Cut */
 void fxout_defaults(void *store);
 void fxout_run(int which, const void *store, float *l, float *r, int n);
+int fx_type(const void *store, unsigned param);   /* fxtype_thunk.S: stock's settings lookup, or bank 2's fx_type_b2 */
 int fxout_list(void *list, const void *store, int which);
 void fxout_before_build(void);
 void fxout_after_build(uint8_t *screen);
@@ -344,17 +345,16 @@ void munchi_list(void *list, void *store)
     DROP_GUI(19, 0);                        /* GUI: the fill returned */
     int cell = (*(cell_type_fn *)*(uint8_t **)store)(store);
     if (fxout_list(list, store, cell == CELL_DELAY ? 1 : cell == CELL_REVERB ? 2 : 0))
-        return;                             /* the OUT page: Level, Low Cut (fxout.c) */
+        return;                             /* the OUT page: Level, Low Cut, Output, Hi Cut (fxout.c) */
+    fw_list_remove(list, P_HICUT);          /* the High Cut (fx2_room.c, hicut.h): on the OUT page only, as Low Cut */
     if (cell == CELL_REVERB) {               /* Room's four settings only when Type is Room */
         if (fw_setting(store, P_FX2_TYPE) != ROOM)
             for (unsigned id = P_ROOM_FIRST; id <= P_ROOM_LAST; id++)
                 fw_list_remove(list, id);
-        if (!b2_live())
-            fw_list_remove(list, P_HICUT);  /* the High Cut (fx2_room.c, hicut.h) runs in bank 2: off the page without it */
         return;
     }
     if (cell == 0)                          /* FX3 / FX4 (type-0 rows 3 / 4, fx34.c): their four knobs, not the sends. */
-        *(uint32_t *)list = 4;              /* Only reached with bank 2 (FX 3 / FX 4 page), which keeps 20 entries there */
+        *(uint32_t *)list = 4;              /* Only reached with bank 2 (FX 3 / FX 4 page), which keeps 23 entries there */
     if (cell != CELL_DELAY)
         return;
     int type = fw_setting(store, P_TYPE);
@@ -482,7 +482,8 @@ static int delay_slot(uint8_t *obj, uint32_t *bufs)
                                            fault class the recorder cannot survive, so watch for it instead */
     DROP(1, row);                       /* in, before the settings read: 3.2.p had no step 1, so a hang before the
                                            clear left a stale crumb that read as whatever ran last */
-    unsigned alg = row < 5 ? (unsigned)fw_setting(store, P_TYPE) : ALG_DELAY;
+    unsigned alg = row < 5 ? (unsigned)fx_type(store, P_TYPE) : ALG_DELAY;   /* (fxtype_thunk.S: 2.6, a switch plays
+                                                                              the old Type one more block, fading out) */
     if (alg >= ALGS)
         alg = ALG_DELAY;
     DROP(12, alg);                      /* the settings read returned: a spin inside it stops at step 1 */
@@ -636,10 +637,15 @@ int munchi_process(uint8_t *obj, uint32_t *bufs)
     if (n > MAXN)
         n = MAXN;
     float *l = nullptr, *r = nullptr;
-    if (n > 0)
+    int quiet = 0;
+    if (__builtin_expect(n > 0, 1)) {
+        /* still marked empty (+0x10): nothing came in and the stock delay rested (its 60 s rule, FUN_080548c8
+           @0x080549a4), so fw_ptrs fills it with +0.0 and fxout_run can skip its work (2.5) */
+        quiet = ((const uint8_t *)bus)[0x10] << 1;
         fw_ptrs(bus, &l, &r);
+    }
     if (l)
-        fxout_run(0, (const void *)(APP_FX + row * 0x18u), l, r, n);
+        fxout_run(quiet, (const void *)(APP_FX + row * 0x18u), l, r, n);
     return rc;
 }
 

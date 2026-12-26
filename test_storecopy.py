@@ -3,12 +3,12 @@ per-kind store capacity (RAM, 12-21) that rests on it.
 
 A settings store is {vtable, entries @+4, type @+8, count @+0xA, capacity @+0xC}; its entries are 8 bytes each. Stock
 copies one store into another in sixteen places with a plain memcpy of count x 8 bytes - the destination's capacity is
-never looked at. CYBERBOX gives 110 entries to the 69 cell stores a pad's settings can reach (the 60 pad slots of the 3
+never looked at. CYBERBOX gives 118 entries to the 69 cell stores a pad's settings can reach (the 60 pad slots of the 3
 data blocks, the pad getter's dummy app+0x8cf8, the pad clipboard app+0x8d78, the mode-change snapshot app+0x8da8, the
-3 views; and the 3 song cells, FUN_08093f20's own site kept at 110 as a fail-safe) and 96, JOEBOX 2's, to the other 366
+3 views; and the 3 song cells, FUN_08093f20's own site kept at 118 as a fail-safe) and 96, JOEBOX 2's, to the other 366
 (layers, sections, FX, seqmod, the UNDO / scratch / clipboard layers and sections: patches/duck.py, FUN_080949e4's two
 entries); the three global stores are 96 too (0x08094822: app + 0x8c90, the disk object's + 0x2c4 and + 0x2d8). That is
-safe only while no copy goes from a 110-entry store into a smaller one: a Sample pad holds 110 entries, a copy of one
+safe only while no copy goes from a 118-entry store into a smaller one: a Sample pad holds 110 entries (up to 118 with a Slicer's slice Directions), a copy of one
 into a 96-entry store writes past its buffer into the permanent SDRAM beside it, on every unit.
 
 Run real, in one emulator, from the reset handler (fwrig.py: the same boot as test_bootmem.py, bank 2 live): every
@@ -26,10 +26,10 @@ and load, and the app's project save / load requests.
 The flows also take invalid cells (rows 4..7, columns 5..15: the getters' dummies) through pads, sequences, mode
 changes and the grid, section insert / delete / copy / paste, and a crafted project (a Sample pad's settings on a
 pattern layer cell, a pad cell in another layer: those cells keep 96 of the pad's settings, as on JOEBOX 2).
-Checked: the census (69 stores at 110, each one a pad slot, a pad-reachable app store, a view or a song; 366 + the 3
+Checked: the census (69 stores at 118, each one a pad slot, a pad-reachable app store, a view or a song; 366 + the 3
 globals at 96; the 2,304 asset stores at 10), every site exercised and nothing past a capacity or a buffer, THE
 INVARIANT (a 96-entry global store is only ever copied to or from another of the three), THE KIND INVARIANT (no raw
-copy from a 110-entry store into a 96-entry one, at any of the sixteen sites), no setting dropped by a 96-entry store
+copy from a 118-entry store into a 96-entry one, at any of the sixteen sites), no setting dropped by a 96-entry store
 (but in the crafted project's mismatched cells), and the stores first created after the boot (only the Sequence Grid
 clipboard's 4, at 96). NOB2=1 runs it all with bank 2 not live (the Sequence Grid clipboard's checks are then skipped).
 Without running anything: every reference to the eight functions holding the sixteen sites, in the image and in bank
@@ -158,7 +158,7 @@ def memcpy():
     if n and not d_ent:
         bad.append(("into a store with no entries", hex(site), name(ds)))
     if s_cap > d_cap:
-        kind_bad.append(("A 110-ENTRY STORE COPIED INTO A SMALLER ONE", hex(site), name(ds), d_cap, name(ss), s_cnt, s_cap, b.stage))
+        kind_bad.append(("A 118-ENTRY STORE COPIED INTO A SMALLER ONE", hex(site), name(ds), d_cap, name(ss), s_cnt, s_cap, b.stage))
     kinds[(hex(site), s_cap, d_cap)] += 1
     if s_cnt > d_cap or s_cnt > s_cap:
         bad.append(("COUNT PAST A CAPACITY", hex(site), name(ds), d_cap, name(ss), s_cnt, s_cap, b.stage))
@@ -221,15 +221,15 @@ def role(st):
     return "other"
 
 
-roles110 = collections.Counter(role(st) for st, (_, c, _) in stores.items() if c == 110)
+roles118 = collections.Counter(role(st) for st, (_, c, _) in stores.items() if c == 118)
 roles96 = collections.Counter(role(st) for st, (_, c, _) in stores.items() if c == 96)
-print("     110:", dict(roles110), " 96:", dict(roles96), " blocks", [hex(x) for x in blocks], "views", [hex(v) for v in VIEWS])
-check(f"the census: {len(stores):,} stores - {caps[110]} at 110 (every pad slot of the 3 blocks, the pad getter's dummy, "
+print("     118:", dict(roles118), " 96:", dict(roles96), " blocks", [hex(x) for x in blocks], "views", [hex(v) for v in VIEWS])
+check(f"the census: {len(stores):,} stores - {caps[118]} at 118 (every pad slot of the 3 blocks, the pad getter's dummy, "
       f"the pad clipboard, the mode snapshot, the 3 views; the 3 songs), {caps[96]} at 96 (the 366 other cell stores, "
       f"the 3 globals), {caps[10]:,} asset stores at 10",
-      set(caps) == {110, 96, 10} and roles110 == {"pad": 60, "app-pad": 3, "view": 3, "song": 3} and caps[110] == 69
+      set(caps) == {118, 96, 10} and roles118 == {"pad": 60, "app-pad": 3, "view": 3, "song": 3} and caps[118] == 69
       and caps[96] == 366 + 3 and caps[10] == 2304 and not {"pad", "view", "app-pad", "song"} & set(roles96)
-      and len(blocks) == 3 and len(VIEWS) == 3, (dict(caps), dict(roles110), dict(roles96)))
+      and len(blocks) == 3 and len(VIEWS) == 3, (dict(caps), dict(roles118), dict(roles96)))
 # ---------------------------------------------------------------- the GUI task, without the audio task
 armed = {"on": False}
 
@@ -403,7 +403,7 @@ check(f"(the check itself: a planted raw copy of a Sample pad's store, {n_pad} s
       f"is caught - count past the capacity, past the buffer's end, a crossing)", n_pad > 96 and {x[0] for x in planted[0]}
       >= {"COUNT PAST A CAPACITY", "past the end of a store's buffer"} and ("disk+0x2d8", "app+0x1840") in planted[1]
       and crossings(planted[1]) == {("disk+0x2d8", "app+0x1840"): 1}, planted)
-check("(... and the kind check catches it too: a 110-entry store raw-copied into a 96-entry one)",
+check("(... and the kind check catches it too: a 118-entry store raw-copied into a 96-entry one)",
       len(planted_kind) == 1 and planted_kind[0][2:4] == ("disk+0x2d8", 96), planted_kind)
 
 # ---------------------------------------------------------------- pads: COPY / CUT / PASTE / CLEAR
@@ -683,7 +683,7 @@ check(f"every reference to the eight functions holding the sixteen sites is one 
       f"stock's argument set-up in front of it (a hook's bl aside), or in code of ours a flow above ran it from ({new}): "
       f"nothing copies stores that no flow here runs", len(stock_refs) > 20 and not changed and not unrun,
       (changed, unrun, sorted(ran)))
-check(f"THE KIND INVARIANT: no raw copy from a 110-entry store into a 96-entry one, at any of the sixteen sites "
+check(f"THE KIND INVARIANT: no raw copy from a 118-entry store into a 96-entry one, at any of the sixteen sites "
       f"({ {k: v for k, v in kinds.items()} })", not kind_bad, kind_bad[:6])
 print("     FUN_08094bb2 / FUN_08094bce call sites run:", dict(bb2_sites))
 print("     settings dropped (store_add at capacity), by (capacity, stage):", dict(drops))

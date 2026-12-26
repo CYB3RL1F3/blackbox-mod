@@ -13,13 +13,18 @@ mkdir -p out out/obj
 
 # The files that live in bank 2. Leaf DSP only: nothing the engine reaches before bank 2 has been checked, and
 # nothing holding state that bank 1 needs at boot.
-BANK2_SRCS="prism confetti insert_dsp rev4 smash relapse motion tapescam splash_img transient fx2_room compm clip vhs filter_dsp s950 rta_dsp stretch_dsp tempo_dsp chop_dsp chop_place wt_dsp wt_voice padcol_draw wavelabel live_b2 seqclip_b2 padshape wtshape wtwave wtknob osc_dsp chopmode_b2 rename emptypad wavetable_b2 ccvis fxsend eqx crusher flanger fx34"   # smash relapse motion: 3.3.o, for room in bank 1; splash_img: 3.3.t, the boot graphic (data only)
+BANK2_SRCS="prism confetti insert_dsp rev4 smash relapse motion tapescam splash_img transient fx2_room compm clip vhs filter_dsp s950 rta_dsp stretch_dsp tempo_dsp chop_dsp chop_place wt_dsp wt_voice padcol_draw wavelabel live_b2 seqclip_b2 padshape wtshape wtwave wtknob osc_dsp chopmode_b2 rename emptypad wavetable_b2 ccvis fxsend eqx crusher flanger fx34 seqsrc seqpage pitch_dsp"   # smash relapse motion: 3.3.o, for room in bank 1; splash_img: 3.3.t, the boot graphic (data only)
 # BANK 2 IS FOR LEAF DSP ONLY. A function the firmware reaches through a patched call site must stay in bank 1,
 # or a bad bank 2 faults before anything can check it - which is how 3.2.m's first cut would have boot-looped.
 # munchi.o holds munchi_process, munchi_register, munchi_list and fx_screen_msg, all hooks, so it stays in bank 1;
 # 3.3.y split Munchi's engine out into munchi_dsp.cpp, which goes up.
 BANK2_OBJS="out/munchi_dsp.o"
-BANK2_SRCS="$BANK2_SRCS touchload"   # the sample browser's tap to load: GUI code reached only through a vtable bank 2 installs
+BANK2_SRCS="$BANK2_SRCS touchload stepmod monitor gran_b2 dfill euclid"   # the sample browser's tap to load: GUI code reached only through a vtable bank 2 installs; monitor: the title bar readout, the same way
+BANK2_SRCS="$BANK2_SRCS pixels"   # stock's outline / line / glyph draws without a set-pixel call per pixel (GUI, through pixels_thunk.S)
+BANK2_SRCS="$BANK2_SRCS euclid_draw"   # the EUCLID editor's rings and panel (GUI only, called from bank 2)
+BANK2_SRCS="$BANK2_SRCS ratchet_play"   # the ratchets' hits (audio: seqfix.c seq_play -> rt_play_b2, bank 2 live only)
+BANK2_SRCS="$BANK2_SRCS liverec_eng liverec_xml liverec_ui"   # LIVE REC (src/liverec.h): reached only from bank 2 (seqsrc.c, seqpage.c, wavetable_b2.c)
+BANK2_SRCS="$BANK2_SRCS insedit"   # a pad's insert / LFO 2-3 / Stretch edit reaches the engine at once (GUI: insert_thunk.S ins_post, rn_hook)
 
 # The objects that go where stock's dead preset writer was (src/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
 # fails if one outgrows its region). Plain bank-1 code: anything may go here, hooks included. rotate, modes_thunk,
@@ -50,8 +55,16 @@ fi
 # WT=0 / OSC=0: the Wavetable / Oscillator pad mode left out of the Mode list (a build that goes out before its engine is in)
 [ "${WT:-1}" = 1 ] || CFLAGS="$CFLAGS -DWT_OFF=1"
 [ "${OSC:-1}" = 1 ] || CFLAGS="$CFLAGS -DOSC_OFF=1"
-# FAULT_SHOW=1: a crash or a watchdog reset draws its record on the screen and holds, instead of resetting (fault.c)
+# FAULT_SHOW=1: a crash or a watchdog reset draws its record on the screen and holds, instead of resetting (fault.c). RELEASE=1 builds it in unless FAULT_SHOW=0 is given:
+# the release ships with the screen, under its own name (src/release.h). A plain dev build leaves it out.
+if [ "${RELEASE:-0}" = 1 ] && [ -z "${FAULT_SHOW:-}" ]; then
+  FAULT_SHOW=1
+  CFLAGS="$CFLAGS -DFAULT_SHOW_RELEASE=1"
+fi
 [ "${FAULT_SHOW:-0}" = 1 ] && CFLAGS="$CFLAGS -DFAULT_SHOW=1"
+# DIAG_RESTART=1 (with FAULT_SHOW): the card loader's restart shows its record (bbbbbbbb) for ~8 s first. Left out of the
+# shipped CYBER2.5: with it, its RELEASE image is over the installer's limit (fault.c)
+[ "${DIAG_RESTART:-0}" = 1 ] && CFLAGS="$CFLAGS -DDIAG_RESTART=1"
 # USB_DIAG=1: TOOLS shows the USB device's state and the HSI48 error instead of the load (usbdev.c)
 [ "${USB_DIAG:-0}" = 1 ] && CFLAGS="$CFLAGS -DUSB_DIAG=1"
 # SLICE_DIAG=1: per-trigger rows for clip / slicer voices in SDRAM, read with measure/slice_diag.py (filter.c). Debug only.
@@ -71,6 +84,7 @@ OBJS=""
 for f in src/*.c; do
   b=$(basename "$f" .c)
   OPT=""; [ "$b" = wt_dsp ] && OPT=-O2   # the Wavetable render: -O2 for the whole file, not just its pragma's (test_wtrender.py)
+  [ "$b" = pitch_dsp ] && OPT=-ffp-contract=off   # stock's operations exactly, nothing fused but its own (test_pitchpair.py)
   arm-none-eabi-gcc $CFLAGS $OPT -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
@@ -88,6 +102,9 @@ D1_PAT=""
 for b in $DEAD1_SRCS; do D1_PAT="$D1_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
 D2_PAT=""
 for b in $DEAD2_SRCS; do D2_PAT="$D2_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
+# 2.5: live.c's read-only tables (its .rodata, 16 bytes) fill DEAD2's last bytes: the same data, read the same way
+# (through their addresses in literal pools), 16 bytes out of the cave, whose *(.rodata) no longer takes them
+D2_PAT="$D2_PAT out/obj/live.o(.rodata)"
 sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D2_PAT|" src/cave.ld.in > out/cave.ld
 
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostdlib \

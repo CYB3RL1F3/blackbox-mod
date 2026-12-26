@@ -7,7 +7,8 @@
 - wt_render_set, what wt_voice_read calls: the samples it answers for (mono: all n) bit for bit what wt_render adds
   into a zeroed buffer, the rest of the buffer untouched (wt_voice_read clears it), the voice left exactly as wt_render leaves it;
 - what it costs a sample at Unison 3 / 5 / 7 (Detune 12) and Detune 0, Sweep 0 and on, under pinned ceilings (the
-  engine of before: 169 / 296 / 388 and 87, without the buffer clearing it needed on top);
+  engine of before: 169 / 296 / 388 and 87, without the buffer clearing it needed on top; CYBERBOX 2.3, Sweep on:
+  146 / 231 / 311 and 66, each over its ceiling now);
 - j3_xml_default: every id of j3_xml.c's table still answered as before (per cell type), ids around and outside it
   not, and an id outside it (most of what a save asks about) answered in a few instructions instead of a scan.
 """
@@ -136,10 +137,32 @@ check(f"wt_render_set writes what wt_render adds into a zeroed buffer, bit for b
       f"for in stereo (a note's end, a table not drawn yet), all of it in mono; the voice left the same ({set_n} renders)",
       "wt_render_set" in e.sym and set_n == 5760 and not set_bad, set_bad[:4])
 
+# a Sweep running off either end of the table inside a block, after the fade-in (Decay 0.1 s: ~7 / 4,800 frames a
+# sample): wt_render_set's Sweep loops keep the frame's bounds (up to just past 7, down to 0) - what they give is
+# wt_render's (worked out every sample), bit for bit, the voice left the same
+edge_bad, edge_n = [], 0
+for oscs in (0, 3, 7):
+    for det in (0, 12):
+        for pos, sweep in ((900, 1000), (850, 600), (500, 1000), (640, 1000), (100, -1000), (150, -600), (600, -1000),
+                           (1000, 1000), (0, -1000)):
+            note_on(oscs, pos, sweep, 0, None)
+            ref = render("wt_render", 261.63, det, 1, "zero", blocks=8)
+            note_on(oscs, pos, sweep, 0, None)
+            new = render("wt_render_set", 261.63, det, 1, "sent", blocks=8)
+            for (g0, l0, r0, v0), (g1, l1, r1, v1) in zip(ref, new):
+                k = max(0, g1)
+                edge_n += 1
+                if not (g0 == g1 and v0 == v1 and l1[:4 * k] == l0[:4 * k] and r1[:4 * k] == r0[:4 * k]):
+                    edge_bad.append((oscs, det, pos, sweep))
+check(f"a Sweep crossing the last frame (up) or the first (down) inside a block: wt_render_set gives wt_render's, bit "
+      f"for bit ({edge_n} renders)", edge_n == 432 and not edge_bad, edge_bad[:4])
+
 # ---- 2. its cost: instructions a sample (blocks 2..5 of a note at C4, the table drawn) ----
-# measured 44.3 / 66.2, 122.3 / 146.2, 208.9 / 230.8, 288.0 / 310.8 (Sweep 0 / on); with wt_dsp.c at -Os (its
-# pragma's O2 only) 6-27 % more, each over its ceiling
-CEIL = {(1, 0): 46, (1, 400): 68, (3, 0): 127, (3, 400): 151, (5, 0): 218, (5, 400): 242, (7, 0): 300, (7, 400): 318}
+# measured 38.3 / 46.5, 113.4 / 121.6, 195.0 / 205.2, 276.1 / 282.2 (Sweep 0 / on; CYBERBOX 2.3: 44.3 / 66.2,
+# 122.3 / 146.2, 208.9 / 230.8, 288.0 / 310.8, each over its ceiling now: a Sweep's frame worked out once it changes,
+# the fade-in's 96 samples apart, the phase's fraction in one fixed-point conversion); with wt_dsp.c at -Os (its
+# pragma's O2 only) more again
+CEIL = {(1, 0): 40, (1, 400): 48, (3, 0): 116, (3, 400): 124, (5, 0): 199, (5, 400): 209, (7, 0): 280, (7, 400): 286}
 meas = {}
 for oscs in (3, 5, 7):
     for det in (0, 12):
@@ -166,7 +189,7 @@ defs = [(int(a, 16), int(b)) for a, b in re.findall(r"\{(0x[0-9a-f]+), (-?\d+)\}
 bad = []
 for i, (pid, val) in enumerate(defs):
     for typ in (3, 0x4C, 0x47):
-        want = 1 if typ != 0x47 or i < 4 else 0
+        want = 1 if typ != 0x47 or i < 5 else 0
         if call("j3_xml_default", typ, pid, val) != want or call("j3_xml_default", typ, pid, val + 1) != 0:
             bad.append((hex(typ), hex(pid)))
     if call("j3_setting", pid) != 1:
@@ -175,9 +198,9 @@ ids = {p for p, _ in defs}
 for pid in (0, 0x8B, 0xA0, 0x13C, 0x143, 0x162, 0x166, 0x180, 0x194, 0x198, 0x1B6, 0x1DB, 0x10164, 0xFFFFFFFF):
     if pid not in ids and (call("j3_xml_default", 3, pid, 0) or call("j3_setting", pid)):
         bad.append(("not ours", hex(pid)))
-check(f"j3_xml_default / j3_setting: each of the table's {len(defs)} ids (0x13d .. 0x193) answered as before for a pad, "
-      f"an empty pad and a pattern layer (the first 4), at its default and not off it; ids around and outside it not",
-      len(defs) == 16 and min(ids) >= 0x13D and max(ids) <= 0x193 and not bad, bad)
+check(f"j3_xml_default / j3_setting: each of the table's {len(defs)} ids (0x13d .. 0x195) answered as before for a pad, "
+      f"an empty pad and a pattern layer (the first 5: 2.5 adds 0x195, EUCLID), at its default and not off it; ids "
+      f"around and outside it not", len(defs) == 17 and min(ids) >= 0x13D and max(ids) <= 0x195 and not bad, bad)
 cost = {}
 for pid in (0x8B, 0x1DB, 0x100, 0x198):
     call("j3_xml_default", 3, pid, 0, counted=True)

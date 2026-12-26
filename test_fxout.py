@@ -81,7 +81,8 @@ check("registered: Level 0x149 dB (TYPE_DB 7) -12 .. +12 dB, Low Cut 0x14a Off /
 added = []
 e.stub(0x08093EF6, lambda: added.append((e.arg(1), e.arg(2))))
 e.call("fxout_defaults", STORE)
-check("defaults: Level +4 dB (picked in testing), Low Cut Off, Output Out 1 (stock)", added == [(0x149, 4000), (0x14A, 0), (0x148, 0)], added)
+check("defaults: Level +4 dB (picked in testing), Low Cut Off, Output Out 1 (stock), Hi Cut Off (hicut.h, either effect)",
+      added == [(0x149, 4000), (0x14A, 0), (0x148, 0), (0x14B, 15)], added)
 
 # --- the audio
 e.uc.mem_write(STATE, bytes(random.Random(7).getrandbits(8) for _ in range(0xA0)))   # backup SRAM: garbage, not zeros
@@ -217,17 +218,17 @@ check("tap on OUT: handled (0), stock's child handler not called, one page rebui
 check("... the tab reads FX, the header DLY OUT", labels.get(0x70) == "FX" and labels.get(0x3AC) == "DLY OUT", labels)
 check("... a full clear + redraw asked (the knob count changes)", bytes(e.uc.mem_read(GUI + 0x280 + 0x38, 2)) == b"\x01\x01")
 page = listed()
-check("... munchi_list builds the OUT page: Level, Low Cut, Output, with their values",
-      page == [0x149, 0x14A, 0x148] and e.r32(LIST + 12) == 4000 and e.r32(LIST + 24) == 3, ([hex(i) for i in page], e.r32(LIST + 12), e.r32(LIST + 24)))   # entry: id at +4, value at +12, 12 bytes each
+check("... munchi_list builds the OUT page: Level, Low Cut, Output, Hi Cut (bank 2 live), with their values",
+      page == [0x149, 0x14A, 0x148, 0x14B] and e.r32(LIST + 12) == 4000 and e.r32(LIST + 24) == 3, ([hex(i) for i in page], e.r32(LIST + 12), e.r32(LIST + 24)))   # entry: id at +4, value at +12, 12 bytes each
 rc = tap()
 check("tap again: back to the knobs (tab OUT, no header change)", rc == 0 and labels.get(0x70) == "OUT" and 0x3AC not in labels, labels)
 check("... munchi_list builds the delay's own page again", 0x149 not in listed())
 tap()
 page = build()
 check("THE 3.3.t BUG: a rebuild stock starts on its own right after the tap keeps the OUT page (it fell back to the knobs)",
-      labels.get(0x70) == "FX" and labels.get(0x3AC) == "DLY OUT" and page == [0x149, 0x14A, 0x148], (labels, page))
+      labels.get(0x70) == "FX" and labels.get(0x3AC) == "DLY OUT" and page == [0x149, 0x14A, 0x148, 0x14B], (labels, page))
 page = build()
-check("...and so does any later rebuild", labels.get(0x70) == "FX" and page == [0x149, 0x14A, 0x148], (labels, page))
+check("...and so does any later rebuild", labels.get(0x70) == "FX" and page == [0x149, 0x14A, 0x148, 0x14B], (labels, page))
 opened = []
 e.stub(0x080AB880, lambda: opened.append(e.arg(0)))
 e.uc.mem_write(SCREEN + 0x367C, struct.pack("<H", 0x0300))      # the cell on show
@@ -235,7 +236,7 @@ e.uc.mem_write(MSG + 0x80, struct.pack("<IH", 0, 0x0300))       # stock re-openi
 e.call("fxout_open", SCREEN, MSG + 0x80)
 page = build()
 check("stock re-opening the same cell (msg 0x9d, fxout_open): stock's open runs, the OUT page stays",
-      opened == [SCREEN] and labels.get(0x70) == "FX" and page == [0x149, 0x14A, 0x148], (opened, labels, page))
+      opened == [SCREEN] and labels.get(0x70) == "FX" and page == [0x149, 0x14A, 0x148, 0x14B], (opened, labels, page))
 e.uc.mem_write(MSG + 0x80, struct.pack("<IH", 0, 0x0301))       # opened on the other effect
 e.call("fxout_open", SCREEN, MSG + 0x80)
 page = build()

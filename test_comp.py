@@ -138,6 +138,7 @@ q = settle(6, 0.1)
 check(f"Limit: quiet material gets the +6 dB push ({db(q) - db(0.1):+.1f} dB)", abs(db(q) - db(0.1) - 6) < 0.6)
 set_model(6)
 e.uc.mem_write(0x38800400, b"\0" * 8)
+block([0.0] * N)                                        # 2.6: a fresh Limit plays undelayed until its line is full
 imp = [0.0] * N
 imp[10] = 0.3
 l, _ = block(imp)

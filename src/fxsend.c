@@ -31,6 +31,8 @@
  *     message 0x6e {pad, 0xd9 / 0xda, round(cc x 1000 / 127)}): the bar, the Mixer and the pages follow, a send at 0
  *     opens, the value is the pad's setting, saved as a fader move is. GUI side: the frame hook compares stock's CC table (*0x240445d0 + 0x2b4: per channel
  *     CC 0..119, value cc x 128 / 16383) with the value it last saw, for the CC-driven sends only. No audio-side code.
+ *   SEQ (V2.3, seqsrc.c), Amount a: as an LFO, with the sequence's value (0..1, its glide at least 10 ms here) in
+ *     the same law; a state per slot, which read_pad asks seqsrc.c for.
  *   Other sources on a send do nothing (as in stock).
  * FX 3 / FX 4 (fx34.c's page 2 of the grid): the same "..." open the MOD page on the picked pad's FX 3 / FX 4 send,
  *   targets 0x14e fx3send / 0x14f fx4send (registered by fx34.c: "FX3 Send:" / "FX4 Send:"; stock saves and loads
@@ -44,6 +46,8 @@
 #include <stdint.h>
 #include "j3.h"
 #include "lfo.h"
+#include "stepmod.h"
+#include "liverec.h"
 
 #define FN(addr) ((addr) | 1u)
 struct msg {
@@ -95,7 +99,11 @@ typedef void (*vfn)(void);
 #define P_FX3 0x14e                /* fx34.c's FX 3 / FX 4 sends as modulation targets */
 #define P_FX4 0x14f
 int fx34_page2(void);              /* fx34.c: the grid shows FX 3 / FX 4 */
+int seqsrc_send(unsigned b, unsigned i, unsigned code);                   /* seqsrc.c */
+float seqsrc_send_y(const uint8_t *fxs, unsigned b, const int16_t *amt);
 void fx34_send_set(unsigned q, unsigned fx4, int v);
+float lr_send(const uint8_t *j3, unsigned ln, unsigned sb, float g);   /* liverec_eng.c: LIVE REC on a send */
+void sqp_src_count(uint8_t *v);    /* seqpage.c: the MOD page's Source list count (LIVE REC's 18th row on a pad's page) */
 
 #define GRID 0x6bd40u              /* the FX grid view in the GUI */
 #define GRID_VT 0x080f0808u
@@ -124,12 +132,35 @@ struct fxs {
     uint32_t lfo;                  /* bit pad x 2 + send: an LFO slot on it */
     uint32_t cc;                   /* bit pad x 2 + send: a CC slot on it */
     uint8_t scan, pend;            /* the next pad to read; frames left for a MOD page request */
-    uint16_t pend_pad, pend_dest, _r;
+    uint16_t pend_pad, pend_dest;
+    uint16_t lr_gate;              /* liverec_eng.c's (2.6): its tick runs while not 0 (one load from the J3 block) */
     uint32_t lfo34, cc34;          /* the same for FX 3 / FX 4: bit pad x 2 + send, its summary s[32 + bit] */
     uint32_t sig[16];              /* each pad's slots as last read (a hash; 0 = not read yet) */
+    uint32_t seq, seq34;           /* bit pad x 2 + send: a SEQ or an LREC slot on it (the SEQ states: seqsrc.c, by s[]
+                                      index; the send mixes' one mask test, fx34.c's too) */
     struct fxs_send s[64];
 };
+/* LIVE REC on the sends (2.6, liverec_eng.c lr_send): struct fxs is full, so this goes in J3_LREC's bytes after
+   struct lr_state (liverec.h; nothing else uses them) */
+struct fxs_lr {
+    uint32_t lrm, lrm34;           /* bit pad x 2 + send: an LREC slot on it, its lane in lr[] */
+    uint32_t sqr, sqr34;           /* bit pad x 2 + send: a SEQ slot on it (seq / seq34 without the LREC sends) */
+    uint8_t lr[32];                /* s[] index i: the LREC slot's lane in nibble i & 1 of lr[i / 2] */
+};
+_Static_assert(sizeof(struct lr_state) % 4u == 0 && sizeof(struct lr_state) + sizeof(struct fxs_lr) <= J3_LREC_BYTES,
+               "the sends' LIVE REC lanes fit J3_LREC after struct lr_state");
+static inline struct fxs_lr *fxs_lr_of(const struct fxs *f)
+{
+    return (struct fxs_lr *)((uint8_t *)f - J3_FXS + J3_LREC + sizeof(struct lr_state));
+}
+static inline unsigned lr_lane_at(const struct fxs_lr *r, unsigned sb)
+{
+    return (unsigned)(r->lr[sb >> 1] >> ((sb & 1u) * 4u)) & 0xfu;
+}
 _Static_assert(sizeof(struct fxs) <= J3_FXS_BYTES, "j3.h gives the FX sends J3_FXS_BYTES");
+_Static_assert(__builtin_offsetof(struct fxs, lr_gate) == 14, "liverec_eng.c LR_GATE reads it there");
+_Static_assert(__builtin_offsetof(struct fxs, lfo34) == J3_FXS_LFO34 && __builtin_offsetof(struct fxs, seq34) == J3_FXS_SEQ34,
+               "fx34.c reads the two masks there");
 
 #define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
 #define BKPRAMEN (1u << 28)
@@ -198,11 +229,13 @@ static float lfo1_of(const uint8_t *pad, uint32_t id, int class_b)
 
 /* send e's LFO slots on pad p (id): the gain x 10^(sum of Amount x LFO / 500), at most 1; 0 at or below x = 0 (the
    send closed) */
-static float lfo_gain(uint8_t *m, const struct fxs_send *e, const uint8_t *pad, uint32_t id, unsigned p, int class_b,
-                      float gain)
+static float lfo_gain(uint8_t *m, const struct fxs *f, unsigned sb, const uint8_t *pad, uint32_t id, unsigned p,
+                      int class_b, float gain)
 {
     struct lfo_state *ls = (struct lfo_state *)(m + LFO_OFFSET);
-    float y = 0.0f;
+    const struct fxs_send *e = &f->s[sb];
+    unsigned b = sb & 31u;
+    float y = ((sb > 31u ? f->seq34 : f->seq) >> b & 1u)   /* an LREC send there too: no SEQ state, 0 */ ? seqsrc_send_y((const uint8_t *)f, sb, e->amt) : 0.0f;
     for (unsigned i = 0; i < 3; i++) {
         unsigned k = (unsigned)(e->lfo >> (2 * i)) & 3u;
         float v;
@@ -227,11 +260,20 @@ void fxs_mix(void *bus, void *src, const uint8_t *pad, const float *gp, float ga
     const struct fxs *f = fxs_of(m);
     uint32_t id = *(const uint32_t *)(pad + 0x18), off = (uint32_t)gp - (uint32_t)pad;
     unsigned p = ((id >> 8) & 3u) * 4u + (id & 3u), b = p * 2u + (off == 0x55cu || off == 0xb88u);
-    if (f && (f->lfo >> b & 1u)) {
-        gain = lfo_gain(m, &f->s[b], pad, id, p, off >= 0xb84u, gain);
+    if (f && ((f->lfo | f->seq) >> b & 1u)) {
+        const struct fxs_lr *r;
+        if ((f->seq >> b & 1u) && ((r = fxs_lr_of(f))->lrm >> b & 1u)) {   /* LIVE REC: the recorded gain (0: not mixed) */
+            gain = lr_send((const uint8_t *)f - J3_FXS, lr_lane_at(r, b), b, gain);
+            if (!(gain > 0.0f))
+                return;
+            if (!((f->lfo | r->sqr) >> b & 1u))
+                goto mix;                                /* no LFO / SEQ on it: that gain as it is */
+        }
+        gain = lfo_gain(m, f, b, pad, id, p, off >= 0xb84u, gain);
         if (!(gain > 0.0f))
             return;                                      /* x <= 0: the send closed */
     }
+mix:
     fw_mix(bus, src, gain);
 }
 
@@ -241,9 +283,15 @@ float fxs_mod34(const uint8_t *pad, unsigned b, float g, int class_b)
 {
     uint8_t *m = master_b2();
     const struct fxs *f = fxs_of(m);
-    if (!f || !(f->lfo34 >> b & 1u))
+    if (!f || !((f->lfo34 | f->seq34) >> b & 1u))
         return g;
-    return lfo_gain(m, &f->s[32u + b], pad, *(const uint32_t *)(pad + 0x18), b >> 1, class_b, g);
+    const struct fxs_lr *r = fxs_lr_of(f);
+    if (r->lrm34 >> b & 1u) {                            /* LIVE REC: the recorded gain (0: not mixed) */
+        g = lr_send((const uint8_t *)f - J3_FXS, lr_lane_at(r, 32u + b), 32u + b, g);
+        if (!(g > 0.0f) || !((f->lfo34 | r->sqr34) >> b & 1u))
+            return g;
+    }
+    return lfo_gain(m, f, 32u + b, pad, *(const uint32_t *)(pad + 0x18), b >> 1, class_b, g);
 }
 
 __attribute__((naked)) void fx_send_b2(void)
@@ -346,7 +394,7 @@ static void read_pad(struct fxs *f, unsigned p, struct lfo_state *ls)
     const uint8_t *cell = APP + APP_PADS + (p >> 2) * 0xf0u + (p & 3u) * 0x30u;
     const struct mslot *e = *(const struct mslot *const *)(cell + CELL_MODS);
     unsigned n = e ? *(const uint16_t *)(cell + CELL_MODS + 4) : 0u;
-    struct { int16_t amt[3]; uint8_t lfo, ch, cc; } t[4];  /* FX 1, FX 2, FX 3, FX 4 */
+    struct { int16_t amt[3]; uint8_t lfo, ch, cc, lr; uint16_t seq[3]; } t[4];  /* FX 1, FX 2, FX 3, FX 4 */
     if (n > 32)
         n = 0;
     uint32_t sig = n + 1u;                                 /* unchanged slots: nothing to do (the usual frame) */
@@ -359,6 +407,8 @@ static void read_pad(struct fxs *f, unsigned p, struct lfo_state *ls)
         t[s].amt[0] = t[s].amt[1] = t[s].amt[2] = 0;
         t[s].lfo = t[s].cc = 0;
         t[s].ch = 0xff;
+        t[s].seq[0] = t[s].seq[1] = t[s].seq[2] = 0;
+        t[s].lr = 0xff;
     }
     for (unsigned i = 0; i < n; i++) {
         unsigned d = e[i].dest, s = d - P_FX1, src = e[i].src, slot = (unsigned)e[i].slot;
@@ -366,15 +416,22 @@ static void read_pad(struct fxs *f, unsigned p, struct lfo_state *ls)
             s = d - P_FX3 < 2u ? d - P_FX3 + 2u : 4u;
         if (s > 3)
             continue;
-        if (src >= 4 && src <= 6 && slot < 3) {
+        if (((src >= 4 && src <= 6) || STEPMOD_IS_SRC(src)) && slot < 3) {
             int32_t a = e[i].amount;
-            t[s].lfo |= (uint8_t)((src - 3u) << (2 * slot));
+            if (src <= 6)
+                t[s].lfo |= (uint8_t)((src - 3u) << (2 * slot));
+            else
+                t[s].seq[slot] = (uint16_t)src;
             t[s].amt[slot] = (int16_t)(a < -1000 ? -1000 : a > 1000 ? 1000 : a);
+        } else if (LR_IS_SRC(src) && slot < 3) {
+            if (t[s].lr == 0xff && LR_LANE(src) < LR_LANES)
+                t[s].lr = (uint8_t)LR_LANE(src);           /* the first LREC slot on a send plays */
         } else if ((src & 0x8000u) && t[s].ch == 0xff && (src & 0x7fu) < 120) {
             t[s].ch = (uint8_t)((src >> 7) & 0xfu);
             t[s].cc = (uint8_t)(src & 0x7fu);
         }
     }
+    struct fxs_lr *r = fxs_lr_of(f);
     unsigned was = 0, now = 0;                             /* LFO 2 / 3 the pad's sends no longer use */
     for (unsigned s = 0; s < 4; s++) {
         was |= lfo23(f->s[(s >> 1) * 32u + p * 2u + (s & 1u)].lfo);
@@ -384,12 +441,29 @@ static void read_pad(struct fxs *f, unsigned p, struct lfo_state *ls)
         unsigned b = p * 2u + (s & 1u);
         struct fxs_send *d = &f->s[(s >> 1) * 32u + b];
         uint32_t bit = 1u << b, *lm = s > 1 ? &f->lfo34 : &f->lfo, *cm = s > 1 ? &f->cc34 : &f->cc;
+        uint32_t *sm = s > 1 ? &r->sqr34 : &r->sqr, *rm = s > 1 ? &r->lrm34 : &r->lrm, *vm = s > 1 ? &f->seq34 : &f->seq;
+        unsigned sb = (s >> 1) * 32u + b, sh = (sb & 1u) * 4u;
         if (!t[s].lfo)
             *lm &= ~bit;                                   /* off for the audio side first */
+        if (!(t[s].seq[0] | t[s].seq[1] | t[s].seq[2]))
+            *sm &= ~bit;
+        if (t[s].lr == 0xff || t[s].lr != lr_lane_at(r, sb))
+            *rm &= ~bit;
+        *vm = *sm | *rm;
         d->amt[0] = t[s].amt[0];
         d->amt[1] = t[s].amt[1];
         d->amt[2] = t[s].amt[2];
         d->lfo = t[s].lfo;
+        unsigned sq = 0;
+        for (unsigned i = 0; i < 3; i++)                   /* SEQ: a state per slot (seqsrc.c), before the flag */
+            sq |= (unsigned)seqsrc_send((s >> 1) * 32u + b, i, t[s].seq[i]);
+        if (sq)
+            *sm |= bit;
+        if (t[s].lr != 0xff) {
+            r->lr[sb >> 1] = (uint8_t)((r->lr[sb >> 1] & ~(0xfu << sh)) | (unsigned)t[s].lr << sh);   /* the lane first */
+            *rm |= bit;
+        }
+        *vm = *sm | *rm;
         if (t[s].lfo)
             *lm |= bit;
         if (d->ch != t[s].ch || d->cc != t[s].cc)
@@ -454,6 +528,7 @@ void fxs_frame(void)
             *(uint16_t *)(mv + M_TARGET) = f->pend_dest;
             struct msg m;
             msg_set(&m, 0x66, f->pend_pad, 0);
+            sqp_src_count(mv);                         /* seqpage.c: list 0x53's count before stock builds the rows */
             fw_mod_msg(mv, &m);
             f->pend = 0;
         } else

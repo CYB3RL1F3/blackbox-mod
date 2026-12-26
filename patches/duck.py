@@ -5,6 +5,8 @@ import struct
 from thumb import ROOT, bl, symbols, word
 
 sym = symbols(os.path.join(ROOT, "out", "cave.elf"))
+BASE = 0x08040000
+STOCK = open(os.path.join(ROOT, "firmware", "BLACKBOX-3.1.9.bin"), "rb").read()
 NAMES, CODES = sym["duck_source_names"], sym["duck_source_codes"]
 
 
@@ -23,18 +25,30 @@ PATCHES = [
     hook(0x0805A138, 0x08056810, "env_mod_setup"),
     hook(0x08058C34, 0x0805623C, "env_mod_attach"),
     hook(0x0805A8DA, 0x0805623C, "env_mod_attach"),
-    # UI: pad modulation Source list grows from 8 to 16 entries (KEY, LFO2, LFO3, ENV, 4 duck shapes)
+    # UI: pad modulation Source list grows from 8 to 17 entries (KEY, LFO2, LFO3, ENV, 4 duck shapes, SEQ)
     (0x0808CCC0, word(0x080ECD0C), word(NAMES)),      # parameter registration: names
     (0x080B6964, word(0x080ECD0C), word(NAMES)),      # knob page: names
     (0x0809A69C, word(0x080ECCFC), word(CODES)),      # app: list index -> source code
     (0x080B696C, word(0x080ECCFC), word(CODES)),      # knob page: source code -> list index
     (0x080B7B00, word(0x080ECCFC), word(CODES)),      # modulation screen: source code -> list index
-    (0x0808CB3E, bytes.fromhex("cdf800b0"), bytes.fromhex("10210091")),  # registration count: str fp(8),[sp] -> movs r1,#16; str r1,[sp]
-    (0x080B67CC, bytes.fromhex("082b"), bytes.fromhex("102b")),          # knob page loop: cmp r3,#8 -> #16
-    (0x080B7994, bytes.fromhex("0820"), bytes.fromhex("1020")),          # modulation screen loop: movne r0,#8 -> #16
+    (0x0808CB3E, bytes.fromhex("cdf800b0"), bytes.fromhex("11210091")),  # registration count: str fp(8),[sp] -> movs r1,#17; str r1,[sp]
+    (0x080B67CC, bytes.fromhex("082b"), bytes.fromhex("112b")),          # knob page loop: cmp r3,#8 -> #17
+    (0x080B7994, bytes.fromhex("0820"), bytes.fromhex("1120")),          # modulation screen loop: movne r0,#8 -> #17
+    # SEQ (V2.3, src/seqsrc.c): the 17th pad source, and the 7th of the delay / reverb list (param 0x54: none PTCH MODW
+    # MVOL MPAN CC, stock's table at 0x080eccd8 / names 0x080ecce4). That list's new tables go where stock's pad tables
+    # were (0x080eccfc codes, 0x080ecd0c names: 48 bytes no code reads since the pad list moved above), "SEQ" after them
+    *[(a, word(0x080ECCD8), word(0x080ECCFC)) for a in (0x0809A6A8, 0x080B7B18)],   # app: index -> code; MOD page: code -> index
+    (0x0808CCC8, word(0x080ECCE4), word(0x080ECD0C)),                    # registration: names
+    (0x0808CB52, bytes.fromhex("0622"), bytes.fromhex("0722")),          # registration count: movs r2,#6 -> #7
+    (0x080B7996, bytes.fromhex("0620"), bytes.fromhex("0720")),          # modulation screen loop, FX cells: moveq r0,#6 -> #7
+    (0x080ECCFC, STOCK[0x080ECCFC - BASE:0x080ECD2C - BASE],
+     struct.pack("<7H", 0, 0x19, 0x1A, 0x1C, 0x1D, 0x8000, 0x4000) + bytes(2)
+     + STOCK[0x080ECCE4 - BASE:0x080ECCFC - BASE] + struct.pack("<I", 0x080ECD28) + b"SEQ\0"),
+    # the delay / reverb slot setup: a SEQ slot gets its state there (rename_thunk.S seq_fx: stock's without bank 2)
+    hook(0x0805218C, 0x080519E0, "seq_fx"),
     # LFO 2 / 3 (src/lfo.c): pad defaults, the pad store's size (stock 64, of which it uses 59; JOEBOX 2 96, CYBERBOX 110: below), the tab bar, page 3
     hook(0x0809423C, 0x08093EF6, "lfo_defaults"),
-    (0x08093F26, bytes.fromhex("4021"), bytes.fromhex("6e21")),   # FUN_08093f20's own first create: 110 (below)
+    (0x08093F26, bytes.fromhex("4021"), bytes.fromhex("7621")),   # FUN_08093f20's own first create: 118 (below)
     # ... and where a cell is first created (FUN_080949e4): this is the one a pad's store really gets.
     # 3.1.C..F missed it, so a sample pad's store filled up at 64 and LFO 3's Rate / Trig / Offset had nowhere to live
     # (the report: those three knobs do not move).
@@ -55,11 +69,13 @@ PATCHES = [
     # 7,728 B of permanent SDRAM (every cell store at 110 cost 48,720 B; 128 everywhere did not let CYBERBOX finish
     # booting: research, 12-20). test_stores.py fails the build if any store_add is ever dropped (count reaching
     # capacity).
-    # FUN_080949e4 is rewritten in place with two entries: 0x080949e4 (stock's, so every caller not listed below: 110)
+    # 110 -> 118 (2.6): the slices' Directions (src/slicedir.h), up to 8 words on a Slicer pad, added only when a slice
+    # is not Forward: every store a pad's settings reach goes to 118 together (+64 B a store, 69 stores: 4,416 B).
+    # FUN_080949e4 is rewritten in place with two entries: 0x080949e4 (stock's, so every caller not listed below: 118)
     # and 0x080949e8 (96). Same allocations in the same order; the 0x90-byte table zeroed by stock's memset instead of
     # its loop (the 8 bytes this frees are nops).
     (0x080949E4, bytes.fromhex("10b50446036933b10023a38240212046fff739fa10bd01219020aff7b5fc034600f1900100229a80da801a601a810c338b42f8d12061e7e7"),
-     bytes.fromhex("6e2100e0602170b504460d46036943b901219020aff7b8fc20610021902234f0acf90023a38229462046fff72cfa70bd") + bytes.fromhex("00bf") * 4),
+     bytes.fromhex("762100e0602170b504460d46036943b901219020aff7b8fc20610021902234f0acf90023a38229462046fff72cfa70bd") + bytes.fromhex("00bf") * 4),
     # the creates of the 366 stores no pad's settings ever reach (block layers, sections, FX, seqmod; the disk object's
     # layer; the app's UNDO / scratch / clipboard layers and sections, 0x8dd8; the layer getter's dummy 0x8cc8, created
     # by FUN_08094a1c with type 0, which is FUN_080949e4 and nothing else) -> 96

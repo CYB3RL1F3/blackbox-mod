@@ -72,6 +72,13 @@ def energy(x):
     return sum(v * v for v in x)
 
 
+def settle_type():
+    """2.6: a Type switch with bank 2 live takes three blocks (fx2_room.c rv_core_b2): the old Type faded out, then the
+    lines cleared over two; the new Type starts on the block after"""
+    for _ in range(3):
+        block([0.0] * N)
+
+
 def rt(y, fs=29800.0):
     """time for the energy envelope (in 1024-sample windows) to fall 30 dB below its peak, x2 -> RT60 estimate"""
     w = [energy(y[i:i + 1024]) for i in range(0, len(y) - 1024, 1024)]
@@ -126,6 +133,7 @@ e.call("fx2_core", STATE, IN, OL, OR_, N) if False else None
 
 # --- Room
 select(1)
+settle_type()
 l, r = impulse(0.3, 0.3)
 check("Type Room: the stock core is not called", calls == [])
 check("Room: impulse gives a finite, non-silent stereo tail", all(math.isfinite(v) for v in l + r) and energy(l) > 0 and energy(r) > 0)
@@ -157,8 +165,9 @@ check(f"max Decay on continuous noise stays bounded (peak {worst:.1f})", worst <
 def fresh():
     """switch through Plate and back: clears Room's buffers"""
     select(0)
-    block([0.0] * N)
+    settle_type()
     select(1)
+    settle_type()
 
 
 def tail_onset(y):
@@ -201,7 +210,7 @@ room_set[0x1D8] = 300
 select(1)
 impulse(0.9, 0.0, blocks=4)
 select(0)
-block([0.0] * N)
+settle_type()
 nonzero = sum(1 for w, n in BUFS for k in range(0, n, 97) if e.r32(e.r32(STATE + 4 * w) + 4 * k) != 0)
 check("switching Room -> Plate clears the shared buffers (no burst of the old tail)", nonzero == 0, nonzero)
 check("the patched call site goes to the thunk", e.r32(0x0806318E) != 0)
@@ -212,6 +221,7 @@ select(1)
 block([0.0] * N)
 check("Room selected but bank 2 not live: the plate runs instead (no call into bank 2)", calls == ["plate"], calls)
 e.meter_up()
+settle_type()
 block([0.0] * N)
 check("...and Room again once it is", calls == [], calls)
 check("Room's DSP sits in bank 2", 0x08100000 <= e.sym["room"] < 0x081E0000, hex(e.sym["room"]))

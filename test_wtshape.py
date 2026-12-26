@@ -858,8 +858,27 @@ r.e.call("wts_poll", AREA, count=5_000_000)
 r.e.uc.hook_del(h)
 r.e.uc.ctl_flush_tb()
 dead = ((0x08095328, 0x08095328 + 0x5E8), (0x08096754, 0x08096754 + 0x380))
-check("wts_header_draw and wts_poll run no cave (or DEAD1 / DEAD2) instruction: bank 2 and stock only",
-      ran and not [a for a in ran if CAVE_LO <= a < CAVE_HI or any(lo <= a < hi for lo, hi in dead)])
+# The one exception: stock's own text / outline / line draws, which the image sends through pixels_thunk.S (patches/
+# pixels.py: bl sites in stock's code, so bank 2 holds no cave address) - their hooks, the dispatcher and b2_live; and
+# stock's rect fill's, the same way (dfill: bl @0x0808f95e, patches/padcolour.py, rename_thunk.S's HOOK).
+_cave = sorted((v & ~1, k) for k, v in sym.items() if CAVE_LO <= v < CAVE_HI and not k.startswith("$"))
+DRAW_REDIRECT = {"px_rect", "px_line", "px_text", "dfill", "rn_hook", "b2_live", "b2_checked"}
+
+
+def cave_run(ran):
+    out = set()
+    for a in ran:
+        if any(lo <= a < hi for lo, hi in dead):
+            out.add(hex(a))
+        elif CAVE_LO <= a < CAVE_HI:
+            name = max((x for x in _cave if x[0] <= a), default=(0, hex(a)))[1]
+            if name not in DRAW_REDIRECT:
+                out.add(name)
+    return sorted(out)
+
+
+check("wts_header_draw and wts_poll run no cave (or DEAD1 / DEAD2) instruction but stock's draws' redirect "
+      "(pixels_thunk.S, dfill): bank 2 and stock only", ran and not cave_run(ran), cave_run(ran))
 
 
 # ---- 10. an OSCILLATOR pad: the header shows its Shape's name and its cycle (padshape.c, the settings from wt_voice.c
@@ -1085,8 +1104,8 @@ ro.set(P_WIDTH, 60)
 ro.e.call("wts_poll", AREA, count=5_000_000)
 ro.e.uc.hook_del(h)
 ro.e.uc.ctl_flush_tb()
-check("on an Oscillator pad wts_header_draw and wts_poll run no cave (or DEAD1 / DEAD2) instruction",
-      ran and not [a for a in ran if CAVE_LO <= a < CAVE_HI or any(lo <= a < hi for lo, hi in dead)])
+check("on an Oscillator pad wts_header_draw and wts_poll run no cave (or DEAD1 / DEAD2) instruction but stock's draws' "
+      "redirect", ran and not cave_run(ran), cave_run(ran))
 
 
 # ---- 11. ONE RULE: the engine's note start and the screens read an Oscillator pad's rows through wt_voice.c wt_pad_osc,

@@ -1,4 +1,4 @@
-# blackbox-mod
+# Cyberbox
 
 An unofficial feature mod for the **original 1010music Blackbox** (not the Blackbox 2), built on stock firmware 3.1.9.
 
@@ -13,18 +13,19 @@ out (new FX, fixes). That's all the list is for.
 ## What it adds (CYBERBOX)
 
 TOOLS shows `CYBERBOX` as the version. Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
-copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives in the second file: without a matching
+copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. Nearly everything new lives in the second file: without a matching
 `BBEXTRA.BIN` the Blackbox runs as JOEBOX 2 runs without its own (see [The second file](#the-second-file)).
 
-- **Pad and sequence colours.** A `Color:` row on every pad's Conf page and at the bottom of a sequence's Seq tab: Auto (the stock look) or one of 20 colours
+- **Pad and sequence colors.** A `Color:` row on every pad's Conf page and at the bottom of a sequence's Seq tab: Auto (the stock look) or one of 20 colors
   (Red, Crimson, Maroon, Orange, Amber, Gold, Yellow, Lime, Green, Forest, Teal, Sky, Blue, Navy, Violet, Purple,
   Lavender, Magenta, Pink, Brown). The pad or sequence cell is filled with it, in a brighter shade while it plays; the
-  selected pad keeps a pink frame, a muted one its red bar. The names on a cell switch between white and dark so they
-  stay readable. The colours are the exact ones the screen can show, picked to stay apart from each other. Sequences
-  take the same colours, and a sequence's colour belongs to the sequence, whichever of its four patterns is current.
+  selected pad keeps a pink frame, a muted one its red bar. A pad's cells on the Mixer and on both pages of the FX
+  grid take its color the same way. The names on a cell switch between white and dark so they
+  stay readable. The colors are the exact ones the screen can show, picked to stay apart from each other. Sequences
+  take the same colors, and a sequence's color belongs to the sequence, whichever of its four patterns is current.
   The drawing lives in the second part of the mod
   (`BBEXTRA.BIN`), like Prism: without it the cells keep the stock look and the Color list reads Auto, with `---` for the
-  20 colours (a colour already set stays in the project).
+  20 colors (a color already set stays in the project).
 - **Names for pads and sequences.** Up to 12 characters, saved with the project.
   - A sequence: **EDIT** on the piano roll, then **Rename**. The name shows on the Sequence Grid (a strip along the
     top of its cell) and in the title bar, in place of "Seq 3".
@@ -59,7 +60,8 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
     shape's name over it. Both follow Shape, Width, Sync, FM and FM Ratio as you turn them (Sub, Detune and Decay don't
     change one cycle's picture). With FM Ratio 0.5, 1.41 or 3.5 the wave doesn't repeat every cycle of the note, so the
     picture is the note's first cycle. On the Waveform screen the bottom-left knob is the Shape and the bottom-right
-    knob is FM: the same settings as the Pos page's rows, saved with the project.
+    knob is FM, the top-left knob the Width and the top-right knob the Sub: the same settings as the Pos page's rows,
+    saved with the project.
 - **Wavetable, a new pad mode** (last in a pad's Mode list). No sample needed: the pad plays one of 20 built-in
   wavetables (Analog, Warm, Strings, Choir, Glass, Organ, PWM, Sync, FM, Air, Hollow, Formant, Bright, Additive,
   Harmonic, Comb, Reed, Brass, Digital, Dream), each a set of waves that morph from one into the next. On the POS page:
@@ -82,7 +84,8 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   - **The wave on screen:** the top of the pad's editing screen shows its wave at the pad's Position beside the pad's
     name (on an empty pad, the wavetable's name); the Waveform screen shows its 8 waves one behind the other, the one at
     the Position bright on top, with the wavetable's name over them. There, the bottom-left knob picks the wavetable (Wave) and the
-    bottom-right knob sets the Position (Pos): the same settings as the Pos page's rows, saved with the project. Both
+    bottom-right knob sets the Position (Pos), the top-left knob the Sweep and the top-right knob the Decay (Detune stays
+    on the Pos page): the same settings as the Pos page's rows, saved with the project. Both
     screens follow the knobs.
     While a wavetable is still being drawn (just after a pad first plays it), they show no wave yet.
 - **Osc and Wavetable buttons on an empty pad.** The screen an empty pad opens (Record / Load) has Osc and Wavetable
@@ -101,8 +104,73 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   Release ends it. With Trigger (which ignores letting go) it lasts 60 s and fades out over its last 20 ms; a note that
   saw Trigger at any point does the same, so switching Launch Mode never leaves one droning. On Wavetable, Sweep travels
   across those 60 s.
-- **Sustain 0** (Oscillator and Wavetable): any note, whatever its Decay, ends once its envelope has died away in a
-  Sustain of 0.
+- **Sustain 0** (Oscillator and Wavetable): a note whose envelope has died away in a Sustain of 0 stays parked
+  (silent and kept, nothing rendered) while a pad, key or step holds it (Launch Mode Gate or Toggle), as a stock
+  sample voice does: raise Sustain and it sounds again. With Trigger (nothing can hold the note), or on a note that saw
+  Trigger at any point, it ends there, whatever its Decay.
+- **Lighter Wavetable notes:** each Wavetable note takes less of the CPU (about 17 % less with Sweep at the
+  default Unison 3, 9 to 30 % less in the other settings), with exactly the same sound, bit for bit. Long notes cost
+  the same as short ones while they play; they just play longer, so more of them sound at once.
+- **Lighter delay and reverb at rest:** after 60 s with nothing sent, the delay already stopped working; now its OUT
+  page's Level and Low Cut stop with it (about 1,800 to 5,000 fewer instructions every audio block, the most with Low
+  Cut on and Level away from 0 dB). The reverb's pre-delay takes the 48.5 KB it can ever use instead of 512 KB, so
+  about 460 KB more memory is free after boot. Same sound, bit for bit.
+- **Lighter pitched samples:** a stereo sample that plays off its own pitch (a note above or below its root, or a file
+  that is not at 48 kHz) takes less of the CPU: both channels are resampled in one pass, and while a sample pitched down
+  has not yet moved on to its next source sample, the same interpolation is reused. About 10 % less for that
+  resampling pitched up in Normal, 7 % in HighQ, about 19 % pitched down a fourth, with exactly the same sound, bit for
+  bit. Mono samples and the machine Fidelity settings play as before.
+- **Lighter sequencer:** with 16 sequences playing, the sequencer takes about 15,000 fewer instructions every audio
+  block (about 1.4 % of the CPU). The same notes at the same times, the same sound.
+- **Lighter granular pads:** a Granular pad's two channels are resampled in one pass, about a quarter less work for
+  that part. Same sound, bit for bit.
+- **Lighter effects and mixing:** the Filter, the FX 3 / FX 4 sends, EQ points 5 to 60, TapeScam (about 14 % less on its
+  heaviest settings), the Clipper, Smash and VHS, the Phaser, Flanger and Transnt inserts, and the mixing of the pads
+  into the outputs and the clearing of their buffers (about 13 % less of a busy block) all take less of the CPU. Same
+  sound, bit for bit.
+- **Quicker screens:** outlines, lines and doubled text on every screen, the piano roll's grid, small filled boxes
+  such as the Sequence Grid's cells, and the Wavetable Waveform view are drawn with less work: a page change up to
+  about half the work (the Sequence Grid about 44 % less), the piano roll about half a frame, the Waveform view about
+  60 % less a frame. The same pixels.
+- **Lighter heavy blocks (2.6):** the work that piles up in the heaviest audio blocks is smaller, with exactly the same
+  sound, bit for bit:
+  - a Filter crossing its centre (low-pass <-> high-pass) runs both sides in two passes over one shared input stage:
+    about 14 % less for that voice in that block;
+  - a Filter that comes on with a note starting inside the block skips the silent frames before the note (a note
+    starting halfway through: about half the work);
+  - a Filter with drive (Res above its default) on a stereo voice: about a quarter fewer processor cycles (estimated);
+  - Stretch's Smooth and Cyclic models read their grains with about a quarter less work, and almost none when a grain
+    sits exactly on a sample;
+  - the reverb's first block after power-on no longer clears lines that are already clear: about 19 % less for that
+    block with Room, about 40 % less with Plate (a Type change still clears);
+  - the delay's read while its Time glides: about 45 % fewer processor cycles (estimated) and 5 % fewer instructions.
+  In a heavy test project (a ChopShop loop with Stretch, a Filter LFO, delay, reverb and a 3-note Wavetable chord) the
+  heaviest block takes about 5 % less work, about 9 % with the crossing spread below, and the average block about
+  1.4 % less (counted in the emulator; the unit's own figures can differ).
+- **Filter crossings spread over two blocks (2.6, a deliberate change to the sound).** When several voices' Filter
+  crosses its centre between low-pass and high-pass in the same audio block (a chord, a Poly pad, pads on one LFO),
+  the 1st, 3rd, 5th ... switch in that block and the 2nd, 4th ... one block (2.67 ms) later; a voice that waits keeps
+  its filter as it was for that one block. Each voice's crossfade still lasts one block (2.67 ms), the whole crossing
+  is done within 5.3 ms, and no voice waits twice running. A voice that crosses alone, a Filter going off <-> on, a
+  Filter that stays on one side, and everything else sound exactly as before, bit for bit. The Filter work of the
+  heaviest block of a crossing is about 16 % less with 3 voices, 24 % less with 4.
+- **Lighter project loads (2.6):** loading a project (and New) clears every list of pad settings first; the clearing
+  now takes half the work, so the longer lists that slice Directions need cost nothing extra. On a test project the
+  clearing went from 382,088 to 197,967 instructions, and the whole load from 22.86 M to 22.67 M (-0.8 %; counted in
+  the emulator). The same settings, written in the same order. Correction: an earlier note here said this made "a
+  periodic screen frame" (every third one) about 4 % lighter. That frame was an emulator artefact: the test project
+  never loaded (one setting was written twice), so stock kept retrying "New Preset", and every third frame was that
+  retry. With the project loaded, some screens still have a regular heavier frame, which this change does not touch:
+  the EQ screen's spectrum every 3rd frame (about 400,000 instructions against 175,000) and the Mixer every 2nd (about
+  54,000 against 14,000).
+- **Lighter screens (2.6):** the EQ screen's spectrum draws its line in one pass instead of one call per pixel, and
+  builds its window and bit-reverse tables once: about 41,000 instructions less a frame on the EQ screen (-13.8 %),
+  and opening it is lighter too (-27,617). Every screen frame also saves about 1,900 (the FX3 / FX4 sends read in one
+  pass) and the title bar's CPU / RAM readout about 1,500 each time it is drawn. The same pixels and the same sound
+  (counted in the emulator).
+- **Sample streams aligned again (2.6):** the 1,230 sample-stream buffers start on 32-byte boundaries, as on stock and
+  2.4 (2.5's larger block of mod settings had moved them 16 bytes off, so two buffers could share a cache line). The
+  same sound.
 - **Root Note** on an Oscillator or Wavetable pad sets the pitch a pad press plays (C4 by default). Notes from the Keys
   screen, MIDI, Live Mode and the sequencer always play their own pitch, whatever the Root Note: transpose those with
   Pitch. Every note from 0 to 127 plays at its own pitch with any Root Note.
@@ -116,8 +184,8 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   is).
 - **Cut, Copy and Paste a whole sequence on the Sequence Grid.** The grid's lower-right knob has a third position, past
   A-D: its buttons read CUT, COPY, PSTE and CLR. Select a sequence and press COPY (or CUT, which empties the cell as CLR
-  does and takes its name and colour along), select another cell, press PSTE: it becomes that sequence, all four
-  patterns with their notes, its settings, name and colour. Whether the cell was playing stays as it was. UNDO (on the
+  does and takes its name and color along), select another cell, press PSTE: it becomes that sequence, all four
+  patterns with their notes, its settings, name and color. Whether the cell was playing stays as it was. UNDO (on the
   knob's first position) undoes the paste or the cut. PSTE lights while the clipboard holds a sequence. On this page a
   tap on a cell only selects it; it never starts or stops a sequence. The clipboard is empty after every start and keeps
   its sequence through screen changes and project loads, so you can paste into another project. The piano roll's own
@@ -126,6 +194,77 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   - The first COPY or CUT after a start sets aside about 8 KB of memory until the next restart. If the Blackbox is
     short of memory then, or busy loading or saving, that first press does nothing; press again later.
   - It needs `BBEXTRA.BIN`: without it the knob has its stock two positions.
+- **EUCLID sequences.** The piano roll's mode button (PADS) opens a list in a new order: PADS, KEYS, EUCLID and MOD
+  in one column, MIDI to the right of PADS. EUCLID is a PADS sequence drawn as rings, one per pad that has steps (pad 1
+  innermost) plus the pad you are editing, with step 1 at the top and a hand on the step that plays.
+  - **Top-left knob:** the pad (ring) to edit, 1 to 16.
+  - **Top-right knob:** its rhythm: Off, then E(1,16) to E(16,16) for 16 steps (the hits spread as evenly as they can),
+    with named rhythms such as Tresillo, Cinquillo or Bossanova after the one with the same number of hits when they fit
+    the Step Count.
+  - **Bottom-left knob:** rotates the ring one step a detent.
+  - **Bottom-right knob:** moves the step cursor (the white circle) around the ring.
+  - **Tap** a dot to switch that step on or off (its ring becomes the one you edit), or tap the `Step N: on/off` line
+    on the right to switch the cursor's step.
+  - **EDIT > Circle On / Circle Off** (where PADS has Fold Scale) shows or hides the other rings' guide circles. It is
+    saved with the sequence.
+  The steps are ordinary PADS notes, so the sequence plays, records, undoes, copies and saves as a PADS sequence, and
+  sounds exactly as one. Since 2.6 an edit made while it plays (a knob or a tap) goes to the engine note by note, as
+  the PADS roll's edits do, so the sequence plays on: nothing that sounds stops, cuts or restarts, and a changed step
+  plays when its turn comes. With Step Mode on, a step switched on between the playhead and the next note waits for
+  the next pass, as a note placed there on the PADS roll does. Switching between PADS and EUCLID keeps the notes; the
+  first top-right turn on a ring rewrites that pad's steps, and UNDO on the Sequence Grid brings them back. When a
+  pattern can't take more notes, the change isn't made and `FULL` shows. The Seq tab's mode row reads PADS for a
+  EUCLID sequence. It needs `BBEXTRA.BIN`: without it the list is stock's (PADS, KEYS, MIDI) and a EUCLID sequence
+  opens and plays as PADS, keeping its setting in the project.
+- **Ratchets** in PADS, KEYS and MIDI sequences. In Step Mode, select a note one step long and turn the top-right knob
+  left past its minimum: the note plays 2, then 4, then 8 hits (the most) inside its own step, same pitch and
+  velocity, evenly spaced. Turned right it goes back 8, 4, 2, 1, then to stock's 2-step length. Turned while the
+  sequence plays, nothing that sounds stops or restarts: the new count plays the next time the step plays. At Step Len
+  1/64 the most is 4 hits (a note set to 8 plays 4 there). The note's block shows its hits, split by thin lines. Each
+  hit is as long as a note of 1/2, 1/4 or 1/8 of the step would be at the sequence's gate. A chance (PLAY 50 %) or A:B
+  condition is decided once for the whole ratchet: on its turn every hit plays, otherwise none, and other notes'
+  chances are unchanged. The count is set only in Step Mode, but a ratchet plays with Step Mode off too. On a EUCLID
+  sequence, the ring of the pad you are editing marks its ratcheted steps with a small hole in the dot; set the count
+  in PADS. UNDO handles the count as it handles the length knob (no UNDO step of its own). MOD sequences have no
+  ratchets. A project with no ratchet sounds and saves exactly as before; the count is saved on the note as `value2`.
+  Without `BBEXTRA.BIN` a ratcheted note plays as one plain note, the screens are stock's and the count is kept on
+  save.
+- **Slice Direction** (2.6) on Slicer and ChopShop pads: a `Direction:` row on the POS page, right under `Slice:`,
+  sets the direction of the slice `Slice:` names: Forward (the default), Reversed, Glitch or Random. Reversed plays
+  the slice backwards and lasts exactly as long as it does forwards; with PlayThru on it carries on backwards into the
+  earlier slices. Glitch loops the slice's first 1/32 note at the project tempo (62.5 ms at 120 BPM; it follows the
+  pad's pitch, at least 4 ms, never longer than the slice) with a 1 ms fade at each loop point, for as long as the
+  slice would have played; the first pass keeps the slice's attack, and Glitch plays without the Stretch model.
+  Random picks Forward, Reversed or Glitch, one chance in three, each time the slice starts, and never touches the
+  dice behind PLAY % and A:B. The Fidelity machine modes keep their color in every direction. An edit made while the
+  pad plays never cuts it: the new direction plays the next time that slice starts (a step, a ratchet hit or a Note
+  Repeat hit). Directions belong to the slice number (a new chop doesn't move them) and are saved with the project
+  (`slicedir0` to `slicedir7`), only on pads where a slice is not Forward. Forward plays exactly as before, and a
+  project left on Forward sounds and saves exactly as before. On the Waveform screen a Reversed slice is drawn
+  mirrored, a Glitch slice shows a `G` and a Random one a `?`. A Reversed slice is mirrored whole or not at all: when
+  some of its columns can't be (zoomed in deep, a long slice whose mirror centre is far off screen), the whole slice
+  is drawn Forward with an `R` at its first column on screen until you scroll or zoom out. Like the POS page's
+  Stretch, Chop, Roll and Tempo rows,
+  the row has no LFO, CC, Learn or "..." box. Without `BBEXTRA.BIN` there is no row and every slice plays Forward; a
+  project saved there loses its Directions.
+- **LIVE REC** (2.6): record what your hand does to a knob over one or two loops, and play it back exactly. A new
+  Source, `LREC`, at the end of the Source list on a pad's MOD page and on the FX 1 to FX 4 `...` send pages. Pick it
+  on a slot: Amount goes to +100 % if it was 0, and a `Take:` row shows under it (Empty, Armed, Rec, 1 loop, 2 loops
+  or No lane; its other choice, Clear, empties the take). Press REC: the take is armed (the slot's small box beside
+  the knob on the pad's screen is outlined red) and starts exactly at the next start of the longest sequence playing
+  (with the clock running and no sequence playing, at the next bar; stopped, at the first loop start after PLAY).
+  Turn the knob, or move the MIDI controller of a CC slot on the same parameter: the box turns red and every change is
+  recorded at its place in the loop. REC again ends the take at the end of the loop playing, STOP ends it at once,
+  and at the end of the second loop it ends by itself and turns REC off, as a REC press does. A take is one or two
+  whole loops and plays locked to them: the parameter goes through exactly the values your hand gave it (0 turned to
+  +2 replays 0 to +2), the knob's number in cyan and its setting as a small orange dot, as for a CC. LFOs, SEQ and
+  the envelope on the same parameter still add on top, live. Your hand always wins: touch the knob or move its CC
+  while a take plays and the parameter follows you at once; the take comes back at the next start of its loop.
+  Recording again replaces the take of each LREC knob you move during the new take; the others keep theirs (no
+  overdub). Takes are saved with the project (in the slot's `src`) and come back exactly. REC keeps its own job:
+  notes played on the pads or over MIDI during a take go into the selected sequence, as always. A project without
+  LREC sounds, looks and saves exactly as before. It needs `BBEXTRA.BIN`: without it the Source list is stock's, an
+  LREC slot loads as none, and a project saved there loses its takes.
 - **Live Mode** (from upstream pull request #31): a `Live Mode:` row on TOOLS > MIDI, after USB Dev Out, Off or On,
   saved with the other TOOLS settings. On: notes on the MIDI Seq channel play the pad selected on the Pads screen,
   chromatically and with their velocity, the way the Keys screen plays it, instead of going into the selected sequence.
@@ -149,8 +288,12 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   to 0 (the sound is unchanged). The same `...` buttons, on this page, open the picked pad's MOD page for its FX 3 / FX 4
   send ("MOD: FX3 Send" / "MOD: FX4 Send"), with the same LFO, CC and Learn as FX 1 / FX 2; BACK comes back to this
   page. Saved with the project as `<modsource dest="fx3send">` / `dest="fx4send"`; without `BBEXTRA.BIN` they do nothing.
-- **Reverb Hi Cut**: 500 Hz to 12 kHz in third octaves, then Off (the default). Plate: bottom right of the reverb page;
-  Room: the 4th knob of RVB OUT. Saved as `fxouthicut`.
+  Their knob screens have the OUT tab too (CRSH OUT / FLNG OUT: Level, Low Cut, Output, Hi Cut, as on the delay), at
+  0 dB, Off, Out 1 and Off by default, so older projects sound the same. Their knobs follow MIDI CC mod slots as the
+  Delay's and Reverb's do (LFO slots move neither, as in stock).
+- **Hi Cut on the Reverb, the Delay, FX3 and FX4**: 500 Hz to 12 kHz in third octaves, then Off (the default). In one
+  place for every effect and Type: the 4th knob of the OUT page (RVB OUT, DLY OUT, CRSH OUT, FLNG OUT), next to Low
+  Cut. Saved as `fxouthicut`.
 - **EQ points**: a new project has the 4 stock points; "+" adds up to 60, "-" removes down to 2 (the count shows as
   "n/60"). Points 5-60 are saved as `<eqpoint>`, removed stock points as `<eqgone>`, which stock 3.1.9 skips.
 - **Touch to load**: tap a name in the sample browser to open a folder or load a sample (on lift, if the finger moved
@@ -160,9 +303,24 @@ copy both. Everything from JOEBOX 2 is still here. Nearly everything new lives i
   Vol, MIDI Pan) shows what the pad plays: the needle and the number follow the controller, the number in cyan while it
   differs from the knob's own setting, which a small orange dot marks. Turning the knob starts from its setting, so
   nothing jumps. The sound is unchanged, and LFOs are not shown this way. The same goes for the Pos page (Start,
-  Length, Loop Start, Loop End), the Waveform screen's four knobs and the Delay and Reverb cells' knobs (CC slots);
-  sequences' CC slots are not shown this way yet. Without `BBEXTRA.BIN` the knobs show their settings, as on JOEBOX 2.
-- **Saved projects stay JOEBOX 2's size.** A colour, name, Oscillator or Wavetable setting left at its default is not
+  Length, Loop Start, Loop End), the Waveform screen's four knobs, the Delay, Reverb, FX3 and FX4 cells' knobs (CC
+  slots) and a sequence's Step Len and Step Count knobs on its screen and its step screen (its CC slots, those of the
+  layer playing). Without `BBEXTRA.BIN` the knobs show their settings, as on JOEBOX 2.
+- **CPU and RAM on the title bar.** The loop box at the top right of every screen shows the load, like `C38% R63%`, in
+  the small font of the cell names, updated 4 times a second at most. Both are peaks over the last second (0.75 to
+  1 s), not averages. C is the audio engine's load in its worst single block, the figure TOOLS measures (over 100%
+  that block did not fit in time: a crackle). R is the share of the memory the firmware has left after start-up that
+  was in use at its fullest (a project being loaded and a Wavetable pad's tables take from it; at 100% the unit would
+  stop). It does not depend on the card: the red MB figure stock shows is the free
+  space on the SD card, not memory. Where the loop's progress fills the box
+  the text turns black, so it reads on both. A figure above 80% is drawn red, each on its own (C81% on, R81% on), in
+  the red of the MB figure, and a darker red where the progress is under it. Needs `BBEXTRA.BIN`: without it the box
+  is the stock one.
+  - **TOOLS > Main > `Monitoring:` On / Off** (2.6), the last row after Theme. On (the default) shows the readout; Off
+    shows nothing: the box is the stock one, and almost all of the readout's work on the audio side stops. Saved with
+    the other TOOLS settings (`settings.tml`, `monitoring`), so it stays after a power cycle. Without `BBEXTRA.BIN` the
+    row is not there, and a TOOLS settings save made then forgets an Off: Monitoring is back On once `BBEXTRA.BIN` is.
+- **Saved projects stay JOEBOX 2's size.** A color, name, Oscillator or Wavetable setting left at its default is not
   written to `preset.xml` (loading puts the default back), so a project that uses none of them saves exactly as
   JOEBOX 2 saves it, with or without `BBEXTRA.BIN`.
 
@@ -189,7 +347,7 @@ New in JOEBOX 2, for chopping and stretching samples:
   chops it again on its own.
 - **Time-stretch models.** On the POS page, under Sync, there's a **Stretch** row: Stock, Smooth, Keyframe or
   Cyclic. Each one changes how a synced clip gets squeezed or stretched to your project tempo. Stock is the
-  Blackbox's own. Smooth is the clean one, Keyframe follows the transients, Cyclic has that chopped sampler colour.
+  Blackbox's own. Smooth is the clean one, Keyframe follows the transients, Cyclic has that chopped sampler color.
   They work inside stock's own sync, so timing stays exactly as stock plays it. It's on Clip pads, on Slicer pads
   with Sync on, and on Clip pads with Sync set to Slice, where each slice gets stretched to the tempo, not just moved.
 - **Tempo from a section, on the Waveform screen.** Open a Clip pad's Waveform screen and the four knobs are Start,
@@ -223,7 +381,7 @@ New in JOEBOX 2, everything else:
 - **Note repeat** on the Pads screen: hold RPT and hold pads, and each pad retriggers on the beat at the division
   you pick. It follows Swing and Groove and records into the sequence.
 - **Groove** on TOOLS Main: Stock, MPC-60/3K, Linn/909 or SP-1200 timing for the Swing amount you set.
-- **Colour themes** on TOOLS Main: Stock, Midnight, Blue LCD, Amber VFD.
+- **color themes** on TOOLS Main: Stock, Midnight, Blue LCD, Amber VFD.
 - **Live meters on the Mixer**: per pad, after the fader.
 - **Spectrum on the master EQ screen** (press FX until the EQ shows): the live spectrum of Out 1 behind the EQ curve.
 - **Pad numbers** on the pad picker.
@@ -241,7 +399,9 @@ From JOEBOX 1 (new since 3.1.n then):
 
 - **Live input on a pad**: an "Input" row on a pad's Conf tab (Off, In 1, In 2, In 1+2). The audio input plays
   through that pad, so it gets the pad's insert, its reverb and delay sends, its level and pan, and the master FX.
-  Muting the pad mutes it.
+  Muting the pad mutes it. Since 2.6, switching Input on fades the line in over one audio block (2.67 ms), and
+  switching it Off fades it out over the next one, instead of a click either way; in between it plays exactly as
+  before. Without BBEXTRA.BIN it switches as before.
 - **An insert effect per pad**: "Insert" on the Conf tab, INFO opens its knobs. Phaser (five models), Flanger
   (four models) or Gate. Sample, Multisample, Clip and Slicer pads.
 - **LFO 2 and LFO 3 per pad**, on a new "LFO+" tab: twelve shapes (the stock nine plus two exponential ramps and
@@ -281,7 +441,8 @@ From 3.1.n and earlier:
 - **Saturation** (was Overdrive): soft saturation in place of the hard clip.
 - **Master compressor models**: Stock, Glue, Punch, Opto, Squash, Limit, plus a Comp Thresh setting.
 - **Reverb Type**: Plate (stock) or Room.
-- **Munchi**, a port of the CHOMPI TEMPO granular delay, as a delay type.
+- **Munchi**, a port of the CHOMPI TEMPO granular delay, as a delay type. Since 2.6, changing Width while the
+  repeats sound glides the stereo spread to its new value, as a delay time change does, instead of a click.
 - **Sequencer fix**: a note added just ahead of the playhead plays on that pass.
 
 ### Known issues
@@ -322,28 +483,53 @@ New in CYBERBOX:
   Oscillator or Wavetable pad ends that mode, so the take plays. A sample loaded onto one stays behind it until you
   pick another mode.
 - Renaming a sequence from the piano roll can reset the piano roll's undo step.
-- CYBERBOX keeps about 10 KB more memory for itself than JOEBOX 2 (each pad's settings got room for the colour, the
-  name and the Wavetable's and Oscillator's rows), out of the ~1 MB left after start-up for loading projects. Loading
-  takes about 4.5 to 4.7 times a project's `preset.xml` size (the more notes, the more), so the biggest project that
-  loads is about 2 KB of `preset.xml` smaller than on JOEBOX 2 (around 224 KB), and about 2 KB less again once the
-  Sequence Grid's clipboard has been used. A project over the limit is not refused: the Blackbox freezes and restarts
+- Ratchets: at most 24 sound at once across all sequences; past that a ratcheted note plays as one plain note. A hit
+  waits one block (2.67 ms) while the engine's message queues are nearly full, and is dropped once it is a step late;
+  hits still to come are dropped when the sequence stops or pauses, its pattern changes or its loop jumps back. A
+  ratchet with a chance or A:B condition whose first hit finds the engine's queue for pad lights and MIDI out full
+  plays only that first hit (on MIDI, where stock drops that note too, nothing). Past 124 ratcheted notes in the
+  pattern shown, the extra ones draw plain (they still play), and on 64-step patterns x4 and x8 may show fewer splits.
+- LIVE REC: 16 LREC slots at most hold a take at once, one per parameter (one more, or a second one on the same knob,
+  reads `No lane` and does nothing). A take keeps 384 changes at most (at most one per 2.67 ms audio block); past
+  that it stops recording and keeps what it has. The first LREC pick or load sets aside 66 KB of memory until the
+  next restart (the biggest project that loads is then about 15 KB smaller); with less than 64 KB to spare it reads
+  `No lane`. It does nothing on Granular pads (as LFO and SEQ there) and isn't offered on the Delay and Reverb
+  cells' knobs, the FX3 / FX4 knobs or a sequence's own MOD page, where a CC slot works. A send fader at 0 stays
+  closed (stock never mixes it). A take keeps the loop length it was recorded on: a later Step Count change doesn't
+  stretch it (tempo and Groove follow). A pasted pad gets its own copy of each take within 16 screen frames (well
+  under a second) and plays it; after that a Clear, a new take or a change on one pad leaves the other's alone. With
+  all 16 lanes in use the pasted slot reads `No lane` and plays nothing until one frees (its take is still saved). No
+  UNDO step for a take, as for the other slot edits. A playing take costs
+  about 210 instructions an audio block (0.02 %), an empty one about 50, and nothing until the first LREC pick.
+- CYBERBOX keeps about 18 KB more memory for itself than JOEBOX 2 (each pad's settings got room for the color, the
+  name, the Wavetable's and Oscillator's rows and, since 2.6, a Slicer's slice Directions, 4.4 KB; the Waveform view
+  keeps its frames), out of the ~1.5 MB left after start-up for loading projects (~1 MB before 2.5: the reverb's
+  pre-delay gives back about 460 KB). Loading takes about
+  4.5 to 4.7 times a project's `preset.xml` size (the more notes, the more), so the biggest project that loads is
+  around 320 KB of `preset.xml` (around 224 KB before 2.5), and about 2 KB less once the Sequence Grid's clipboard has
+  been used. A project over the limit is not refused: the Blackbox freezes and restarts
   itself, as stock and JOEBOX 2 do past theirs. A project saved here is no bigger than JOEBOX 2's.
 - CYBERBOX adds a little work to stock's own paths even in a project that uses none of it: a few instructions for every
   sample voice in every audio block, about a hundred for each FX send a playing pad mixes, a short check at every note start and on every screen frame, a little more work
   in a full redraw of the Pads screen and the Sequence Grid, a few hundred more
   messages to the engine when a project loads (about 15 more on a Mode change), and slightly more processor
   work when loading (saving now takes less than on JOEBOX 2). The outlined Waveform
-  labels take nine draws where stock takes one. Each is small next to what the sounds themselves cost.
-- Almost everything new needs `BBEXTRA.BIN`: colours, names, Oscillator, Wavetable and their pictures, Live Mode, the
-  Sequence Grid's Cut / Copy / Paste, the outlined Waveform labels, the FX screen's page order and send modulation,
-  and the CC display. Without it the screens look as on JOEBOX 2: the
+  labels take nine draws where stock takes one. Since 2.6, stock's settings lookups pass one more TOOLS setting
+  (Monitoring, On or Off): about 14 instructions more every audio block, and a Slicer pad's reads look for a slice
+  Direction: about +13 to +35 instructions per read (Stretch models), bit-identical output. Each is small next to what
+  the sounds cost.
+- Almost everything new needs `BBEXTRA.BIN`: colors, names, Oscillator, Wavetable and their pictures, Live Mode, the
+  Sequence Grid's Cut / Copy / Paste, EUCLID sequences, ratchets, slice Directions, LIVE REC, the outlined Waveform labels, the
+  FX screen's page order and send modulation, the CC display, and the title bar's CPU / RAM readout with its
+  Monitoring row. Without it the screens look as on JOEBOX 2: the
   Color and Live Mode lists and Oscillator / Wavetable in the Mode list read `---`, no names show and the grid's knob
-  has its stock two positions. Nothing is lost: a project opened and saved there keeps its colours, names and
+  has its stock two positions. Nothing is lost: a project opened and saved there keeps its colors, names and
   Oscillator / Wavetable settings, and they come back once the right `BBEXTRA.BIN` is in (but changing an Oscillator
-  or Wavetable pad's mode there forgets its Shape or wavetable). The new Mode list layout
+  or Wavetable pad's mode there forgets its Shape or wavetable). Slice Directions and LIVE REC takes are the exception: there every
+  slice plays Forward and an LREC slot does nothing, and a save made there drops them. The new Mode list layout
   and the extra memory CYBERBOX keeps for itself stay either way.
-- `BBEXTRA.BIN` is now about 164 KB, two of the flash's sectors: the first start after copying it takes a second or two
-  longer while the Blackbox writes it.
+- `BBEXTRA.BIN` is now about 280 KB: the first start after copying it takes a second or two longer while the Blackbox
+  writes it.
 
 From earlier builds:
 
@@ -391,7 +577,7 @@ From earlier builds:
 Much of the mod is too big to fit beside 1010music's firmware: most of its effects and sound processing (Prism, VHS,
 TapeScam, the new delay types, Room, Smash and the compressor models, the clipper, the per-pad inserts, the Filter, the
 Fidelity modes, the Stretch models, ChopShop's chopping, Detect, the EQ spectrum, the boot screen and more) and nearly
-all of CYBERBOX (colours, names, Oscillator, Wavetable and their pictures, Live Mode, the Sequence Grid's Cut / Copy /
+all of CYBERBOX (colors, names, Oscillator, Wavetable and their pictures, Live Mode, the Sequence Grid's Cut / Copy /
 Paste, the outlined Waveform labels). The chip has a second block of flash that 1010music's installer never touches,
 so the mod keeps that code there and installs it itself from `BBEXTRA.BIN` the first time it starts. The file holds
 this project's own code and nothing of 1010music's. You can leave it on the card.
@@ -402,7 +588,7 @@ this project's own code and nothing of 1010music's. You can leave it on the card
   do on JOEBOX 2 (but for the Mode list's layout).
 - **`---` in a list** (Insert, Master FX, delay Type, Reverb Type, the compressor and clipper, Fidelity, Stretch, Color,
   Live Mode, and Oscillator / Wavetable in the Mode list) is the same thing seen from the menus: what belongs there is
-  not installed. A preset that uses one keeps its setting and gets it back once it is (colours, names and Oscillator /
+  not installed. A preset that uses one keeps its setting and gets it back once it is (colors, names and Oscillator /
   Wavetable settings too). Picking a `---` in the Mode list leaves the pad as it is.
 - To fix either: put the `BBEXTRA.BIN` **from the same download** as your `BLACKBOX.bin` in the root of the card and
   power the Blackbox off and on. The two files are a matched pair; one from a different build is ignored.

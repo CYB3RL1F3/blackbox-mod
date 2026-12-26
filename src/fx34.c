@@ -42,9 +42,16 @@
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 #include <stdint.h>
 #include "fx34.h"
+#include "hicut.h"
 #include "insert.h"
 #include "j3.h"
 #include "padshape.h"
+#include "eqx.h"
+#include "fxedit.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "fxout_coef.inc"                                /* the FX OUT page's Low Cut: its 48 kHz biquads (fxout.c) */
+#pragma GCC diagnostic pop
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*register_num_fn)(void *table, int param, int type, const char *label, int min, int max, const char *xml);
@@ -123,6 +130,12 @@ typedef int (*set_param_fn)(uint8_t *app, const void *ref, int id, int value, in
 #define P_DELAY  0x16d
 #define P_MOD3   0x14e                                   /* a pad's FX 3 / FX 4 send as its mod slots' target */
 #define P_MOD4   0x14f
+/* the OUT page (fxout.c's ids and page, the delay's / reverb's; the same four knobs here): Level -12 .. +12 dB, Low Cut
+   Off / 30 .. 600 Hz, Output Out 1 / 2 / 3, Hi Cut (hicut.h) 500 Hz .. 12 kHz / Off; here at 0 dB, Off, Out 1, Off = how
+   FX3 / FX4 came back before the page */
+#define P_OUT_LEVEL 0x149
+#define P_OUT_CUT   0x14a
+#define P_OUT_DEST  0x148
 #define TYPE_INT 1
 #define TYPE_DB  7
 #define TYPE_PCT 8
@@ -166,6 +179,27 @@ static int get(const uint8_t *st, unsigned id, int def)
     return def;
 }
 
+/* 2.5: get() with the entry's position remembered in *at, for the audio task's reads of the FX cells' knobs (seven an
+   effect a block, each a walk of the store from the top). The value is still read live every time; only the position
+   is remembered, and it is checked (the entry there must carry the id) before it is trusted, so a stale one costs the
+   walk, never a wrong value (as filter_dsp.c pad_setting). */
+static int get_at(const uint8_t *st, unsigned id, int def, uint8_t *at)
+{
+    unsigned n = *(const volatile uint16_t *)(st + ST_COUNT), cap = *(const volatile uint16_t *)(st + ST_CAP);
+    const uint8_t *e = *(const uint8_t *const volatile *)(st + ST_ENTRIES);
+    if (!e || n > cap)
+        return def;
+    unsigned i = *at;
+    if (i < n && *(const uint16_t *)(e + i * 8) == id)
+        return *(const volatile int32_t *)(e + i * 8 + 4);
+    for (i = 0; i < n; i++)
+        if (*(const uint16_t *)(e + i * 8) == id) {
+            *at = (uint8_t)(i < 255 ? i : 255);
+            return *(const volatile int32_t *)(e + i * 8 + 4);
+        }
+    return def;
+}
+
 /* GUI task: set id in row 3 (which 0) or 4 (1) through stock's set path (app message 0x6e's handler FUN_0809fa50): the
    app's store, and the store handed on to the disk task's copy of the project, which is the one saved */
 static void put(int which, unsigned id, int v)
@@ -174,13 +208,18 @@ static void put(int which, unsigned id, int v)
     fw_set_param(APP, ref, (int)id, v, 0);
 }
 
-/* row 3 (which 0) or 4 (1): the four knobs, then the sixteen sends, all at their defaults, into an empty store */
+/* row 3 (which 0) or 4 (1): the four knobs, then the sixteen sends, then the OUT page's four, all at their defaults,
+   into an empty store */
 static void defaults(uint8_t *st, int which)
 {
     for (int k = 0; k < 4; k++)
         fw_store_add(st, knob_id[which][k], knob_def[which][k]);
     for (int q = 0; q < 16; q++)
         fw_store_add(st, send_id[q], 0);
+    fw_store_add(st, P_OUT_LEVEL, 0);
+    fw_store_add(st, P_OUT_CUT, 0);
+    fw_store_add(st, P_OUT_DEST, 0);
+    fw_store_add(st, P_HICUT, HICUT_OFF);
 }
 
 /* Replaces stock's "this cell's type and its defaults" in the loader (bl FUN_08093f20 @0x08095986, for each <cell>
@@ -222,12 +261,23 @@ struct fx34 {
     uint8_t _r[2];
     msg_fn next[2];                                      /* the grid's notify and message slots before ours */
     uint32_t vt[VT_SLOTS];                               /* the grid's vtable, ours */
+    struct bus *to;                                      /* where the wet in `wet` goes (Out 1, 2 or 3's bus) */
+    float og[2];                                         /* OUT: the gain each effect ended its last block at */
+    int32_t ocut[2];                                     /* ... the Low Cut its filter state belongs to */
+    float oz[2][4];                                      /* ... the filter state: L z1, z2, R z1, z2 */
+    float hz[2][5];                                      /* ... its Hi Cut's: L z1, z2, R z1, z2, the tag (fx2_room.c) */
     struct crush_state cs;
-    float buf[2][2][FX34_MAXN];                          /* each effect's bus, L and R */
     struct flange_state fs;
-};
+    uint8_t at[2][7];                                    /* 2.5: where each knob read by effect() sits in its store */
+};                                                       /* (the rest of J3_FX34_BYTES: 4 KB spare since the buses left) */
+/* 2.5: each effect's bus, L and R, in DTCM (fx34.h); up to 2.4 here in the J3 block (SDRAM): the same code and floats */
+#define BUS(e, c) ((float *)FX34_BUS + ((e) * 2 + (c)) * FX34_MAXN)
+_Static_assert(FX34_BUS + FX34_BUS_BYTES == EQX_BASE, "the buses end where eqx.h's block starts");
+_Static_assert(FX34_BUS == 0x20000000u + FX34_POOL_END, "the buses start where stock's DTCM pool now ends");
 #define FX34_MAGIC 0x34335846u                           /* "FX34" */
-_Static_assert(sizeof(struct fx34) <= J3_FX34_BYTES, "j3.h gives FX3 / FX4 J3_FX34_BYTES");
+_Static_assert(sizeof(struct fx34) <= J3_FX34_BYTES - J3_EUCLID_BYTES - J3_RTUI_BYTES,
+               "j3.h gives FX3 / FX4 J3_FX34_BYTES, euclid.c its last J3_EUCLID_BYTES, stepmod.c the J3_RTUI_BYTES below them");
+_Static_assert(sizeof(struct fx34) <= J3_FXEDIT - J3_FX34, "FX3 / FX4 end before the FX edit steps' state, the Wavetable rows' live state, LIVE REC's and the ratchets' pending hits (j3.h)");
 
 static struct fx34 *state(void)
 {
@@ -251,12 +301,9 @@ static int pad_index(const uint8_t *pad)
     return (id >> 16) || col > 3 || row > 3 ? -1 : (int)(row * 4 + col);
 }
 
-/* the sends' gains, stock's law for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), 0 at x <= 0 */
-static float send_gain(int x)
+/* 2^t for |t| < 8, to ~1e-4: the whole part by the exponent bits, the fraction by a cubic */
+static float exp2_(float t)
 {
-    if (x <= 0)
-        return 0.0f;
-    float t = (float)(x > 1000 ? 1000 : x) * 0.006643856f - 6.643856f;   /* log2(10^(2 (x / 1000 - 1))) */
     int i = (int)t - (t < 0.0f);
     float fr = t - (float)i, p = 1.0f + fr * (0.6951786f + fr * (0.2261961f + fr * 0.0786253f));
     union { float f; uint32_t u; } v = {p};
@@ -264,13 +311,20 @@ static float send_gain(int x)
     return v.f;
 }
 
+/* the sends' gains, stock's law for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), 0 at x <= 0 */
+static float send_gain(int x)
+{
+    if (x <= 0)
+        return 0.0f;
+    return exp2_((float)(x > 1000 ? 1000 : x) * 0.006643856f - 6.643856f);   /* log2(10^(2 (x / 1000 - 1))) */
+}
+
 #define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
 #define PRISM_MEM (*(volatile uint32_t *)0x38800f70u)   /* master.c's block, as padshape.c j3_block_b2 finds it */
 #define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
 #define PRISM_KEY 0x5052534du
 #define MASTER_BYTES (0x56800u + 0x3e110u)
-#define INS_OFFSET (0x56800u + 0xb000u)                  /* insert.c's bank: its magic, set[q].fx34 (insert.h) */
-#define INS_MAGIC 0x494e5334u
+#define INS_OFFSET (0x56800u + 0xb000u)                  /* insert.c's bank: its magic (INS_MAGIC), set[q].fx34 (insert.h) */
 
 /* insert.c insert_on: a pad that sends to FX3 / FX4 gets a mix buffer of its own, as one with an insert does (else its
    voices go straight into the output bus, and there is no mix to send). GUI task. */
@@ -286,9 +340,116 @@ static void own_buffers(uint32_t pads)
             *(volatile uint8_t *)(m + INS_OFFSET + INS_FX34_AT(q)) = (uint8_t)(pads >> q & 1u);
 }
 
-static void effect(struct fx34 *f, int e, int n)
+/* MIDI CC slots on the four knobs (the cell's mod slots: its store + 0x10, the count at + 0x14; ccvis.c's struct slot):
+   the knob the effect plays, as fx34.h FX34_MOD_TARGETS says. Stock's sum for an FX cell (the Delay's, the Reverb's)
+   reads a CC slot's 0..1 copy (stock's CC table, *0x240445d0 + 0x2b4: per channel, CC 0..119), so this does; with no
+   slot, two loads. An LFO slot moves nothing, as on the Delay / Reverb (stock never adds one to their sums:
+   test_fx34.py). Audio task (a reader, as get()). */
+struct slot {
+    int32_t amount;
+    uint16_t src, dest, n, pad;
+};
+#define MIDI_OBJ (*(const uint8_t *const volatile *)0x240445d0u)
+#define MOD_RANGE(id, lo, hi) {lo, hi},
+static const int16_t mod_range[8][2] = {FX34_MOD_TARGETS(MOD_RANGE)};
+static void mods(const uint8_t *st, int e, int32_t *k)
 {
-    float *l = f->buf[e][0], *r = f->buf[e][1];
+    const struct slot *sl = *(const struct slot *const volatile *)(st + 0x10);
+    unsigned n = *(const volatile uint16_t *)(st + 0x14);
+    const uint8_t *midi = MIDI_OBJ;
+    if (!sl || !n || n > 64 || !midi)
+        return;
+    float sum[4];                                        /* (no initialiser: bank 2 calls no memset) */
+    for (unsigned q = 0; q < 4; q++)
+        sum[q] = 0.0f;
+    unsigned any = 0;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned src = sl[i].src, cc = src & 0x7fu, q = (unsigned)sl[i].dest - knob_id[e][0];
+        if (q > 3 || !(src & 0x8000u) || cc > 0x77u)
+            continue;
+        const uint8_t *t = *(const uint8_t *const volatile *)(midi + 0x2b4u + ((src >> 5) & 0x3cu));
+        if (!t)
+            continue;
+        sum[q] += (float)sl[i].amount * 0.001f * *(const volatile float *)(t + cc * 8u + 4u);
+        any |= 1u << q;
+    }
+    for (unsigned q = 0; q < 4; q++)
+        if (any >> q & 1u) {
+            float lo = mod_range[4 * e + q][0], hi = mod_range[4 * e + q][1], h = (float)k[q] + (hi - lo) * sum[q];
+            h = h < lo ? lo : h > hi ? hi : h;
+            k[q] = (int32_t)(h < 0.0f ? h - 0.5f : h + 0.5f);
+        }
+}
+
+/* the OUT page on an effect's wet, in place, as fxout.c's fxout_run on the delay's (48 kHz): the Low Cut, then the
+   Level ramped from the last block's gain; returns the bus it goes into (Out 2 / 3: the bus table's 1 / 2) */
+typedef struct bus *(*busget_fn)(void *bufs, int ch);
+#define fw_bus ((busget_fn)FN(0x0805f37c))
+static struct bus *out_stage(struct fx34 *f, int e, const uint8_t *st, float *l, float *r, int n, void *bufs,
+                             struct bus *out1)
+{
+    int mdb = get_at(st, P_OUT_LEVEL, 0, &f->at[e][4]), cut = get_at(st, P_OUT_CUT, 0, &f->at[e][5]);
+    int dest = get_at(st, P_OUT_DEST, 0, &f->at[e][6]);
+    mdb = mdb < -12000 ? -12000 : mdb > 12000 ? 12000 : mdb;
+    float g1 = mdb ? exp2_((float)mdb * 1.66096405e-4f) : 1.0f, g0 = f->og[e];   /* 10^(dB / 20) */
+    if (!(g0 > 0.0f && g0 < 8.0f))                       /* the effect's first block (and catches a NaN) */
+        g0 = g1;
+    f->og[e] = g1;
+    if (cut < 0 || cut > FXOUT_CUTS)
+        cut = 0;
+    float *z = f->oz[e];
+    if (cut != f->ocut[e]) {                             /* on or off: from rest; another cut-off keeps the state */
+        if (!cut || !f->ocut[e])
+            z[0] = z[1] = z[2] = z[3] = 0.0f;
+        f->ocut[e] = cut;
+    }
+    if (cut) {
+        const float *c = fxout_coef[0][cut - 1];
+        float b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4];
+        float lz1 = z[0], lz2 = z[1], rz1 = z[2], rz2 = z[3];
+        for (int i = 0; i < n; i++) {
+            float x = l[i], y = b0 * x + lz1;
+            lz1 = b1 * x - a1 * y + lz2;
+            lz2 = b2 * x - a2 * y;
+            l[i] = y;
+            x = r[i];
+            y = b0 * x + rz1;
+            rz1 = b1 * x - a1 * y + rz2;
+            rz2 = b2 * x - a2 * y;
+            r[i] = y;
+        }
+        z[0] = lz1;
+        z[1] = lz2;
+        z[2] = rz1;
+        z[3] = rz2;
+    }
+    if (g0 != 1.0f || g1 != 1.0f) {
+        float g = g0, dg = (g1 - g0) / (float)n;
+        for (int i = 0; i < n; i++) {
+            g += dg;
+            l[i] *= g;
+            r[i] *= g;
+        }
+    }
+    struct bus *to = (dest == 1 || dest == 2) && bufs ? fw_bus(bufs, dest) : 0;
+    return to ? to : out1;
+}
+
+/* the wet gathered so far into its bus (stock's "bus += bus") */
+static void flush(struct fx34 *f, int n)
+{
+    if (f->wet.silent)
+        return;
+    f->wet.cap = FX34_MAXN;
+    f->wet.len = (uint32_t)n;
+    f->wet.stereo = 1;
+    fw_mix(f->to, &f->wet);
+    f->wet.silent = 1;
+}
+
+static void effect(struct fx34 *f, int e, int n, void *bufs, struct bus *out1)
+{
+    float *l = BUS(e, 0), *r = BUS(e, 1);
     int quiet = !f->has[e] || f->n[e] != n;
     if (quiet && !f->tail[e]) {
         f->run[e] = 0;
@@ -304,10 +465,15 @@ static void effect(struct fx34 *f, int e, int n)
         else
             crusher_reset(&f->cs);
         f->run[e] = 1;
+        f->ocut[e] = 0;                                  /* the OUT page's filter from rest, its Level from its own */
+        f->og[e] = 0.0f;
+        for (int i = 0; i < 5; i++)
+            f->hz[e][i] = 0.0f;                          /* its Hi Cut from rest too (hicut_wet48) */
     }
     int32_t k[4];
     for (int i = 0; i < 4; i++)
-        k[i] = get(st, knob_id[e][i], knob_def[e][i]);
+        k[i] = get_at(st, knob_id[e][i], knob_def[e][i], &f->at[e][i]);
+    mods(st, e, k);
     if (e)
         flanger_run(&f->fs, (const struct flange_knobs *)k, l, r, n);
     else
@@ -326,10 +492,15 @@ static void effect(struct fx34 *f, int e, int n)
         f->tail[e] = peak > (e ? 1.0e-6f : 0.0f) ? (uint8_t)hold : (uint8_t)(f->tail[e] - 1);
     } else
         f->tail[e] = (uint8_t)hold;
+    struct bus *to = out_stage(f, e, st, l, r, n, bufs, out1);
+    hicut_wet48(st, l, r, n, f->hz[e]);                  /* the Hi Cut, after the Level (as the delay's) */
+    if (f->to != to)                                     /* FX3 and FX4 to different outputs: one mix each */
+        flush(f, n);
     if (f->wet.silent) {
         f->wet.l = l;
         f->wet.r = r;
         f->wet.silent = 0;
+        f->to = to;
     } else
         for (int i = 0; i < n; i++) {
             f->wet.l[i] += l[i];
@@ -337,20 +508,16 @@ static void effect(struct fx34 *f, int e, int n)
         }
 }
 
-/* once a block, after the reverb's return went into Out 1 (out1) */
-static void block(struct fx34 *f, struct bus *out1)
+/* once a block, after the reverb's return went in (bufs: the engine's bus table; Out 1 is its bus 0) */
+static void block(struct fx34 *f, void *bufs)
 {
+    struct bus *out1 = bufs ? fw_bus(bufs, 0) : 0;
     int n = out1 ? (int)(out1->len ? out1->len : out1->cap) : 0;
     f->wet.silent = 1;
     if (n > 0 && n <= FX34_MAXN) {
-        effect(f, 0, n);
-        effect(f, 1, n);
-        if (!f->wet.silent) {
-            f->wet.cap = FX34_MAXN;
-            f->wet.len = (uint32_t)n;
-            f->wet.stereo = 1;
-            fw_mix(out1, &f->wet);
-        }
+        effect(f, 0, n, bufs, out1);
+        effect(f, 1, n, bufs, out1);
+        flush(f, n);
     }
     f->has[0] = f->has[1] = 0;
 }
@@ -362,8 +529,28 @@ static void sends(struct fx34 *f)
     uint32_t mask = 0;
     for (int e = 0; e < 2; e++) {
         const uint8_t *st = (const uint8_t *)(e ? APP_FX4 : APP_FX3);
+        int v[16];
+        uint32_t seen = 0;
+        for (int q = 0; q < 16; q++)
+            v[q] = 0;
+        unsigned n = *(const volatile uint16_t *)(st + ST_COUNT), cap = *(const volatile uint16_t *)(st + ST_CAP);
+        const uint8_t *en = *(const uint8_t *const volatile *)(st + ST_ENTRIES);
+        if (en && n <= cap)
+            for (unsigned i = 0; i < n && seen != 0xffffu; i++, en += 8) {   /* one walk: each id's first entry, as get() */
+                unsigned id = *(const uint16_t *)en, q;
+                if (id - 0x150u < 12u)                   /* send_id[0..11] */
+                    q = id - 0x150u;
+                else if (id - 0x177u < 4u)               /* send_id[12..15] */
+                    q = id - 0x177u + 12u;
+                else
+                    continue;
+                if (!(seen >> q & 1u)) {
+                    seen |= 1u << q;
+                    v[q] = *(const volatile int32_t *)(en + 4);
+                }
+            }
         for (int q = 0; q < 16; q++) {
-            float g = send_gain(get(st, send_id[q], 0));
+            float g = send_gain(v[q]);
             f->g[e][q] = g;
             if (g > 0.0f)
                 mask |= 1u << (16 * e + q);
@@ -380,10 +567,13 @@ __attribute__((optimize("O2"))) static void zero(float *l, float *r, int n)
 }
 
 /* a pad's mix into the two effects' buses at their gains (one pass; a gain of 0 skips its bus) */
-__attribute__((optimize("O2"))) static void send_mix(struct fx34 *f, const float *sl, const float *sr, int n, float g0,
+__attribute__((optimize("O2"))) static void send_mix(const float *sl, const float *sr, int n, float g0,
                                                      float g1)
 {
-    float *al = f->buf[0][0], *ar = f->buf[0][1], *bl = f->buf[1][0], *br = f->buf[1][1];
+    float *al = BUS(0, 0), *ar = BUS(0, 1), *bl = BUS(1, 0), *br = BUS(1, 1);
+    __asm__("" : "+r"(al), "+r"(ar), "+r"(bl), "+r"(br));   /* four pointers of their own, each stepped as it goes (as
+                                                              2.4's from f): constants, the compiler would derive all four
+                                                              from one each sample (4 instructions a frame more) */
     if (g0 > 0.0f && g1 > 0.0f)
         for (int i = 0; i < n; i++) {
             float x = sl[i], y = sr[i];
@@ -406,9 +596,69 @@ float fxs_mod34(const uint8_t *pad, unsigned b, float g, int class_b);   /* fxse
 
 /* Stock's "bus += bus" (FUN_0804da6c) at three kinds of site, through the dispatcher (rename_thunk.S fx34_mix):
    a pad's mix into its output bus (meter.c's thunk: tag = the pad), and the delay's / reverb's return into Out 1
-   (fxout.c fxret_mix: tag 1 / 2, out1 = Out 1's bus). Audio task. */
-void fx34_mix_b2(void *dst, void *src, uint32_t tag, struct bus *out1)
+   (fxout.c fxret_mix: tag 1 / 2, bufs = the engine's bus table). Audio task. */
+/*
+ * 2.6: a delay Type change while it sounds no longer cuts the repeats dead. Any change into, out of or between Munchi,
+ * Relapse and Confetti clears the three lines over ~16 blocks (munchi.cpp delay_slot), the slot silent meanwhile; the
+ * old Type now plays one more block first, faded out across it. delay_slot reads the Type through fx_type
+ * (fxtype_thunk.S, bank 2 live): the block a change is seen, this hands it the Type that played (the one the lines and
+ * MODE hold), so it runs that, and marks the fade; fx34_mix_b2 fades the delay's return over that block (after its
+ * High Cut, as it goes into its output); the next block gets the new Type, and delay_slot clears and starts it as
+ * before (one block, 2.7 ms, later). A change that clears nothing (Delay <-> Motion: the same stock lines) or one made
+ * during a clear goes through at once, as before. Without bank 2: stock's lookup, as before.
+ */
+#define MODE_RAW (*(volatile uint32_t *)0x38800b14u)    /* munchi.cpp: the Type that ran last, MODE_EPOCH << 16 | it */
+#define MODE_EPOCH 0x4d32u                               /* (a clear under way holds another epoch there) */
+enum { DT_DELAY, DT_MUNCHI, DT_MOTION, DT_RELAPSE, DT_CONFETTI, DT_TYPES };   /* munchi.cpp's list */
+typedef int (*setting_fn)(const void *store, unsigned param);
+#define fw_setting ((setting_fn)FN(0x08093e9c))
+
+static unsigned dly_lines(unsigned t)                    /* who has the three lines: Motion is the stock delay */
 {
+    return t == DT_MOTION || t >= DT_TYPES ? DT_DELAY : t;
+}
+
+int dly_type_b2(const void *store, unsigned param)
+{
+    int v = fw_setting(store, param);
+    struct fxedit *fe = fxedit_b2();
+    if (!fe)
+        return v;
+    uint32_t raw = MODE_RAW;
+    unsigned had = raw & 0xffu;
+    if ((raw >> 16) != MODE_EPOCH || dly_lines((unsigned)v) == had) {
+        fe->dly_fade = 0;                                /* no change, a clear under way, or MODE unknown: as before */
+        fe->dly_type = (uint8_t)v;
+        return v;
+    }
+    if (fe->dly_fade) {                                  /* the old Type has had its block: the change goes ahead */
+        fe->dly_fade = 2;
+        return v;
+    }
+    fe->dly_fade = 1;
+    return dly_lines(fe->dly_type) == had ? fe->dly_type : (int)had;   /* (Motion stays Motion for its last block) */
+}
+
+void fx34_mix_b2(void *dst, void *src, uint32_t tag, void *bufs)
+{
+    if (tag == 1) {
+        hicut_ret(src);                                  /* the delay's return: its High Cut first (fx2_room.c) */
+        struct fxedit *fe = fxedit_b2();
+        struct bus *b = (struct bus *)src;
+        if (fe && fe->dly_fade == 1) {                   /* a Type change: the old Type's last block, faded out */
+            fe->dly_fade = 2;
+            int n = b ? (int)(b->len ? b->len : b->cap) : 0;
+            if (n > 0 && n <= 4096 && !b->silent) {
+                float g = 1.0f, dg = 1.0f / (float)n;
+                for (int i = 0; i < n; i++) {
+                    g -= dg;
+                    b->l[i] *= g;
+                    if (b->stereo && b->r != b->l)
+                        b->r[i] *= g;
+                }
+            }
+        }
+    }
     fw_mix(dst, src);
     struct fx34 *f = state();
     if (!f)
@@ -425,21 +675,26 @@ void fx34_mix_b2(void *dst, void *src, uint32_t tag, struct bus *out1)
         float g0 = f->g[0][q], g1 = f->g[1][q];
         /* their LFO slots (fxsend.c); the call site tells a Clip / Slicer pad (@0x08068c0e) from a Sample / Multi one */
         int cls = (uint32_t)__builtin_return_address(0) > 0x08060000u;
-        if (g0 > 0.0f)
+        /* 2.5: only a send with an LFO / SEQ slot goes there (fxs_mod34 hands any other's gain back as it is): its
+           two masks read here, from the same J3 block, instead of a call for every send of every pad */
+        const uint8_t *fxs = (const uint8_t *)f - J3_FX34 + J3_FXS;
+        uint32_t mm = (*(const volatile uint32_t *)(fxs + J3_FXS_LFO34) | *(const volatile uint32_t *)(fxs + J3_FXS_SEQ34))
+                      >> (q * 2);
+        if (g0 > 0.0f && (mm & 1u))
             g0 = fxs_mod34((const uint8_t *)tag, (unsigned)q * 2u, g0, cls);
-        if (g1 > 0.0f)
+        if (g1 > 0.0f && (mm & 2u))
             g1 = fxs_mod34((const uint8_t *)tag, (unsigned)q * 2u + 1u, g1, cls);
         if (!(g0 > 0.0f) && !(g1 > 0.0f))
             return;
         for (int e = 0; e < 2; e++)                      /* a bus nothing went into yet this block starts at 0 */
             if ((e ? g1 : g0) > 0.0f && (!f->has[e] || f->n[e] != n)) {
-                zero(f->buf[e][0], f->buf[e][1], n);
+                zero(BUS(e, 0), BUS(e, 1), n);
                 f->has[e] = 1;
                 f->n[e] = n;
             }
-        send_mix(f, sl, sr, n, g0 > 0.0f ? g0 : 0.0f, g1 > 0.0f ? g1 : 0.0f);
+        send_mix(sl, sr, n, g0 > 0.0f ? g0 : 0.0f, g1 > 0.0f ? g1 : 0.0f);
     } else if (tag == 2)
-        block(f, out1);
+        block(f, bufs);
 }
 
 /* ---- the page (GUI task) ---- */
@@ -583,6 +838,8 @@ static uint8_t *gui_view(void)
 #define KNOBS_VT   0x080f07bcu
 #define KNOBS_CELL 0x367c                                /* the cell shown (fxout.c fxout_open) */
 #define KNOBS_HEAD 0x3ac                                 /* the header label; its text at + 0x65 (master.c) */
+#define FXOUT_MAGIC (*(volatile uint32_t *)0x38800a60u)  /* fxout.c's state (backup SRAM): "FXO1", then its page bits: */
+#define FXOUT_PAGE  (*(volatile uint8_t *)0x38800a64u)   /* bit 2: the OUT page is up on FX3's / FX4's screen */
 static void knob_header(uint8_t *view)
 {
     if (APP[APP_SCREEN] != 0x23 || !view || *(uint32_t *)view != KNOBS_VT)
@@ -590,7 +847,9 @@ static void knob_header(uint8_t *view)
     unsigned cell = *(const uint16_t *)(view + KNOBS_CELL);
     if (cell != 0x330 && cell != 0x340)
         return;
-    const char *want = cell == 0x330 ? "CRUSHER" : "FLANGER", *now = (const char *)(view + KNOBS_HEAD + 0x65);
+    int out = (RCC_AHB4ENR & (1u << 28)) && FXOUT_MAGIC == 0x46584f31u && (FXOUT_PAGE >> 2 & 1u);
+    const char *want = cell == 0x330 ? (out ? "CRSH OUT" : "CRUSHER") : out ? "FLNG OUT" : "FLANGER";
+    const char *now = (const char *)(view + KNOBS_HEAD + 0x65);
     int i = 0;
     while (want[i] && now[i] == want[i])
         i++;

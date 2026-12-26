@@ -28,6 +28,7 @@
 #include "j3.h"
 #include "name.h"
 #include "padcolour.h"
+#include "slicedir.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*kb_text_fn)(uint8_t *nv, const char *text);
@@ -224,7 +225,8 @@ void pn_header_b2(uint8_t *btn, const char *text)
     *(uint16_t *)(btn + BTN_ID) = ID_RENAME_PAD;
 }
 
-/* The pad editing view's notify (vtable word 0x080f12b4): a click on the header renames the pad */
+/* The pad editing view's notify (vtable word 0x080f12b4): a click on the header renames the pad; the Direction row's
+   edit writes its slice's bits (chopmode_b2.c chop_dir_set) */
 int pn_notify_b2(uint8_t *view, const uint16_t *msg)
 {
     if ((msg[0] == 1 || msg[0] == 2) && msg[6] == ID_RENAME_PAD) {
@@ -232,6 +234,10 @@ int pn_notify_b2(uint8_t *view, const uint16_t *msg)
             rn_open_b2(view, *(uint16_t *)(view + PADVIEW_ID) & 0xffu);
         return 0;
     }
+    if ((msg[0] == 0x3c || msg[0] == 0x3d) && *(const uint32_t *)((const uint8_t *)msg + 0x10) == P_DIR)
+                                                     /* a row's new value at +0xc: the two messages stock's notify turns
+                                                        into its 0x6e (0x080b9412 .. 0x080b955c) */
+        chop_dir_set(store_for(*(uint16_t *)(view + PADVIEW_ID) & 0xffu), *(const int32_t *)((const uint8_t *)msg + 0xc));
     return fw_pad_notify(view, msg);
 }
 

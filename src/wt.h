@@ -34,6 +34,8 @@ struct wt_voice {
     uint32_t inner[4];        /* Unison 5 / 7: the inner sides' phases, below (2) then above (2) */
     uint8_t oscs;             /* the oscillators a note with Detune plays: 5 or 7; anything else (0: a zeroed voice)
                                  3, the sound before the row (the caller's: wt_note_on leaves it) */
+    uint8_t lv[3];            /* the caller's (wt_voice.c: the note's live rows), in what was padding: nothing here
+                                 reads or writes them */
 };
 
 /* Draw table `table` (0 .. WT_TABLES - 1) into dst (WT_TABLE_LEN int16). work: WT_WORK_FLOATS floats of scratch.
@@ -92,5 +94,10 @@ int wt_render(struct wt_voice *v, const int16_t *table, float *out_l, float *out
    being drawn (table 0); mono writes all n */
 int wt_render_set(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
                   unsigned detune_cents);
+/* wt_render (it ADDS) with the note's level ramped across the n samples: in 0 from where it is to 0, in 1 from 0 to
+   where it ends - two of them into one zeroed buffer, the note as it was and as it is now from the same phases, are a
+   one-block crossfade (wt_voice.c: a sounding note's live change). Mono (out_r 0): wt_render. */
+int wt_render_xf(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
+                 unsigned detune_cents, int in);
 
 #endif

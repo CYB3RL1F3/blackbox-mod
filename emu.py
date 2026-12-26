@@ -62,6 +62,8 @@ class Emu:
         uc.mem_map(0x24000000, 0x80000)
         uc.mem_map(0xE0000000, 0x100000)             # the core's own registers: SCB, NVIC, DWT, cache maintenance
         uc.mem_map(0x52002000, 0x1000)               # FLASH: b2_paired reads bank 2's ECC flags (0 = clean)
+        for cr in (0x5200200C, 0x5200210C):          # FLASH_CR1 / CR2 at their reset value 0x31: LOCK set (b2_present
+            uc.mem_write(cr, struct.pack("<I", 0x31))   # keeps off bank 2 while the loader has it unlocked)
         uc.mem_write(RET, b"\x00\xbf\x00\xbf")
         # The load meter's state as the firmware has it by the time anything renders: cpu_wait sets it up at the audio
         # task's first wake, before the first block. b2_live() answers "not yet" without it, since b2chk lives there

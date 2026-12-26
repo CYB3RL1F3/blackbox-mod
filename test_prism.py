@@ -134,9 +134,9 @@ check("every xml name is unique", len({l[3] for l in lists} | {n[4] for n in num
 e.stub(0x08093EF6, lambda: added.append((e.arg(1), e.arg(2))))
 e.call("comp_defaults", 0x24072000, 0xB4, 1)
 d = dict(added)
-check("defaults: Sweet 30 %, Doubler 0, Tape 0, Cassette 25 %, Tilt flat, Time 1/8, Mix 100 %; 42 global entries added in all (TAPESCAM's eleven, Pre-roll, Groove, Theme, Live Mode, then the clipper's three)",
-      [d[i] for i in range(0x19D, 0x1A9)] == [1, 0, 1, 2, 300, 0, 0, 250, 500, 300, 3, 1000] and len(added) == 42 and len(d) == 42 and d.get(0x144) == 0 and d.get(0x145) == 0, added)
-check("stock has 41 global settings, ours add 41: 82 of the store's 96", 41 + len(added) - 1 == 82 and e.uc.mem_read(0x08094820, 2) == bytes.fromhex("6021"))
+check("defaults: Sweet 30 %, Doubler 0, Tape 0, Cassette 25 %, Tilt flat, Time 1/8, Mix 100 %; 43 global entries added in all (TAPESCAM's eleven, Monitoring On (2.6), Pre-roll, Groove, Theme, Live Mode, then the clipper's three)",
+      [d[i] for i in range(0x19D, 0x1A9)] == [1, 0, 1, 2, 300, 0, 0, 250, 500, 300, 3, 1000] and len(added) == 43 and len(d) == 43 and d.get(0x144) == 0 and d.get(0x145) == 0 and d.get(0x16E) == 1, added)
+check("stock has 41 global settings, ours add 42: 83 of the store's 96", 41 + len(added) - 1 == 83 and e.uc.mem_read(0x08094820, 2) == bytes.fromhex("6021"))
 
 # --- the page
 LIST, CELL = 0x24074000, 0x24075000
@@ -185,10 +185,10 @@ check("master_alloc: the delay's line is allocated as before, then 0x94910 bytes
 check("...then stretch.c's own area (a refusal here only turns the Stretch models off), its address in the block's last word",
       len(allocs) >= 3 and allocs[2][0] == "perm" and allocs[2][1] >= 0x40000 and e.r32(PRISM + 0x94900) == 0, allocs)
 check("...then CYBERBOX's (j3.c: the rename state, the Wavetable's and Oscillator's bookkeeping, the Sequence Grid's "
-      "clipboard, the empty pad screen's two buttons and the FX sends' modulation and FX3 / FX4's buses and flanger line, 0x4010 bytes - the tables come from the "
+      "clipboard, the empty pad screen's two buttons and the FX sends' modulation, FX3 / FX4's buses and flanger line the MOD sequences, the SEQ source, the MOD page rows and the title bar readout and the Waveform screen's kept layers, 0x5710 bytes - the tables come from the "
       "heap, while played), its "
       "address in the next word",
-      len(allocs) == 4 and allocs[3] == ("perm", 0x4010) and e.r32(PRISM + 0x94904) == 0, allocs)
+      len(allocs) == 4 and allocs[3] == ("perm", 0x5710) and e.r32(PRISM + 0x94904) == 0, allocs)
 check("the patched call in the delay constructor goes to master_alloc", e.uc.mem_read(0x0805462A, 4) != bytes.fromhex("16f029fa") and e.sym["master_alloc"] != 0)
 e.w32(PCHECK, 0x12345678)
 l, r = block(x)
@@ -203,7 +203,8 @@ check("...and Prism's block is started (magic PRS1)", e.r32(PRISM) == 0x50525331
 for b in range(4):
     for f, name in enumerate(FX[b]):
         settings(mfx=2, mix=1000, tilt=500, rate=500, time=1, **{f"fx{b}": f, f"amt{b}": 600})
-        blocks = 110 if name == "Scatter" else 24          # Scatter reaches up to four steps back: give it something to find
+        blocks = 110 if name == "Scatter" else 25          # Scatter reaches up to four steps back: give it something to find
+        # (25: since 2.6 a Space effect switch plays the old one out over its first block, then starts the new one)
         l, r = play(blocks, tone)
         dry = [tone(i) for i in range(blocks * N)]
         diff = max(abs(a - c) for a, c in zip(l[(blocks - 16) * N:], dry[(blocks - 16) * N:]))

@@ -30,8 +30,10 @@ struct fx2_state {
     uint8_t line_ap_pos[8];
     float lp[8];
     uint32_t lfo[4];             /* modulation phases (32-bit wrap = one cycle) */
+    uint32_t step;               /* 2.6, bank 2: a Type switch under way, STEP_TAG | the step (fx2_room.c rv_core_b2) */
 };
 #define S ((volatile struct fx2_state *)0x38800a00u)
+_Static_assert(sizeof(struct fx2_state) <= 0x60u, "fx2's state runs into fxout.c's at 0x38800a60");
 #define MAGIC 0x46583233u        /* "FX23": bumped with the layout */
 
 enum { ALG_PLATE, ALG_ROOM, ALGS };
