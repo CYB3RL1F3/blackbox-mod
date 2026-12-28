@@ -5,10 +5,14 @@
  * The work is stock's own: the store copy FUN_08094bb2 (every setting of a layer, the notes with it), the UNDO snapshot
  * FUN_08098254 and the grid's CLR FUN_0809843c, fresh note ids FUN_08063c58 (as stock's Copy Seq gives its clip), the
  * engine sync per layer FUN_080985a0 (as the UNDO restore does), the GUI's cell refresh 0x66.
+ * LOAD (2.8): stock leaves the button above UNDO blank, with id 0, which its notify and the app do nothing with. It keeps
+ * that id; its text is LOAD on the first page (sc_load_label for the first showing, before any page turn), and its
+ * release there opens the browser on the .seq files for the selected cell (saveload_ui.c slu_seq_browser).
  */
 #include <stdint.h>
 #include "j3.h"
 #include "wt_voice.h"
+#include "saveload.h"
 
 #define FN(addr) ((addr) | 1u)
 #define APP      ((uint8_t *)0x24020088u)
@@ -54,6 +58,7 @@ typedef void (*alloc_fn)(void *store, unsigned cap);
 #define REF_VT     0x080eaf38u
 #define STORE_VT   0x080eeaa8u
 #define LAYER      0x2c
+#define G_VIEW     0x39f90          /* the Sequence Grid's view in the GUI object */
 #define G_SEL      0x1a90
 #define G_POS      0x1aec
 #define G_SHOWN    0x1af8
@@ -169,13 +174,23 @@ static void light(uint8_t *view, const struct sc *c)
     fw_select(view + G_PANEL0 + 0x174, view[G_SHOWN] == 2 && c->full);
 }
 
-/* per button, top to bottom: offset in panel 0x3d5c, page 0 text / id, page 2 text / id (stock strings 0x080cxxxx) */
+/* per button, top to bottom: offset in panel 0x3d5c, page 0 text / id, page 2 text / id (stock strings 0x080cxxxx; 0:
+   LOAD, ours) */
 static const uint16_t tab[4][5] = {
-    {0x214, 0xb060, 0, 0xf71c, ID_CUT},
+    {0x214, 0, 0, 0xf71c, ID_CUT},
     {0x0d4, 0xf734, 0x11e, 0xf720, ID_COPY},
     {0x174, 0xf730, ID_GRIDCLR, 0xf728, ID_PSTE},
     {0x034, 0xf600, 0x11f, 0xf730, ID_GRIDCLR},
 };
+
+static const char load_text[] = "LOAD";
+
+/* the button above UNDO as the grid first shows it (touchload.c, once, the J3 block there; the later page turns:
+   sc_relabel_b2) */
+void sc_load_label(uint8_t *gui)
+{
+    fw_label(gui + G_VIEW + G_PANEL0 + tab[0][0], load_text);
+}
 
 /* the page shown is already stored (view+0x1af8); stock's show / hide runs after this */
 void sc_relabel_b2(uint8_t *view, uint8_t *clip)
@@ -189,7 +204,7 @@ void sc_relabel_b2(uint8_t *view, uint8_t *clip)
             uint32_t *id = (uint32_t *)(p0 + tab[k][0] + 0x14);
             if (*id != t[1] && (c->held & (1u << k)))
                 c->moved |= (uint8_t)(1u << k);       /* held through a relabel: its release is not what it shows */
-            fw_label(p0 + tab[k][0], (const char *)(0x080c0000u + t[0]));
+            fw_label(p0 + tab[k][0], t[0] ? (const char *)(0x080c0000u + t[0]) : load_text);
             *id = t[1];
         }
     light(view, c);
@@ -210,11 +225,12 @@ static unsigned slot_bit(const uint8_t *view, unsigned id)
 }
 
 /*
- * The panel's buttons. Stock's ids (blank 0, UNDO 0x11e, OFF 0x11f, CLR 0x26) go to stock's child notify on press and
+ * The panel's buttons. Stock's ids (LOAD 0, UNDO 0x11e, OFF 0x11f, CLR 0x26) go to stock's child notify on press and
  * on release, as on JOEBOX 2 and stock, whatever the order of the touches (two at once, a release with no press of its
  * own). The press / release pairing applies only to the clipboard's ids (0x1f5..0x1f7) and to a button whose label
  * changed while it was held (a knob turn between page 0 and page 2): its release acts only if it is the release of the
  * last press, as that same id; else it does nothing (a PSTE held while turning to page 0 is not a CLR on release).
+ * LOAD goes to stock as ever (its id is nobody's there); what it does here asks for the same pairing.
  */
 int sc_child_b2(uint8_t *view, const uint16_t *msg, uint8_t *clip)
 {
@@ -239,13 +255,19 @@ int sc_child_b2(uint8_t *view, const uint16_t *msg, uint8_t *clip)
     c->press = 0;
     c->held &= (uint8_t)~bit;
     c->moved &= (uint8_t)~bit;
-    if (id < ID_CUT && !moved)
-        return fw_grid_child(view, msg);             /* a stock button as it was pressed: stock's release */
+    if (id == 0x11e && (!moved || same) && sf_undo())
+        return 0;                                    /* UNDO of a .seq load: seqfile.c, at the loop's start */
+    unsigned sel = (*(uint16_t *)(view + G_SEL) & ~0x1f00u) | 0x100;
+    if (id < ID_CUT && !moved) {
+        int r = fw_grid_child(view, msg);            /* a stock button as it was pressed: stock's release */
+        if (!id && bit && same && !view[G_SHOWN] && (sel >> 4 & 0xf) < 4 && (sel & 0xf) < 4 && APP[0x8ca4] == SCREEN_GRID)
+            slu_seq_browser(view, sel);
+        return r;
+    }
     if (!same)
         return 0;                                    /* released as another button than pressed: nothing */
     if (id < ID_CUT)
         return fw_grid_child(view, msg);
-    unsigned sel = (*(uint16_t *)(view + G_SEL) & ~0x1f00u) | 0x100;
     if (((sel >> 4) & 0xf) > 3 || (sel & 0xf) > 4 || APP[0x8ca4] != SCREEN_GRID)
         return 0;                                    /* never a cell the stock getter maps to its dummy store */
     struct ref r = {REF_VT, (uint16_t)sel, 0};

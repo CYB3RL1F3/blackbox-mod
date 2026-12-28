@@ -422,9 +422,9 @@ static inline __attribute__((always_inline)) float chain_c(float x, float g, flo
  * channels interleaved, the soft clip's ends a compare-and-select (vcmpe + vselgt keep chain()'s tests: u > 1.5 -> 1.5,
  * then u < -1.5 -> -1.5; a NaN fails both and stays NaN, +-inf clamps). So the very same bits (test_filter.py,
  * test_loops.py digests). Every run() block (one or two channels, clean or driven, low- or high-pass) and the switch
- * block's X_OUT (no fade) run them. The switch block's X_IN / X_SELF stay the C loop (fused_x): a kernel plus a fade
- * pass of its own costs more than the C loop with the fade inline (test_loops.py: no switch block above the base's
- * instructions). Family v = 3 (x00d1: no clip, driven) is no longer picked.
+ * block's X_OUT (no fade) run them. 2.7: the switch block's X_IN and most of its X_SELF too, then fade_pass (run_x), in
+ * place of 2.6's C loop with the fade inline; family v = 3 (x00d1: no clip, driven) is X_IN's when both filters clip
+ * the input the same (shared). The very same bits (test_runx.py, test_loops.py, test_perf26.py digests).
  */
 #include "filt_kern.inc"
 typedef void (*fk_fn)(float *src_a, float *src_b, int n, void *k);
@@ -527,8 +527,8 @@ static inline __attribute__((always_inline)) float xfade(float y, float o, float
 }
 
 /* shared: X_OUT stores the clipped input back into a / b, X_IN starts from it (drv only). uk: X_OUT runs the kernel
-   (run_xo). The C loop below is 2.5's, every kind (run_x: X_IN / X_SELF; its X_OUT arm is left as it was so that run_x
-   compiles to the very same code as before the kernels: same instructions, same count) */
+   (run_xo). The C loop below is 2.5's, every kind: 2.6's run_x, now run_xs's for the X_SELF starts it runs (a clean
+   high-pass); its X_IN / X_OUT arms are left as they were, so that run_xs compiles to 2.6's loops (test_runx.py) */
 static inline __attribute__((always_inline)) void fused_x(float *a, float *b, float *oa, float *ob, float g, float r,
                                                            float pre, float *sa, float *sb, int drv, int hpf,
                                                            float limit, int kind, int shared, int z, int uk)
@@ -627,8 +627,95 @@ static __attribute__((noipa)) void run_xo(struct fstate *st, float **ch, float *
     run_xk(st, ch, o, hp, X_OUT, shared, 1);
 }
 
+/* The switch block's fade, after its kernel: d[i] = FMA(p[i] - o[i], w[i], o[i]) over n frames (0 < n <= XW_N), w the
+   weights of the block's last n frames: the fade's operations in their order (p the kernel's stored, rounded output).
+   d = o (self: the dry input, faded to what runs) or p (what runs, in place, faded from what ran in o). Four frames a
+   pass, then one at a time. A leaf without stack: r0-r3, r12 and s0-s11 only (test_runx.py). */
+#define FADE_PASS(D, P, O) /* D: the pointer stored through (P or O), loaded without writeback */                        \
+    __asm__ volatile("sub %[w], %[w], %[n], lsl #2\n\t"   /* the weights of the last n frames */                   \
+                     "subs %[n], %[n], #4\n\t"                                                                    \
+                     "blt 2f\n"                                                                                    \
+                     "1:\n\t"                                                                                     \
+                     "vldmia %[p]" P ", {s0-s3}\n\t"                                                               \
+                     "vldmia %[o]" O ", {s4-s7}\n\t"                                                               \
+                     "vldmia %[w]!, {s8-s11}\n\t"                                                                 \
+                     "vsub.f32 s0, s0, s4\n\t"                                                                    \
+                     "vsub.f32 s1, s1, s5\n\t"                                                                    \
+                     "vsub.f32 s2, s2, s6\n\t"                                                                    \
+                     "vsub.f32 s3, s3, s7\n\t"                                                                    \
+                     "vfma.f32 s4, s0, s8\n\t"                                                                    \
+                     "vfma.f32 s5, s1, s9\n\t"                                                                    \
+                     "vfma.f32 s6, s2, s10\n\t"                                                                   \
+                     "vfma.f32 s7, s3, s11\n\t"                                                                   \
+                     "vstmia %[" D "]!, {s4-s7}\n\t"                                                              \
+                     "subs %[n], %[n], #4\n\t"                                                                    \
+                     "bge 1b\n"                                                                                    \
+                     "2:\n\t"                                                                                     \
+                     "adds %[n], %[n], #4\n\t"                                                                    \
+                     "beq 4f\n"                                                                                    \
+                     "3:\n\t"                                                                                     \
+                     "vldmia %[p]" P ", {s0}\n\t"                                                                  \
+                     "vldmia %[o]" O ", {s4}\n\t"                                                                  \
+                     "vldmia %[w]!, {s8}\n\t"                                                                     \
+                     "vsub.f32 s0, s0, s4\n\t"                                                                    \
+                     "vfma.f32 s4, s0, s8\n\t"                                                                    \
+                     "vstmia %[" D "]!, {s4}\n\t"                                                                 \
+                     "subs %[n], %[n], #1\n\t"                                                                    \
+                     "bne 3b\n"                                                                                    \
+                     "4:\n"                                                                                        \
+                     : [p] "+r"(p), [o] "+r"(o), [w] "+r"(w), [n] "+r"(n)                                           \
+                     :                                                                                              \
+                     : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "memory", "cc")
+static __attribute__((noinline)) void fade_pass(float *p, float *o, int n, int self)
+{
+    const float *w = xw + XW_N;
+    if (self)
+        FADE_PASS("o", "!", "");
+    else
+        FADE_PASS("p", "", "!");
+}
+
+/* X_IN / X_SELF: what runs, the kernel then the fade. X_SELF (from off, never shared) takes in shared its first frame z:
+   the +0 lead-in before it is left as it is (filt_block); the kernel runs src -> the scratch from frame z (the input
+   clipped as drv, as 2.6's C loop), then a = fade(scratch, a). X_IN: the kernel in place (shared: no input clip, family
+   3; else clipped as drv), then a = fade(a, scratch). The states go straight from st into the kernel's block and back.
+   Its frame is no bigger than run_xo's (120 B against 128 B: the deepest path under filt_block stays run_xo + kernel);
+   only the fade's pointers, n, self and st live across the kernel call (test_runx.py). */
 static __attribute__((noipa)) void run_x(struct fstate *st, float **ch, float **o, int hp, int kind, int shared)
 {
+    int drv = st->drive > 0.001f, self = kind == X_SELF, z = self ? shared : 0, n = XW_N - z;
+    if (n <= 0)
+        return;
+    float g = st->g, r = st->r, limit = drv ? FMA(-3.0f, st->drive, 4.0f) : 0.0f, pre = FMA(3.0f, st->drive, 1.0f);
+    float h1 = 1.0f / FMA(g, g, FMA(R_BUTTERWORTH, g, 1.0f)), rg1 = R_BUTTERWORTH + g;
+    float h2 = 1.0f / FMA(g, g, FMA(r, g, 1.0f)), rg2 = r + g, inv = drv ? 1.0f / limit : 0.0f;
+    float *a = ch[0] + z, *b = ch[1] ? ch[1] + z : 0, *oa = o[0] + z, *ob = b ? o[1] + z : 0;
+    float *qa = self ? a : oa, *qb = self ? b : ob;
+    struct fk k = {{pre, 1.5f, -1.5f, 0.148148f, rg1, h1, g, rg2, h2, inv, limit, 1.0f},
+                   {st->s1[0][0], st->s2[0][0], st->s1[1][0], st->s2[1][0], 0, 0, 0, 0}, {self ? oa : a, self ? ob : b}};
+    if (b)
+        k.s[4] = st->s1[0][1], k.s[5] = st->s2[0][1], k.s[6] = st->s1[1][1], k.s[7] = st->s2[1][1];
+    fk_pick(self ? 1 : shared && drv ? 3 : 0, drv, hp, b != 0)(a, b, n, &k);
+    st->s1[0][0] = k.s[0], st->s2[0][0] = k.s[1], st->s1[1][0] = k.s[2], st->s2[1][0] = k.s[3];
+    if (qb)
+        st->s1[0][1] = k.s[4], st->s2[0][1] = k.s[5], st->s1[1][1] = k.s[6], st->s2[1][1] = k.s[7];
+    fade_pass(k.dst[0], qa, n, self);
+    if (qb)
+        fade_pass(k.dst[1], qb, n, self);
+}
+
+/* X_SELF's entry (from off; shared = z, the +0 lead-in). The kernel and fade (run_x) cost less in every start but a
+   clean high-pass's, whose C loop is as cheap a frame (its kernel 35 instructions a stereo frame + the fade's 7, against
+   the loop's 41): there, 2.6's C loop, the very code (run_xk: the same loops); an all-+0 block (z = XW_N) goes to run_x,
+   which returns at once. With filt_block's lead-in scan (four frames a step) no start costs more than 2.6's
+   (test_runx.py: every lead-in 0..128, every variant). The choice changes the cost only: both give the same bits. */
+#define XS_Z XW_N
+static __attribute__((noipa)) void run_xs(struct fstate *st, float **ch, float **o, int hp, int kind, int shared)
+{
+    if (st->drive > 0.001f || !hp || shared >= XS_Z) {
+        run_x(st, ch, o, hp, kind, shared);
+        return;
+    }
     run_xk(st, ch, o, hp, kind, shared, 0);
 }
 
@@ -798,16 +885,56 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
        zero in with zero states gives exactly +0 out and keeps every state exactly +0 (each product has a +0 factor and
        a finite, positive one); the fade of +0 into +0 is +0. So the frames from z on see the very states and fade
        weights they saw before, and the frames before z keep their +0: the same bits, without the work. Both switch
-       paths below use it (run_x's X_SELF starts at frame z; the general path skips z frames). */
+       paths below use it (run_xs's X_SELF starts at frame z; the general path skips z frames). */
     int z = 0;
     if (!was) {
         const uint32_t *u0 = (const uint32_t *)ch[0], *u1 = (const uint32_t *)ch[1];
-        if (u1)
-            while (z < n && !(u0[z] | u1[z]))
-                z++;
-        else
-            while (z < n && !u0[z])
-                z++;
+        if (u1) {
+            if (!(u0[0] | u1[0]))                  /* 2.7: four frames a step, each tested in turn: the same z, fewer */
+                                                   /* instructions (test_runx.py) */
+                for (z = 1;; z += 4) {
+                    if (z + 4 > n) {
+                        while (z < n && !(u0[z] | u1[z]))
+                            z++;
+                        break;
+                    }
+                    if (u0[z] | u1[z])
+                        break;
+                    if (u0[z + 1] | u1[z + 1]) {
+                        z += 1;
+                        break;
+                    }
+                    if (u0[z + 2] | u1[z + 2]) {
+                        z += 2;
+                        break;
+                    }
+                    if (u0[z + 3] | u1[z + 3]) {
+                        z += 3;
+                        break;
+                    }
+                }
+        } else if (!u0[0])
+            for (z = 1;; z += 4) {
+                if (z + 4 > n) {
+                    while (z < n && !u0[z])
+                        z++;
+                    break;
+                }
+                if (u0[z])
+                    break;
+                if (u0[z + 1]) {
+                    z += 1;
+                    break;
+                }
+                if (u0[z + 2]) {
+                    z += 2;
+                    break;
+                }
+                if (u0[z + 3]) {
+                    z += 3;
+                    break;
+                }
+            }
     }
     float *xf = mem && n <= XF_FRAMES ? (float *)(mem + XF_OFFSET) : 0;
     if (xf && mode && n == XW_N && ch[0] != ch[1]) {             /* 2.6: two passes (run_x); the rest as before */
@@ -825,8 +952,10 @@ void filt_block(uint8_t *obj, void *buf, const uint8_t *pad, uint8_t *mem)
             st->s1[0][c] = st->s1[1][c] = 0.0f;
             st->s2[0][c] = st->s2[1][c] = lp;
         }
-        run_x(st, ch, o, mode == 2, was ? X_IN : X_SELF, was ? shared : z);   /* what runs, faded from what ran (or the
-                                                                                   dry, from frame z) */
+        if (was)
+            run_x(st, ch, o, mode == 2, X_IN, shared);           /* what runs, faded from what ran */
+        else
+            run_xs(st, ch, o, mode == 2, X_SELF, z);             /* (or from off: from the dry, from frame z) */
         st->on = (uint32_t)mode;
         return;
     }

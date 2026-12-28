@@ -106,7 +106,17 @@ void smash_reset(struct smash_state *s, uint32_t magic)
     s->magic = magic;
 }
 
+/* Fast code (src/itcm.list): the body runs from ITCM as smash_block_fast. Bank 1 calls smash_block by a BL,
+   so this symbol stays in bank 2's flash (a veneer in the cave would cost bank-1 bytes) and passes the call
+   on with its arguments untouched: one tail call (test_itcm.py). Without bank 2 neither runs. */
+static void smash_block_fast(struct smash_state *s, float depth, float time, float push, float *l, float *r, int n)
+    __attribute__((noipa));
 void smash_block(struct smash_state *s, float depth, float time, float push, float *l, float *r, int n)
+{
+    smash_block_fast(s, depth, time, push, l, r, n);
+}
+
+static void smash_block_fast(struct smash_state *s, float depth, float time, float push, float *l, float *r, int n)
 {
     depth = depth < 0.0f ? 0.0f : depth > 1.0f ? 1.0f : depth;
     time = time < 0.0f ? 0.0f : time > 1.0f ? 1.0f : time;

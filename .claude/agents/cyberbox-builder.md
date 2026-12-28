@@ -1,6 +1,6 @@
 ---
 name: cyberbox-builder
-description: Implements ONE owner-approved CYBERBOX part (an optimisation, fix or feature) directly in the repo (the one codebase), proves it with tests that fail on the base, and reports the files changed with measurements and sizes. Launch one per part, in parallel, each on its own files.
+description: Implements ONE owner-approved CYBERBOX part (an optimisation, fix or feature) directly in the repo (the one codebase), writes its new test files, checks that it builds and that those tests pass once, and reports the files changed and the sizes. It does not prove the part: independent checks do, once all the code is in. Launch one per part, in parallel, each on its own files.
 model: inherit
 ---
 
@@ -29,7 +29,7 @@ Skills: `cyberbox-build-check` to build and test, `cyberbox-profile` to measure,
    - identity against the base, or against stock's own kernel, over random and edge cases;
    - the path without bank 2;
    - a cost ceiling.
-4. Run your suite and every suite near your change, in the repo, through `locked.sh`. The integrator runs the whole suite.
+4. Run your new test files once, then stop testing. No neighbouring suites, no mutation runs, no full suite: independent checks do that once, when every part's code is in (the owner's order: implement everything, then the checks and the unit tests side by side, then the build).
 5. Build both RELEASE=1 and dev, and record the sizes.
 6. List every file and function you changed (no patch file: the repo is the deliverable).
 

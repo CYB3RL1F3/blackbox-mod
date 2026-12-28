@@ -7,10 +7,15 @@
  * THE BUTTONS. The Record view (GUI + 0x3010, constructor FUN_080beaac, vtable 0x080f1558) has a header panel (view +
  * 0x34) with the grid button (+0xa28), the rec-mode button 1x / Multi (+0x82c, id 0xe6) and Load (+0x97c, id 0x5e).
  * On the view's first message with bank 2 live (rec_msg_b2; the screen gets 0x66 each time it opens, before it is
- * drawn), two stock buttons are built in the J3 block (j3.h J3_RECBTN): "Osc" (id 0x7e4) and "Wavetable" (id 0x7e5),
- * stock's constructor, label, font 5 and child add, as Load is. 1x / Multi becomes 64 px wide and Load 56 px (only their
- * rects: stock lays the header out once, in the constructor); Osc and Wavetable take the rest of the row, 1 px apart.
- * The ids: 0x7e0..0x7e3 are taken (pianofold.c, rename.c).
+ * drawn), three stock buttons are built: "WT" (Wavetable, id 0x7e5) and "OSC" (Oscillator, id 0x7e4) in the J3 block
+ * (j3.h J3_RECBTN), "CLIP" (2.8: a .clip file, id 0x7e8) in saveload.h's state (SL_BTN), all three with stock's
+ * constructor, label, font 5 and child add, as Load is. 1x / Multi becomes 64 px wide; after it come WT, OSC, CLIP and
+ * Load, 53 px each and Load what is left, 1 px apart (only their rects: stock lays the header out once, in the
+ * constructor). saveload.h's state is taken here at the latest; when it cannot be (a file command holds the heap), CLIP's
+ * place stays blank until the view's next message. Load reads LOAD, as its new neighbours: stock writes "Load" on it when
+ * the screen opens and when a recording ends, and nothing while one runs; only the letters of the text are turned
+ * (load_caps: back before stock's handler looks, so stock's compare sees its own text and asks for no redraw).
+ * The ids: 0x7e0..0x7e3 are taken (pianofold.c, rename.c), 0x7e6 and 0x7e7 too (fxsend.c).
  * Released (rec_notify_b2; a press is stock's, as Load's): as Load's release does, the grid button goes off and its overlay away; then, unless the
  * view is recording (+0xa24, Load's own test), the pad becomes Oscillator / Wavetable through the Mode list's own
  * message (app 0x6e {pad, 0x8b, list position}: chopmode.c chop_set -> chop_mode_b2, which gives back the pad's kept
@@ -19,8 +24,9 @@
  * through the Record view's own way there: the message its notify posts for a pad picked from its grid (0x080bf14c:
  * app 0x138 {pad} -> FUN_0809f9e2: set_screen(2), the pad selected (FUN_080978e4), then, the screen having been the
  * Record screen and the pad now playing without a file (pad_empty_b2 @0x0809fa0c), set_screen(6)). The app takes the
- * two in order, so the screen opens on an Oscillator / Wavetable pad. Every other message and notify goes to stock's
- * FUN_080bf174 / FUN_080beeb8 unchanged.
+ * two in order, so the screen opens on an Oscillator / Wavetable pad. CLIP, the same way, opens the browser on the
+ * .clip files (saveload_ui.c slu_clip_browser). Every other message and notify goes to stock's FUN_080bf174 /
+ * FUN_080beeb8 unchanged.
  *
  * EMPTY OSCILLATOR / WAVETABLE PADS (pad_empty_b2). Stock opens the Record screen for a pad whose file name is empty
  * (FUN_08046070 on cell + 0x18) in four places: @0x0809f320 (FUN_0809f2e8: Pad Record's note for a pad - empty: the
@@ -32,6 +38,7 @@
  */
 #include <stdint.h>
 #include "j3.h"
+#include "saveload.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*msg_fn)(uint8_t *view, const void *msg);
@@ -69,6 +76,8 @@ uint8_t *j3_block_b2(void);                        /* padshape.c */
 #define VT_RECT   0x20u
 #define ID_OSC    0x7e4u
 #define ID_WT     0x7e5u
+#define ID_CLIP   0x7e8u
+#define B_TEXT    0x65u         /* a button's text */
 #define BTN_BYTES 0xa0u
 #define MSG_PARAM 0x6e
 #define MSG_PICK  0x138         /* FUN_0809f9e2: a pad picked from the Record screen's grid -> its screen 6 */
@@ -97,55 +106,80 @@ static void set_rect(uint8_t *w, int32_t x, int32_t y, int32_t width, int32_t h)
     ((rect_fn)(*(uint32_t *const *)w)[VT_RECT / 4])(w, r);
 }
 
+#define BTN_W     53            /* WT, OSC, CLIP; 1x / Multi 64, Load to the end of the row */
+
+static void button(uint8_t *view, uint8_t *btn, const char *name, uint32_t id, int32_t x, int32_t w)
+{
+    const int32_t *m = (const int32_t *)(view + V_MODE + W_RECT);
+    fw_btn_new(btn);
+    fw_btn_label(btn, name);
+    *(uint32_t *)(btn + W_ID) = id;
+    fw_btn_font(btn, 5);
+    set_rect(btn, x, m[1], w, m[3]);
+    fw_child_add(view + V_PANEL, btn);
+}
+
+/* 1x / Multi, WT, OSC, (CLIP), Load. b: J3_RECBTN, Osc's button then Wavetable's */
 static void build(uint8_t *view, uint8_t *b)
 {
-    static const char *const names[2] = {"Osc", "Wavetable"};
     const int32_t *m = (const int32_t *)(view + V_MODE + W_RECT), *l = (const int32_t *)(view + V_LOAD + W_RECT);
-    int32_t x = m[0], y = m[1], h = m[3], end = l[0] + l[2];
-    set_rect(view + V_MODE, x, y, 64, h);
-    x += 65;
-    set_rect(view + V_LOAD, x, y, 56, h);
-    x += 57;
-    for (int k = 0; k < 2; k++) {
-        uint8_t *btn = b + k * BTN_BYTES;
-        int32_t w = k ? end - x : 44;
-#ifdef OSC_OFF
-        if (!k)
-            continue;           /* no Oscillator in this build: Wavetable alone, after Load */
+    int32_t x = m[0] + 65, y = m[1], h = m[3], end = l[0] + l[2], load = x + 3 * (BTN_W + 1);
+    set_rect(view + V_MODE, m[0], y, 64, h);
+    set_rect(view + V_LOAD, load, y, end - load, h);
+#ifndef OSC_OFF
+    button(view, b + BTN_BYTES, "WT", ID_WT, x, BTN_W);
+    button(view, b, "OSC", ID_OSC, x + BTN_W + 1, BTN_W);
+#else
+    button(view, b + BTN_BYTES, "WT", ID_WT, x, 2 * BTN_W + 1);   /* no Oscillator in this build */
 #endif
-        fw_btn_new(btn);
-        fw_btn_label(btn, names[k]);
-        *(uint32_t *)(btn + W_ID) = k ? ID_WT : ID_OSC;
-        fw_btn_font(btn, 5);
-        set_rect(btn, x, y, w, h);
-        fw_child_add(view + V_PANEL, btn);
-        x += w + 1;
-    }
+}
+
+/* Load's text, stock's "Load" (0) or "LOAD" (0x20 off its last three letters); the blank of a recording stays */
+static void load_caps(uint8_t *view, unsigned off)
+{
+    uint8_t *t = view + V_LOAD + B_TEXT;
+    if (t[0] == 'L')
+        for (int i = 1; i < 4; i++)
+            t[i] = (uint8_t)((t[i] | 0x20u) - off);
 }
 
 int rec_msg_b2(uint8_t *view, const void *msg)
 {
     uint8_t *j3 = j3_block_b2();
-    if (j3 && !*(uint32_t *)(j3 + J3_RECBTN + BTN_BYTES))   /* Wavetable's vtable word: 0 until built (zeroed at boot) */
+    if (!j3)
+        return fw_rec_msg(view, msg);
+    if (!*(uint32_t *)(j3 + J3_RECBTN + BTN_BYTES))   /* Wavetable's vtable word: 0 until built (zeroed at boot) */
         build(view, j3 + J3_RECBTN);
-    return fw_rec_msg(view, msg);
+    uint8_t *st = sl_state(1);
+    if (st && !*(uint32_t *)(st + SL_BTN))            /* CLIP's, the same */
+        button(view, st + SL_BTN, "CLIP", ID_CLIP, *(const int32_t *)(view + V_LOAD + W_RECT) - (BTN_W + 1), BTN_W);
+    if (!((const struct msg *)msg)->id)
+        return fw_rec_msg(view, msg);                 /* the empty message: stock looks at no text */
+    load_caps(view, 0);
+    int r = fw_rec_msg(view, msg);
+    load_caps(view, 0x20u);
+    return r;
 }
 
 int rec_notify_b2(uint8_t *view, const void *msg)
 {
     const struct msg *n = msg;
-    if (n->id != 2 || (n->a != ID_OSC && n->a != ID_WT))
+    if (n->id != 2 || (n->a != ID_OSC && n->a != ID_WT && n->a != ID_CLIP))
         return fw_rec_notify(view, msg);             /* their press too: stock's answer to it, as for Load's */
     fw_btn_on(view + V_GRID, 0);
     fw_show(view + V_OVERLAY, 1);
     if (view[V_REC])
         return 0;
+    uint16_t pad = *(const uint16_t *)(view + V_PAD);
+    if (n->a == ID_CLIP) {
+        slu_clip_browser(view, pad);
+        return 0;
+    }
 #ifdef OSC_OFF
     int pos = POS_WT;
 #else
     int pos = n->a == ID_OSC ? POS_OSC : POS_WT;
 #endif
-    uint16_t pad = *(const uint16_t *)(view + V_PAD);
     struct msg m = {MSG_PARAM, 0, MSG_TAG, pad, 0, P_MODE, pos, 0};
     fw_post(view, &m);
     struct msg t = {MSG_PICK, 0, MSG_TAG, pad, 0, 0, 0, 0};

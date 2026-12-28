@@ -25,6 +25,10 @@ BANK2_SRCS="$BANK2_SRCS euclid_draw"   # the EUCLID editor's rings and panel (GU
 BANK2_SRCS="$BANK2_SRCS ratchet_play"   # the ratchets' hits (audio: seqfix.c seq_play -> rt_play_b2, bank 2 live only)
 BANK2_SRCS="$BANK2_SRCS liverec_eng liverec_xml liverec_ui"   # LIVE REC (src/liverec.h): reached only from bank 2 (seqsrc.c, seqpage.c, wavetable_b2.c)
 BANK2_SRCS="$BANK2_SRCS insedit"   # a pad's insert / LFO 2-3 / Stretch edit reaches the engine at once (GUI: insert_thunk.S ins_post, rn_hook)
+BANK2_SRCS="$BANK2_SRCS itcm"   # fast code: copies the functions src/itcm.list names into ITCM once the pairing scan has passed (cpu.c b2_paired)
+BANK2_SRCS="$BANK2_SRCS gridorder"   # 2.8: which corner of the 4 x 4 grids number 1 sits in (GUI, once a frame from wt_poll_b2)
+BANK2_SRCS="$BANK2_SRCS saveload saveload_ui fragxml clipfile seqfile"   # 2.8: .clip and .seq files (saveload.h)
+BANK2_SRCS="$BANK2_SRCS ccabs"   # 2.7: a CC slot moves the knob (GUI frame through monitor.c; the MIDI object's lookup swapped in a RAM vtable)
 
 # The objects that go where stock's dead preset writer was (src/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
 # fails if one outgrows its region). Plain bank-1 code: anything may go here, hooks included. rotate, modes_thunk,
@@ -34,9 +38,10 @@ DEAD1_SRCS="envmod seqmode rotate modes_thunk pads_thunk"
 DEAD2_SRCS="meter seqlayer_thunk seqmode_thunk"
 
 # One id for both banks in a build, so bank 1 can tell a matching bank 2 from a stale one. It is a hash of the
-# bank 2 sources and the flags, NOT a timestamp: identical code has to give an identical id, or reflashing an
-# older image would need bank 2 reprogrammed even though the payload up there is already right.
-B2_ID=$(for b in $BANK2_SRCS; do cat "src/$b.c"; done | cat - src/munchi_dsp.cpp src/b2head.c | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
+# bank 2 sources and the per-file flags (src/cflags.list), NOT a timestamp: identical code has to give an
+# identical id, or reflashing an older image would need bank 2 reprogrammed even though the payload up there is
+# already right.
+B2_ID=$(for b in $BANK2_SRCS; do cat "src/$b.c"; done | cat - src/munchi_dsp.cpp src/b2head.c src/itcm.list src/cflags.list src/savexml.inc | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
 
 CFLAGS="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror -DB2_ID=$B2_ID -DB2LOAD_WRITE=${B2LOAD_WRITE:-1}"
 
@@ -80,11 +85,15 @@ arm-none-eabi-g++ $MUNCHI_FLAG -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fp
   -Wno-class-memaccess -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter -isystem src/munchi/sys -c -o out/munchi_dsp.o src/munchi_dsp.cpp
 arm-none-eabi-objcopy --localize-symbol=memset out/munchi_dsp.o   # its own memset, not bank 1's (munchi_dsp.cpp)
 
+# Fast code (src/itcm.c): the bank-2 functions src/itcm.list names ("object function" lines) are linked for ITCM. Their
+# objects are compiled with one section per function, so the link can take them one by one.
+ITCM_LIST=$(cat src/itcm.list 2>/dev/null | grep -v '^#' | awk 'NF == 2')   # none: an empty list
+ITCM_OBJS=" $(echo "$ITCM_LIST" | awk 'NF == 2 {print $1}' | sort -u | tr '\n' ' ')"
 OBJS=""
 for f in src/*.c; do
   b=$(basename "$f" .c)
-  OPT=""; [ "$b" = wt_dsp ] && OPT=-O2   # the Wavetable render: -O2 for the whole file, not just its pragma's (test_wtrender.py)
-  [ "$b" = pitch_dsp ] && OPT=-ffp-contract=off   # stock's operations exactly, nothing fused but its own (test_pitchpair.py)
+  OPT=$(awk -v b="$b" '$1 == b { $1 = ""; print }' src/cflags.list)   # this file's own flags
+  case "$ITCM_OBJS" in *" $b "*) OPT="$OPT -ffunction-sections";; esac   # fast code (src/itcm.list)
   arm-none-eabi-gcc $CFLAGS $OPT -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
@@ -106,6 +115,23 @@ for b in $DEAD2_SRCS; do D2_PAT="$D2_PAT out/obj/$b.o(.text .text.* .rodata .rod
 # (through their addresses in literal pools), 16 bytes out of the cave, whose *(.rodata) no longer takes them
 D2_PAT="$D2_PAT out/obj/live.o(.rodata)"
 sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D2_PAT|" src/cave.ld.in > out/cave.ld
+# Fast code: the ITCM region and the .itcm output section go into the generated script only, so src/cave.ld.in - which
+# test_imagesize.py and test_bank2.py link their size probes with - stays as it is. .itcm comes before .bank2 (the first
+# statement that matches an input section takes it), is linked for ITCM 0x00000400.. and stored (AT>) in bank 2 right
+# after the header, so the header's length and sum, the ECC scan and BANK2's link limit all cover it. Both ends
+# 16-aligned: itcm_load copies 16 bytes a step. An empty list gives an empty section, and itcm_load copies nothing.
+ITCM_PAT=$(echo "$ITCM_LIST" | awk 'NF == 2 {printf " out/obj/%s.o(.text.%s)", $1, $2}')
+python3 - "$ITCM_PAT" <<'ITCMPY'
+import sys
+s = open("out/cave.ld").read()
+r = "  DEAD2 (rx) : ORIGIN = 0x08096754, LENGTH = 0x380\n"
+b = "  .bank2  : {"
+assert s.count(r) == 1 and s.count(b) == 1, "cave.ld layout changed: fast code not placed"
+s = s.replace(r, r + "  ITCM  (rx) : ORIGIN = 0x00000400, LENGTH = 0xFC00\n")
+s = s.replace(b, "  .itcm   : ALIGN(16) {" + sys.argv[1] + " . = ALIGN(16); } > ITCM AT> BANK2\n"
+              "  __itcm_vma = ADDR(.itcm);\n  __itcm_end = ADDR(.itcm) + SIZEOF(.itcm);\n  __itcm_lma = LOADADDR(.itcm);\n" + b)
+open("out/cave.ld", "w").write(s)
+ITCMPY
 
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostdlib \
   -T out/cave.ld -Wl,-e,0 -Wl,-Map=out/cave.map -o out/cave.elf $OBJS out/munchi.o
@@ -113,7 +139,7 @@ arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostd
 arm-none-eabi-objcopy -O binary -j .cave out/cave.elf out/cave.bin
 arm-none-eabi-objcopy -O binary -j .dead1 out/cave.elf out/dead1.bin      # patches/cave.py writes these two over
 arm-none-eabi-objcopy -O binary -j .dead2 out/cave.elf out/dead2.bin      # stock's dead preset writer
-arm-none-eabi-objcopy -O binary -j .b2head -j .bank2 out/cave.elf out/bank2.raw
+arm-none-eabi-objcopy -O binary -j .b2head -j .itcm -j .bank2 out/cave.elf out/bank2.raw   # .itcm at its bank-2 address
 
 # Finish bank 2's header: length and a sum over everything after it, so bank 1 can tell intact from half-written.
 # Padded to a whole 32-byte flash word, which is the unit the programming sequence writes.
@@ -164,4 +190,4 @@ fi
 
 # The card file the loader (src/b2load.c) looks for beside BLACKBOX.bin: the bank 2 payload under its card name.
 cp out/bank2.bin out/BBEXTRA.BIN
-arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|dead|data|bss'
+arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|itcm|dead|data|bss'

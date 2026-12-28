@@ -240,6 +240,7 @@ PAIR = (e.sym["roll_line"] & ~1) + 8
 def frame():
     assert s.audio_block(), s.b.crashes
     assert s.disk_step()
+    uc.mem_write(roll + 0xA938, b"\1")   # stock's redraw request: G4 (redraw-on-change) skips idle passes (owner-approved 26 Dec)
     C["on"], C["n"], C["poll"] = True, 0, None
     assert s.gui_frame()
     C["on"] = False

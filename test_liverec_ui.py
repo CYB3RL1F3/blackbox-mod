@@ -1,4 +1,4 @@
-"""LIVE REC's screens (src/liverec_ui.c, src/seqpage.c, src/ccvis.c; liverec.h): the Source row "LREC", the Take row,
+"""LIVE REC's screens (src/liverec_ui.c, src/seqpage.c, src/ccvis.c; liverec.h): the Source row "LIVE REC", the Take row,
 the pad view's slot boxes, the played value on the knob.
 
 Real firmware runs (fwrig.Sim: boot, the GUI / disk / audio tasks; test_seqpage.py's Unit: pad (0,0) a Sample pad with
@@ -10,21 +10,30 @@ state can be shown. Checked:
   - ids: the Take rows' three registry ids (seqpage.c P_TAKE_IDS) are free: no stock registration
     (research/stock_param_ids.txt), none of ours (the registration hooks run as test_param_ids.py runs them), no other
     0x1xx literal in src/, not the Gate's 0x1c2..0x1c6, and their registry entries are empty after boot;
-  - bank 2 live, the MOD page of pad (0,0) Res: list 0x53 holds 18 names, the 17 it held (bank 1's) then "LREC", 18 rows
-    selectable; the FX 1-4 sends' pages (targets 0xd9 / 0xda / 0x14e / 0x14f) the same; a sequence's MOD page 17;
-  - the pick of row 17 on slot 2 (our list, the SEQ slot shows it): lr_pick(0x100 + pad, Res, 2), the slot's code is its
-    answer, Amount 1000, the project marked changed, the page rebuilt with Source "LREC" (index 17) and the Take row;
+  - bank 2 live, the MOD page of pad (0,0) Res: list 0x53 holds 18 names, bank 1's 17 with "LIVE REC" at row 7 (LR_ROW,
+    after MOD SEQ; 2.7), 18 rows selectable; the FX 1-4 sends' pages (targets 0xd9 / 0xda / 0x14e / 0x14f) the same; a
+    sequence's MOD page 17;
+  - the pick of row 7 on slot 2 (our list, the SEQ slot shows it; 2.7): the slot's code LR_CODE_PEND0 (its Amount was
+    0: now 1000, as 2.6's pick), its lane reserved (LR_SOFT, none in use), no lr_pick; at the next REC press (playing,
+    + 0x143 rising; then REC again, the hand still: no take) the reserved lane bound and the slot given its code, Amount
+    1000, the project marked changed, the page rebuilt with Source "LIVE REC" (row 7) and the Take row;
     the Take row's names: "Take:", the state, "Clear", for each of the six states (and the row rebuilt when it changes);
     LREC picked again keeps the slot (no second lr_pick); "Clear" calls lr_clear(code) and shows the state again; another
-    Source (LFO2) through stock: code 5, the Take row gone; on stock's own list (no SEQ / LREC slot) a pick of row 17 is
-    caught all the same;
+    Source (LFO2) through stock: code 5, the Take row gone; on stock's own list (no SEQ / LREC slot) a pick of row 7 is
+    caught all the same (LR_CODE_PEND0, its lane bound at the next REC press); slot 2 then to LFO2: its Amount back to 0
+    (the LIVE REC pick set it from 0, no take since);
   - R5: stock's index -> code table (bank 1, 17 entries, literal 0x0809a69c) is never read at index 17 (a read watch on
     its 18th entry, and stock's indexing at 0x0809a606 never runs with an index above 16), the whole run;
   - the pad view (screen 0x18): an LREC slot's box with its take armed: the box's four edges red (palette 6), its inside
     stock's; recording: the box red; every other pixel stock's; the clipped draw (a knob redraw) draws the mark too; back
-    to EMPTY: the box's vtable stock's again, the frame byte for byte the frame with no mark;
-  - the played value: lane playing at 0.25 on Res (setting 50.0 %, Amount 100 %): "75.0%" in cyan (palette 5); the
-    same lane another pad's (a pasted copy's code): stock's "50.0%"; not playing: stock's "50.0%" in white;
+    to EMPTY: the box's vtable stock's again, the frame byte for byte the frame with no mark. The partial passes these two
+    compare are drawn with ccvis.c's grey needles off (Res has MOD SEQ and LFO 2: its grey needle moves from frame to
+    frame, test_knobvis.py holds it), and the same passes with them on may differ by grey pixels (22) in Res's knob only;
+  - the played value (2.7: on a big knob a LIVE REC take is the grey needle's, from the engine's own sum: see
+    test_knobvis.py): lane playing at 0.25 on Res (setting 50.0 %, Amount 100 %) with no take the engine plays: the
+    label stays the setting's "50.0%" in white, no cyan "75.0%", and the grey needle's sums (ccvis.c's, stock's
+    FUN_0806fb30) never read the lane; the same lane another pad's (a pasted copy's code): stock's "50.0%"; not
+    playing: stock's "50.0%" in white;
   - the Source rows' own count (stock's list widget keeps the registry's count from when it built the row): the MOD page
     opened as INFO opens it (set_screen only), first visit, a sequence's page after a pad's, a pad's after a sequence's;
   - pixels with no LREC slot: Pads, Main, LFO, Conf, MOD page, Mixer, sequence and FX knob screens, both passes, equal to
@@ -59,13 +68,16 @@ def check(label, cond, detail=""):
 W, H = 320, 240
 DMA2D, RAM = 0x52001000, 0x74000000
 SURF, DC, BUF, FAKE = RAM, RAM + 0x100, RAM + 0x1000, RAM + 0x30000
-LR_ROW, R_SRC, RES = 17, 0x53, 0x11
+LR_ROW, R_SRC, RES = 7, 0x53, 0x11                  # LIVE REC's row: after MOD SEQ (2.7)
+N_B1 = 17                                            # stock's index -> code table (bank 1): 17 entries
 CODES_LIT, CODES_IDX = 0x0809A69C, 0x0809A606
 VT_BOX, PV_BOX0, PV_BOX_G, PV_BOX_K, PV_BIG0 = 0x080EFDC8, 0xD09C, 0xDC, 0x38, 0xA5E8 + 0x40
 STATES = ["Empty", "Armed", "Rec", "1 loop", "2 loops", "No lane"]
 _m = re.search(r"#define P_TAKE_IDS ([^\n]*)", open("src/seqpage.c").read())
 TAKE_IDS = [int(x, 16) for x in _m.group(1).replace("u", "").split(",")] if _m else []
 LR_CODE = lambda lane, gen: 0x2000 | (gen & 0x7F) << 6 | (lane & 0x3F)   # noqa: E731
+LR_PEND = LR_CODE(0x3F, 1)                           # liverec.h LR_CODE_PEND: picked, its lane bound at the REC press
+LR_PEND0 = LR_CODE(0x3F, 2)                          # ... LR_CODE_PEND0: the same, its Amount set from 0 by the pick
 
 
 def j3_lrec():
@@ -254,9 +266,9 @@ codes_tab = e.r32(CODES_LIT) & 0xFFFFFFFF
 bank1_names = names_of(u, R_SRC)
 watch = {"reads": [], "idx": []}
 uc.hook_add(UC_HOOK_MEM_READ, lambda uc_, acc, a, sz, v, _: watch["reads"].append((hex(a), hex(uc_.reg_read(UC_ARM_REG_PC)))),
-            begin=codes_tab + 2 * LR_ROW, end=codes_tab + 2 * LR_ROW + 1)
+            begin=codes_tab + 2 * N_B1, end=codes_tab + 2 * N_B1 + 1)
 uc.hook_add(UC_HOOK_CODE, lambda uc_, a, sz, _: watch["idx"].append(uc_.reg_read(UC_ARM_REG_R2)), begin=CODES_IDX, end=CODES_IDX)
-check("bank 1's list 0x53 after boot: 17 names, none 'LREC'", len(bank1_names) == 17 and "LREC" not in bank1_names, bank1_names)
+check("bank 1's list 0x53 after boot: 17 names, none 'LIVE REC'", len(bank1_names) == 17 and "LIVE REC" not in bank1_names, bank1_names)
 
 
 # the Source rows' own count: stock's list widget copies the registry's count when it builds a row (0x080b10ea ->
@@ -292,13 +304,37 @@ check(f"pad (0,0) Res (a SEQ slot there: our list): 18 {w4}", len(w4) == 3 and s
 
 u.open()
 names18 = names_of(u, R_SRC)
-check("MOD page of pad (0,0) Res: list 0x53 holds 18 names, bank 1's 17 then 'LREC' (count 18: row 17 selectable)",
-      names18 == bank1_names + ["LREC"] and u.reg(R_SRC)[3] == 18, names18)
+check("MOD page of pad (0,0) Res: list 0x53 holds 18 names, bank 1's 17 with 'LIVE REC' at row 7 (count 18: row 17 "
+      "selectable)", names18 == bank1_names[:LR_ROW] + ["LIVE REC"] + bank1_names[LR_ROW:] and u.reg(R_SRC)[3] == 18, names18)
 rows0 = u.rows()
 check("the page as before: slot 0 SEQ (Seq row), slot 1 LFO2, slot 2 none", ids(rows0) == [0x53, P_MODSEQ, 0x52, 0x53, 0x52, 0x53, 0x52],
       rows0)
 u.uc.mem_write(APP + 0x8CC4, b"\0")
-u.turn(5, LR_ROW)                                    # slot 2's Source row -> 17
+u.turn(5, LR_ROW)                                    # slot 2's Source row -> LIVE REC
+picked = u.slot(2) or (0, 0)
+soft0 = (e.r32(u.lrstate() + 24 + 16) & 0xFFFFFFFF, e.r32(u.lrstate() + 4) & 0xFFFFFFFF) if u.real else (1, 0)
+check("row 7 picked on slot 2 (2.7): the slot's code LR_CODE_PEND0, Amount 1000 (it was 0, as 2.6's pick), its lane "
+      "reserved (lre.soft), none in use, no lr_pick", picked == (1000, LR_PEND0) and not u.calls["pick"] and
+      soft0[0] != 0 and soft0[1] == 0, (picked, u.calls["pick"], soft0))
+changed0, rows_p = e.r8(APP + 0x8CC4), u.rows()
+check("... at once, before any REC press: the project marked changed (stock's set message ran: app + 0x8cc4), the page "
+      "rebuilt: slot 2's Source shows LIVE REC (row 7), then its Take row, then its Amount",
+      changed0 == 1 and rows_p[5:] == [(0x53, LR_ROW), (TAKE_IDS[2], 0), (0x52, None)], (changed0, rows_p))
+ENG = e.r32(0x2400A9C0 + 0x9A74) & 0xFFFFFFFF        # the engine (lr_tick's)
+
+
+def arm():
+    """REC pressed while playing (+0x143 rising, as stock's REC press), then REC again (the hand still: no take)"""
+    uc.mem_write(ENG + 0x38, b"\1")
+    uc.mem_write(ENG + 0x143, b"\0")
+    u.steps(2)
+    uc.mem_write(ENG + 0x143, b"\1")
+    u.steps(2)
+    uc.mem_write(ENG + 0x143, b"\0")
+    u.steps(2)
+
+
+arm()                                                # 2.7: the REC press binds the reserved lane, the frame its code
 code = u.slot(2) or (0, 0)
 rows1 = u.rows()
 if u.real:
@@ -306,10 +342,10 @@ if u.real:
         (u.s.call(e.sym["lr_lane_of"], code[1])[1] & 0xFFFFFFFF) != 0
 else:
     lane_ok = code[1] == LR_CODE(3, 5)
-check("row 17 picked on slot 2: lr_pick(0x100 + pad 0, Res, slot 2) once, the slot's code is its answer (an LREC code), "
-      "Amount 1000", u.calls["pick"] == [(0x100, RES, 2)] and lane_ok and code[0] == 1000, (u.calls["pick"], code))
+check("row 7 picked on slot 2, then REC pressed: the reserved lane bound, the slot given its code (an LREC code naming "
+      "a lane), Amount 1000, no lr_pick", u.calls["pick"] == [] and lane_ok and code[0] == 1000, (u.calls["pick"], code))
 check("... the project marked changed (stock's set message ran: app + 0x8cc4)", e.r8(APP + 0x8CC4) == 1)
-check("... the page rebuilt: slot 2's Source shows LREC (index 17), then its Take row, then its Amount",
+check("... the page rebuilt: slot 2's Source shows LIVE REC (row 7), then its Take row, then its Amount",
       rows1[5:] == [(0x53, LR_ROW), (TAKE_IDS[2], 0), (0x52, None)], rows1)
 for st, txt in enumerate(STATES):
     u.box["state"] = st
@@ -321,8 +357,8 @@ for st, txt in enumerate(STATES):
 u.box["state"] = 3
 u.steps(2)
 u.turn(5, LR_ROW)
-check("LREC picked again on the LREC slot: kept (no second lr_pick, same code, same Amount)",
-      len(u.calls["pick"]) == 1 and u.slot(2) == code, (u.calls["pick"], u.slot(2)))
+check("LREC picked again on the LREC slot: kept (no lr_pick, same code, same Amount)",
+      len(u.calls["pick"]) == 0 and u.slot(2) == code, (u.calls["pick"], u.slot(2)))
 u.turn(6, 1)
 check("'Clear' on the Take row: lr_clear(the slot's code) once, the row back to the state (value 0), the slot kept",
       u.calls["clear"] == [code[1]] and u.rows()[6] == (TAKE_IDS[2], 0) and u.slot(2) == code, (u.calls["clear"], u.rows()))
@@ -339,6 +375,19 @@ bx, by, bw, bh = struct.unpack("<4i", bytes(uc.mem_read(box + 4, 16)))
 if not u.real:
     uc.mem_write(u.lrstate() + 4, struct.pack("<I", 1 << 3))   # lr_state.used: lane 3 (the stub engine keeps none)
 plain = u.passes()
+CCV_GREY = (u.s.call(e.sym["j3_block_b2"])[1] & 0xFFFFFFFF) + 0x20 + 16   # ccvis.c's state (J3_CCVIS): which knobs are grey
+
+
+def ungrey():
+    """the partial pass with ccvis.c's grey needles off"""
+    k = bytes(uc.mem_read(CCV_GREY, 1))
+    uc.mem_write(CCV_GREY, b"\0")
+    fb = u.draw(0, 1)
+    uc.mem_write(CCV_GREY, k)
+    return fb
+
+
+plain0 = ungrey()
 vt_plain = e.r32(box) & 0xFFFFFFFF
 
 
@@ -353,6 +402,19 @@ def box_px(fb):
 
 def diff_px(a, b):
     return {i for i in range(W * H) if a[i] != b[i]}
+
+
+kr = v + PV_BIG0 + g_res * 0x3D0                      # Res's knob: where its grey needle may be
+kx, ky, kw, kh = struct.unpack("<4i", bytes(uc.mem_read(kr + 4, 16)))
+kcx, kcy = kx + kw // 2, ky + kh // 2 + (0 if e.r8(kr + 0x3C9) else 4)   # its needle's centre (FUN_080a9900)
+in_knob = {at(kcx + x, kcy + y) for y in range(-16, 17) for x in range(-16, 17) if x * x + y * y <= 16 * 16}   # its disc
+
+
+def same_partial(fb, fb0):
+    """a partial pass is the unmarked one: byte for byte with the grey needles off (fb0); as drawn (fb), it differs from
+    that by grey pixels in Res's knob only: on its needle's disc (16 px round its centre), never in a slot's box"""
+    d_ = diff_px(fb, fb0)
+    return fb0 == plain0 and d_ <= in_knob and all(fb[i] == 22 for i in d_)
 
 
 inside = {at(bx + x, by + y) for y in range(bh) for x in range(bw)}
@@ -374,10 +436,10 @@ check("armed: the box's vtable ours, its four edges red (6), its inside cyan, no
       (len(d), len(edges), sorted(set(armed[0][i] for i in d))))
 u.box["state"] = 2
 u.steps(2)
-rec = u.passes()
+rec, rec0 = u.passes(), ungrey()
 d = diff_px(plain[0], rec[0])
-check("recording: the box red, nothing else", d == inside and all(rec[0][i] == 6 for i in inside) and rec[1] == plain[1],
-      (len(d), len(inside)))
+check("recording: the box red, nothing else", d == inside and all(rec[0][i] == 6 for i in inside) and
+      same_partial(rec[1], rec0), (len(d), len(inside), len(diff_px(rec0, plain0))))
 uc.mem_write(BUF, bytes(W * H))
 uc.mem_write(DC, struct.pack("<BBHII", 1, 0, 0, SURF, 0))
 uc.mem_write(SCRATCH + 0x980, struct.pack("<4i", bx - 20, by - 5, 60, 30))
@@ -387,9 +449,10 @@ check("recording, the box's clipped draw (a redraw of the knob's area): red too"
       sorted(set(clip[i] for i in inside)))
 u.box["state"] = 3
 u.steps(2)
-back = u.passes()
+back, back0 = u.passes(), ungrey()
 check("the take committed (1 loop): the box's vtable stock's again, both passes byte for byte the unmarked frame",
-      e.r32(box) & 0xFFFFFFFF == VT_BOX and back == plain, hex(e.r32(box) & 0xFFFFFFFF))
+      e.r32(box) & 0xFFFFFFFF == VT_BOX and back[0] == plain[0] and same_partial(back[1], back0),
+      (hex(e.r32(box) & 0xFFFFFFFF), len(diff_px(back0, plain0))))
 
 # the played value (ccvis.c). With the real engine, ccvis.c reads the lane straight from the pool (no call: liverec.h's
 # layout, lr_lane_of's lookup written out), so the lane is slot 2's real one, put in the playing state here; with the
@@ -404,10 +467,20 @@ if u.real:
 else:
     uc.mem_write(FAKE, struct.pack("<IfBBBBHHBBBB", 0x4C520003, 0.25, 5, 2, 2, 0, 0x100, RES, 1, 1, 0, 1))   # ui PLAYING
     u.box["lane"] = FAKE
+(cv_lo, cv_hi), = text_ranges(["ccvis"])
+GSUMS = []                                           # ccvis.c's grey sums: the objects it hands stock's FUN_0806fb30
+hgs = uc.hook_add(UC_HOOK_CODE, lambda uc_, a, sz, _: cv_lo <= (uc_.reg_read(UC_ARM_REG_LR) & ~1) < cv_hi and
+                  GSUMS.append(bytes(uc_.mem_read(uc_.reg_read(UC_ARM_REG_R0), 0x28))), begin=0x0806FBC6, end=0x0806FBC6)
 u.steps(3)
+uc.hook_del(hgs)
 labs = u.labels_drawn(1, 0)
-check("played value: the lane plays 0.25 on Res (setting 50.0 %, Amount 100 %): its label '75.0%' in cyan (5)",
-      ("75.0%", 5) in labs, [x for x in labs if "%" in x[0]][:8])
+gsrc = [[struct.unpack("<I", g[8 * j:8 * j + 4])[0] for j in g[0x20:0x24][:min(struct.unpack("<I", g[0x24:0x28])[0], 4)]]
+        for g in GSUMS]
+check(f"played value (2.7, LIVE REC on the grey needle): the lane plays 0.25 on Res (setting 50.0 %, Amount 100 %), no "
+      f"take the engine plays: the label stays the setting's '50.0%' in white (3), no cyan '75.0%'; the grey needle sums "
+      f"the engine's object ({len(GSUMS)} sums in 3 frames), none of them reads the lane",
+      ("50.0%", 3) in labs and ("75.0%", 5) not in labs and len(GSUMS) >= 3 and not any(FAKE in g for g in gsrc),
+      ([x for x in labs if "%" in x[0]][:8], len(GSUMS), [[hex(a) for a in g] for g in gsrc[:3]]))
 uc.mem_write(FAKE + 12, struct.pack("<H", 0x105))   # the same lane, another pad's (a pasted pad's copy of its code)
 u.steps(3)
 labs = u.labels_drawn(1, 0)
@@ -432,23 +505,28 @@ uc.mem_write(u.lrstate() + 4, struct.pack("<I", 0)) if not u.real else None
 # FX sends and a sequence's page; a pick on stock's own list
 for tgt in (0xD9, 0xDA, 0x14E, 0x14F):
     u.open_on(0, tgt)
-    check(f"the FX send page (pad (0,0), target {tgt:#x}): list 0x53 counts 18 ('LREC' at 17)",
-          u.reg(R_SRC)[3] == 18 and names_of(u, R_SRC)[LR_ROW] == "LREC", u.reg(R_SRC)[3])
+    check(f"the FX send page (pad (0,0), target {tgt:#x}): list 0x53 counts 18 ('LIVE REC' at 7)",
+          u.reg(R_SRC)[3] == 18 and names_of(u, R_SRC)[LR_ROW] == "LIVE REC", u.reg(R_SRC)[3])
 u.open_on(0, 0xD9)
 n0 = len(u.calls["pick"])
 u.turn(0, LR_ROW)
 sends = [m for m in u.mods() if m[2] == 0xD9]
-check("on the send page's stock list (no SEQ / LREC slot there) row 17 is caught: lr_pick(0x100, 0xd9, 0), the slot's code an "
-      "LREC code, Amount 1000, the page now ours (LREC, Take, Amount)",
-      len(u.calls["pick"]) == n0 + 1 and u.calls["pick"][-1] == (0x100, 0xD9, 0) and len(sends) == 1 and
-      (sends[0][1] & 0xE000) == 0x2000 and sends[0][0] == 1000 and ids(u.rows())[:3] == [0x53, TAKE_IDS[0], 0x52],
-      (u.calls["pick"][-1:], sends, u.rows()))
+check("the send page's pick of row 7 (2.7): LR_CODE_PEND0 (Amount 0 -> 1000), no lr_pick", len(u.calls["pick"]) == n0
+      and len(sends) == 1 and sends[0][1] == LR_PEND0 and sends[0][0] == 1000, (u.calls["pick"][n0:], sends))
+arm()
+sends = [m for m in u.mods() if m[2] == 0xD9]
+check("on the send page's stock list (no SEQ / LREC slot there) row 7 is caught, then REC pressed: its reserved lane "
+      "bound, the slot's code that lane's (an LREC code), Amount 1000, the page now ours (LREC, Take, Amount)",
+      len(u.calls["pick"]) == n0 and len(sends) == 1 and (sends[0][1] & 0xE000) == 0x2000 and
+      (sends[0][1] & 0x3F) < 16 and sends[0][0] == 1000 and ids(u.rows())[:3] == [0x53, TAKE_IDS[0], 0x52],
+      (u.calls["pick"][n0:], sends, u.rows()))
 u.open_on(0x100, 0x86)
 check("a sequence's MOD page (ref 0x100, Step Count): list 0x53 counts 17 (LREC not offered where it cannot play)",
       u.reg(R_SRC)[3] == 17, u.reg(R_SRC)[3])
 u.open()
 u.turn(5, 4)
-check("slot 2 to LFO2 (stock's pick): code 5, the Take row gone", u.slot(2) == (1000, 5) and TAKE_IDS[2] not in ids(u.rows()),
+check("slot 2 to LFO2 (stock's pick): code 5, the Take row gone, its Amount back to 0 (its LIVE REC pick set it from 0 "
+      "and no take was recorded on it: nothing left behind, 2.7)", u.slot(2) == (0, 5) and TAKE_IDS[2] not in ids(u.rows()),
       (u.slot(2), u.rows()))
 check("R5: stock's index -> code table (0x%08x, 17 entries) never read at index 17; its indexing (0x0809a606) ran with "
       "indices 0..16 only" % codes_tab, not watch["reads"] and watch["idx"] and max(watch["idx"]) <= 16,

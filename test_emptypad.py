@@ -1,4 +1,4 @@
-"""The empty pad's screen (stock's Record view) with its Osc / Wavetable buttons, and empty Oscillator / Wavetable pads
+"""The empty pad's screen (stock's Record view) with its WT / OSC / CLIP buttons, and empty Oscillator / Wavetable pads
 opening their own screen instead of it (src/emptypad.c, bank 2; the bank 1 stubs in src/rename_thunk.S).
 
 Run real, the whole firmware under Unicorn (fwrig.Sim: the boot of test_bootmem.py, then the GUI, disk and audio tasks),
@@ -6,8 +6,10 @@ once with bank 2 live and once with it erased (BBEXTRA.BIN never written). The s
 INFO on the Pads screen (FUN_080a2e60, kind 0xc) with an empty pad selected; buttons are pressed and released through
 stock's own button touch handlers (FUN_080a3834 / FUN_080a3898), whose posts go up the real widget chain to the view's
 notify and from there to the app; every GUI frame, app message and screen change is stock's code.
-Checked, bank 2 live: the two buttons (labels, ids, font, place in the header panel) and the two narrowed stock ones;
-Osc / Wavetable make the pad Oscillator / Wavetable through the Mode list's own message (a kept table comes back) and
+Checked, bank 2 live: the header 1x / Multi, WT, OSC, CLIP, LOAD (2.8): the three buttons (labels, ids, font, place in
+the header panel) and the two narrowed stock ones; CLIP opens the browser on the .clip files (test_saveload_ui.py has the
+rest of it), on its release only and never while recording; stock's Load reads LOAD, and nothing while recording, as
+stock's; OSC / WT make the pad Oscillator / Wavetable through the Mode list's own message (a kept table comes back) and
 open its Waveform screen (app screen 6, the Waveform view GUI + 0xf4d0) through the Record view's own grid pick (app
 0x138), with wtknob.c's knobs bound (Shape / FM, Wave / Pos) and wtwave.c's picture (not the POS page, 0x19, of the
 earlier design: that fails here); not while recording; Load and 1x / Multi as without bank 2; an empty
@@ -35,7 +37,7 @@ REC_VT = 0x080F1558
 TAG_REF, TAG_MSG = 0x080EAF38, 0x080CFBA4
 P_MODE, P_OSC, P_WT = 0x8B, 0x13D, 0x18B
 V_MODE, V_LOAD, V_PANEL, V_REC = 0x82C, 0x97C, 0x34, 0xA24
-J3_RECBTN = 0x9F0                                    # src/j3.h
+J3_RECBTN, J3_SL = 0x9F0, 0x08                       # src/j3.h (J3_SL: the .clip / .seq state's address, CLIP first in it)
 SITES = (0x0809F320, 0x0809FA0C, 0x080A3006, 0x080A316C)
 WORDS = {0x080F1588: 0x080BEEB9, 0x080F158C: 0x080BF175}
 STOCK = open(fwrig.STOCK, "rb").read()
@@ -252,17 +254,21 @@ check("before the screen first opens: stock's header (1x 76 px, Load 204 px to t
 check("INFO on the Pads screen with an empty Sample pad selected opens the Record screen (4), as stock",
       u.open_record(0, 1) == 4, u.screen())
 y, h = stock_1x[1], stock_1x[3]
-want = {"1x": (stock_1x[0], y, 64, h), "Load": (stock_1x[0] + 65, y, 56, h), "Osc": (stock_1x[0] + 122, y, 44, h),
-        "Wavetable": (stock_1x[0] + 167, y, 320 - stock_1x[0] - 167, h)}
-got = {"1x": u.rect(u.rv + V_MODE), "Load": u.rect(u.rv + V_LOAD), "Osc": u.rect(osc), "Wavetable": u.rect(wt)}
-check("...the screen's header: 1x / Multi 64 px, Load 56 px, then Osc 44 px and Wavetable to the right edge, 1 px apart, "
-      "on stock's row", got == want and want["Wavetable"][2] == 114, got)
-check("...Osc (id 0x7e4) and Wavetable (id 0x7e5) are stock buttons (class of Load's, font 5), labelled, and children of "
-      "the header panel",
-      (u.label(osc), u.label(wt)) == ("Osc", "Wavetable") and (e.r32(osc + 0x14), e.r32(wt + 0x14)) == (0x7E4, 0x7E5)
-      and e.r32(osc) == e.r32(wt) == e.r32(u.rv + V_LOAD) and e.r8(osc + 0x8D) == e.r8(wt + 0x8D) == e.r8(u.rv + V_LOAD + 0x8D) == 5
-      and u.children(u.rv + V_PANEL) == stock_kids + [(osc, True), (wt, True)] and (u.rv + V_LOAD, True) in stock_kids,
-      (u.label(osc), u.label(wt), hex(e.r32(osc)), [hex(c) for c, _ in u.children(u.rv + V_PANEL)]))
+clip = e.r32(u.j3 + J3_SL) & 0xFFFFFFFF
+want = {"1x": (stock_1x[0], y, 64, h), "WT": (stock_1x[0] + 65, y, 53, h), "OSC": (stock_1x[0] + 119, y, 53, h),
+        "CLIP": (stock_1x[0] + 173, y, 53, h), "LOAD": (stock_1x[0] + 227, y, 320 - stock_1x[0] - 227, h)}
+got = {"1x": u.rect(u.rv + V_MODE), "LOAD": u.rect(u.rv + V_LOAD), "OSC": u.rect(osc), "WT": u.rect(wt),
+       "CLIP": clip and u.rect(clip)}
+check("...the screen's header: 1x / Multi 64 px, then WT, OSC and CLIP, 53 px each, and LOAD to the right edge, 1 px apart, "
+      "on stock's row", got == want and want["LOAD"][2] == 54, got)
+btn = lambda w: (u.label(w), e.r32(w + 0x14), e.r32(w), e.r8(w + 0x8D))
+check("...OSC (id 0x7e4), WT (id 0x7e5) and CLIP (id 0x7e8) are stock buttons (class of Load's, font 5), labelled, and "
+      "children of the header panel; Load reads LOAD, with its own id",
+      clip and [btn(w) for w in (osc, wt, clip, u.rv + V_LOAD)] == [(n, i, e.r32(u.rv + V_LOAD), 5) for n, i in (
+          ("OSC", 0x7E4), ("WT", 0x7E5), ("CLIP", 0x7E8), ("LOAD", 0x5E))]
+      and sorted(u.children(u.rv + V_PANEL)) == sorted(stock_kids + [(osc, True), (wt, True), (clip, True)])
+      and (u.rv + V_LOAD, True) in stock_kids,
+      ([btn(w) for w in (osc, wt, u.rv + V_LOAD)], [hex(c) for c, _ in u.children(u.rv + V_PANEL)]))
 def remap(opened, col):
     """the baseline's Record screen was on pad 0,3 (an empty Sample pad): the pad it names becomes the pressed one"""
     return [(k, hex(col) if p == "0x3" else p, x, y) for k, p, x, y in opened]
@@ -321,8 +327,30 @@ e.uc.mem_write(u.rv + V_REC, b"\1")
 msgs = u.press(osc)
 check("while the screen is recording (view + 0xa24, Load's own test) Osc does nothing: no message, the pad stays an "
       "empty Sample pad, the screen stays", msgs == [] and (u.get(0, 3, P_OSC), u.screen()) == (0, 4), (msgs, u.screen()))
+msgs = u.press(clip) if clip else 0
+check("...nor CLIP", msgs == [] and u.screen() == 4, (msgs, u.screen()))
 e.uc.mem_write(u.rv + V_REC, b"\0")
+
+
+def rec_says(kind, on):
+    """the GUI's message to the view, with its recording flag -> Load's text"""
+    e.uc.mem_write(u.rv + V_REC, bytes([on]))
+    u.uc.mem_write(SCRATCH + 0x700, struct.pack("<HHIHH12x", kind, 0, TAG_MSG, 3, 0))
+    u.tcall(0x080AED32, u.rv, SCRATCH + 0x700)
+    return u.label(u.rv + V_LOAD)
+
+
+said = (u.label(u.rv + V_LOAD), rec_says(0x155, 1), rec_says(0x67, 1), rec_says(0x157, 0), rec_says(0x67, 0))
+check("...Load's text: LOAD, blank from the recording's start (0x155) to its end (0x157), as stock blanks it, LOAD after",
+      said == ("LOAD", "", "", "LOAD", "LOAD"), said)
+u.open_record(0, 3)
 live_load = (u.press(u.rv + V_LOAD), u.screen())
+u.open_record(0, 3)
+msgs = u.press(clip) if clip else 0
+check("CLIP released: the browser (screen 8) on the .clip files, for the pad on screen, the app getting what Load sends "
+      "less its own 0x11; nothing on its press",
+      msgs == live_load[0][1:] and live_load[0][0] == ("0x11", "0x3", "0x0", 0) and u.down == ([], 4) and u.screen() == 8
+      and bytes(u.uc.mem_read(APP + 0xE990, 7)) == b"*.clip\0" and u.get(0, 3, P_OSC) == 0, (msgs, live_load, u.screen()))
 u.open_record(0, 3)
 live_mode = (u.press(u.rv + V_MODE), u.label(u.rv + V_MODE), u.screen())
 # decision 2

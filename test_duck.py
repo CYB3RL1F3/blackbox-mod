@@ -48,13 +48,18 @@ def words(buf, addr, n, fmt):
 
 
 sn, sc = words(stock, 0x080ECD0C, 8, "I"), words(stock, 0x080ECCFC, 8, "H")
-check("the stock name pointers are kept (KEY after VEL, LFO2 / LFO3 after LFO)", words(img, names, 2, "I") + [words(img, names, 4, "I")[3]] + words(img, names, 11, "I")[6:] == sn)
-check("the stock codes are kept, key = 0xe after velocity, lfo2 = 5 and lfo3 = 6 after the LFO's 4", words(img, codes, 11, "H") == sc[:2] + [0xE] + sc[2:3] + [5, 6] + sc[3:])
+# the order (2.7, by request): none VEL CC LFO LFO2 LFO3 MOD SEQ PTCH KEY MODW MVOL MPAN ENV EXP1 EXP2 PUMP LINR
+_n17, _c17 = words(img, names, 17, "I"), words(img, codes, 17, "H")
+check("the stock name pointers are kept (none VEL CC LFO, then PTCH, then MODW MVOL MPAN)",
+      [_n17[i] for i in (0, 1, 3, 7, 9, 10, 11, 2)] == sn)
+check("the stock codes are kept (cc after velocity, lfo2 = 5 / lfo3 = 6 after the LFO's 4, key = 0xe after pitch)",
+      [_c17[i] for i in (0, 1, 3, 7, 9, 10, 11, 2)] == sc and _c17[4:7] == [5, 6, 0x4000] and _c17[8] == 0xE)
 e.uc.mem_write(0x08000000, b"")
-labels = [e.cstr(p) for p in words(img, names, 16, "I")]
-check("list reads none VEL KEY LFO LFO2 LFO3 PTCH MODW MVOL MPAN CC ENV EXP1 EXP2 PUMP LINR",
-      labels == ["none", "VEL", "KEY", "LFO", "LFO2", "LFO3", "PTCH", "MODW", "MVOL", "MPAN", "CC", "ENV", "EXP1", "EXP2", "PUMP", "LINR"], labels)
-check("duck codes are mod4, mod3, mod2, mod1", words(img, codes, 16, "H")[12:] == [0x12, 0x11, 0x10, 0xF])
+labels = [e.cstr(p) for p in words(img, names, 17, "I")]
+check("list reads none VEL CC LFO LFO2 LFO3 MOD SEQ PTCH KEY MODW MVOL MPAN ENV EXP1 EXP2 PUMP LINR",
+      labels == ["none", "VEL", "CC", "LFO", "LFO2", "LFO3", "MOD SEQ", "PTCH", "KEY", "MODW", "MVOL", "MPAN", "ENV", "EXP1",
+                 "EXP2", "PUMP", "LINR"], labels)
+check("duck codes are mod4, mod3, mod2, mod1", words(img, codes, 17, "H")[13:] == [0x12, 0x11, 0x10, 0xF])
 check("the three list-length patches say 17 (SEQ, the 17th: test_seqsrc.py)", img[0x0808CB3E - BASE] == 0x11 and img[0x080B67CC - BASE] == 0x11 and img[0x080B7994 - BASE] == 0x11)
 
 # ---------------------------------------------------------------- block hook + envelope
@@ -215,8 +220,8 @@ run(260)
 check("and returns to the base value", abs(read_param() - 0.75) < 1e-6, read_param())
 
 # ---------------------------------------------------------------- ENV: the pad's ADSR as a source (src/envmod.c)
-labels = [e.cstr(p) for p in words(img, names, 16, "I")]
-check("ENV sits right after CC, ahead of the duck shapes, code 1 (the preset format's 'env1')", labels[11] == "ENV" and words(img, codes, 16, "H")[11] == 1, (labels, words(img, codes, 16, "H")))
+labels = [e.cstr(p) for p in words(img, names, 17, "I")]
+check("ENV sits right after MPAN, ahead of the duck shapes, code 1 (the preset format's 'env1')", labels[12] == "ENV" and words(img, codes, 17, "H")[12] == 1, (labels, words(img, codes, 17, "H")))
 check("the three list counts are 17", img[0x0808CB3E - BASE:0x0808CB40 - BASE] == bytes.fromhex("1121") and img[0x080B67CC - BASE:0x080B67CE - BASE] == bytes.fromhex("112b")
       and img[0x080B7994 - BASE:0x080B7996 - BASE] == bytes.fromhex("1120"))
 
@@ -278,7 +283,7 @@ for lvl in (0.0, 0.4, 1.0):
 check("the velocity entry was attached by stock, to its own target (voice + 0x150, source voice + 0x84), and ENV was not added there", has_source(VOICE + 0x150, VOICE + 0x84) and not has_source(VOICE + 0x150, VOICE + 0x4C))
 
 # ---------------------------------------------------------------- KEY: stock's own per-note source, now in the menu
-check("KEY is the list's third entry with code 0xe, the preset format's 'key'", labels[2] == "KEY" and words(img, codes, 16, "H")[2] == 0xE)
+check("KEY is the list's ninth entry (after PTCH) with code 0xe, the preset format's 'key'", labels[8] == "KEY" and words(img, codes, 17, "H")[8] == 0xE)
 e.uc.mem_write(PAD2, bytes(0x800))
 e.uc.mem_write(VOICE, bytes(0x800))
 slot_cmd(0x5C, 2, 0xE, 500)

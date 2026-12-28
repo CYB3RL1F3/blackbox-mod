@@ -4,7 +4,8 @@ import struct
 import subprocess
 import zlib
 
-from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED,
+                     UC_MEM_WRITE_UNMAPPED, UC_MODE_THUMB, UC_PROT_ALL, Uc, UcError)
 from unicorn import arm_const
 from unicorn.arm_const import UC_CPU_ARM_MAX
 from unicorn.arm_const import (UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0,
@@ -39,6 +40,17 @@ class _Stubs(dict):
         super().__setitem__(addr, fn)
 
 
+class NullAccess(UcError):
+    """a data read or write in the first KB of ITCM (0x0-0x3FF): a null pointer followed"""
+
+    def __init__(self, errno, what):
+        super().__init__(errno)
+        self.what = what
+
+    def __str__(self):
+        return f"{super().__str__()}: {self.what}"
+
+
 class Emu:
     def __init__(self, image, elf):
         self.sym = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(
@@ -59,9 +71,58 @@ class Emu:
             uc.mem_write(0x08100000, open(b2, "rb").read())
         except FileNotFoundError:
             pass
+        # ITCM (0x00000000, 64 KB): bank 2's fast code (src/itcm.c) as b2_paired leaves it on a paired unit - the .itcm
+        # image, stored in bank 2 at __itcm_lma and linked for __itcm_vma, copied in; the first KB left alone. Module
+        # rigs call bank-2 functions without a pairing first, and some of those run from here. A rig that maps
+        # 0x0-0xFFFF itself, as boot rigs do, keeps this mapping and its contents (fwrig.py's boot empties it: power-on).
+        # That first KB holds nothing (the code starts at 0x400), so it stays unmapped: a null pointer followed ends the
+        # run (NullAccess, with the address and the PC), as when nothing was mapped at 0. A rig that maps 0x0-0xFFFF, or
+        # fills all of it, has it as plain memory.
+        uc.mem_map(0x00000400, 0xFC00)
+        lma, vma, end = (self.sym.get(k) for k in ("__itcm_lma", "__itcm_vma", "__itcm_end"))
+        if lma and vma is not None and end and end > vma:
+            uc.mem_write(vma, bytes(uc.mem_read(lma, end - vma)))
+
+        def null(uc, access, addr, size, value, _):
+            nulls.append(f"null pointer: {'write' if access == UC_MEM_WRITE_UNMAPPED else 'read'} of {size} bytes at "
+                         f"{addr:#x}, PC {uc.reg_read(UC_ARM_REG_PC):08x}, LR {uc.reg_read(UC_ARM_REG_LR):08x}")
+            return False
+
+        def emu_start(*args, **kw):
+            nulls.clear()
+            try:
+                _start(*args, **kw)
+            except UcError as ex:
+                if nulls:
+                    raise NullAccess(ex.errno, nulls[-1]) from None
+                raise
+        nulls, _map, _write, _start = [], uc.mem_map, uc.mem_write, uc.emu_start
+        trap = uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED, null, begin=0, end=0x3FF)
+
+        def first_kb():
+            if uc.mem_write is not _write:
+                uc.hook_del(trap)
+                _map(0x00000000, 0x400)
+                uc.mem_write, uc.emu_start = _write, _start
+
+        def mem_map(addr, size, perms=UC_PROT_ALL):
+            if (addr, size) == (0x00000000, 0x10000):
+                first_kb()
+            else:
+                _map(addr, size, perms)
+
+        def mem_write(addr, data):
+            if addr == 0 and len(data) == 0x10000:
+                first_kb()
+            _write(addr, data)
+        uc.mem_map, uc.mem_write, uc.emu_start = mem_map, mem_write, emu_start
         uc.mem_map(0x24000000, 0x80000)
         uc.mem_map(0xE0000000, 0x100000)             # the core's own registers: SCB, NVIC, DWT, cache maintenance
         uc.mem_map(0x52002000, 0x1000)               # FLASH: b2_paired reads bank 2's ECC flags (0 = clean)
+        # The window watchdog, which b2_paired feeds once a scan pass (2.7): mapped at its first write, because some suites
+        # map that page themselves (a second mem_map of it is an error)
+        uc.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, lambda _u, _a, _ad, _s, _v, _d: _map(0x50003000, 0x1000) or True,
+                    begin=0x50003000, end=0x50003FFF)
         for cr in (0x5200200C, 0x5200210C):          # FLASH_CR1 / CR2 at their reset value 0x31: LOCK set (b2_present
             uc.mem_write(cr, struct.pack("<I", 0x31))   # keeps off bank 2 while the loader has it unlocked)
         uc.mem_write(RET, b"\x00\xbf\x00\xbf")

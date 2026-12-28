@@ -12,7 +12,7 @@ out (new FX, fixes). That's all the list is for.
 
 ## What it adds (CYBERBOX)
 
-TOOLS shows `CYBERBOX` as the version. Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
+TOOLS shows the release's name as the version (`CYBER2.8`). Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
 copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. Nearly everything new lives in the second file: without a matching
 `BBEXTRA.BIN` the Blackbox runs as JOEBOX 2 runs without its own (see [The second file](#the-second-file)).
 
@@ -26,6 +26,36 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   The drawing lives in the second part of the mod
   (`BBEXTRA.BIN`), like Prism: without it the cells keep the stock look and the Color list reads Auto, with `---` for the
   20 colors (a color already set stays in the project).
+- **Clips Order** (2.8; TOOLS, Main tab, after Monitoring). `Top to bottom`, the default, puts pad and sequence 1 at
+  the top left of every 4 x 4 grid and 16 at the bottom right; `Bottom to top` is the Blackbox's own order (1 at the
+  bottom left). It turns the Pads screen, the Sequence Grid, the Mixer and its Mute / Solo page, the FX grid, the pad and
+  sequence pickers, the small grid icon of the title bar and the Song screen's grids. One setting for the unit, kept on
+  the card, no project is changed: pad 16 stays pad 16, with its sound, its MIDI note and its sequences. The piano
+  roll's rows stay as they are, and so does a 4 x 4 MIDI controller: in `Top to bottom` its rows and the screen's run
+  opposite ways.
+- **Save and load a pad: `.clip` files** (2.8).
+  - **SAVE** and **LOAD** are in the pad's Mode list, under Wavetable; on an empty pad's screen the button is **CLIP**.
+  - The file has everything a project keeps for the pad: its mode, settings, modulation, slices, LIVE REC takes, color
+    and name. A sample is referred to by its place on the card, not copied. When it is no longer there, the screen says
+    so for 5 seconds and the pad stays as it was.
+  - Loading on a pad that plays fades the old one out in about 10 ms; the new one starts at the next bar (a Clip pad: at
+    its Launch Quant; a pad a sequence plays: at that sequence's next note). There is no UNDO for it.
+- **Save and load a sequence: `.seq` files** (2.8).
+  - **SAVE** is in the piano roll's mode list, under MIDI; **LOAD** is on the Sequence Grid, above UNDO, and goes to the
+    selected cell. Every type works: Pads, Keys, MIDI, EUCLID, MOD.
+  - The file has the sequence's four patterns with their notes, its settings, name and color.
+  - Loading over a sequence that plays: the new one starts exactly where the old one's loop starts again, nothing else
+    moves, and the cell shows that it waits. One sequence can wait at a time. UNDO brings the old one back the same way.
+  - Good to know: a file whose Quant is longer than the old sequence's loop may start between two of its Quant lines; its
+    first pass then stays silent until the next line, as the Blackbox's own loops do. In a stopped sequence, PLAY pressed
+    in the very first moment after the load (a few seconds for the longest files) plays the old one once through first.
+    After a project load or New, UNDO still brings back the sequence from before the `.seq`, as it does after CLR.
+  - Both kinds use the Blackbox's own keyboard and browser. The first save makes the folders `\Clips` and `\Sequences`;
+    a name already taken gets a number (`Bass 2`), no file is ever overwritten. In the browser, File offers Rename and
+    Delete. Projects are saved exactly as before. All of this needs `BBEXTRA.BIN`.
+  - Making a folder keeps the card busy for up to about a second, once per folder and per card. When many long samples
+    stream at that moment they can cut briefly, as they can with the Blackbox's first save of a new project: do the first
+    SAVE of a clip and of a sequence with the transport stopped. The saves after it take about 30 ms.
 - **Names for pads and sequences.** Up to 12 characters, saved with the project.
   - A sequence: **EDIT** on the piano roll, then **Rename**. The name shows on the Sequence Grid (a strip along the
     top of its cell) and in the title bar, in place of "Seq 3".
@@ -88,8 +118,9 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
     on the Pos page): the same settings as the Pos page's rows, saved with the project. Both
     screens follow the knobs.
     While a wavetable is still being drawn (just after a pad first plays it), they show no wave yet.
-- **Osc and Wavetable buttons on an empty pad.** The screen an empty pad opens (Record / Load) has Osc and Wavetable
-  in its top row after Load (1x / Multi and Load are a little narrower and work as before). A tap makes the pad an
+- **WT, OSC and CLIP buttons on an empty pad.** The top row of the screen an empty pad opens (Record / Load) reads
+  1x / Multi, WT, OSC, CLIP, LOAD (2.8; `Load`, `Osc`, `Wavetable` before). LOAD is the sample browser as before, CLIP
+  opens the `.clip` files (above). A tap on OSC or WT makes the pad an
   Oscillator or Wavetable pad, as picking it in the Mode list does (a pad that was one before gets its Shape or
   wavetable back), and opens its Waveform screen, with Shape / FM (Oscillator) or Wave / Position (Wavetable) on the
   two bottom knobs. Not while recording. An empty Oscillator or Wavetable pad then opens its own screens, not the
@@ -247,24 +278,40 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   Stretch, Chop, Roll and Tempo rows,
   the row has no LFO, CC, Learn or "..." box. Without `BBEXTRA.BIN` there is no row and every slice plays Forward; a
   project saved there loses its Directions.
-- **LIVE REC** (2.6): record what your hand does to a knob over one or two loops, and play it back exactly. A new
-  Source, `LREC`, at the end of the Source list on a pad's MOD page and on the FX 1 to FX 4 `...` send pages. Pick it
-  on a slot: Amount goes to +100 % if it was 0, and a `Take:` row shows under it (Empty, Armed, Rec, 1 loop, 2 loops
-  or No lane; its other choice, Clear, empties the take). Press REC: the take is armed (the slot's small box beside
-  the knob on the pad's screen is outlined red) and starts exactly at the next start of the longest sequence playing
-  (with the clock running and no sequence playing, at the next bar; stopped, at the first loop start after PLAY).
-  Turn the knob, or move the MIDI controller of a CC slot on the same parameter: the box turns red and every change is
-  recorded at its place in the loop. REC again ends the take at the end of the loop playing, STOP ends it at once,
-  and at the end of the second loop it ends by itself and turns REC off, as a REC press does. A take is one or two
-  whole loops and plays locked to them: the parameter goes through exactly the values your hand gave it (0 turned to
-  +2 replays 0 to +2), the knob's number in cyan and its setting as a small orange dot, as for a CC. LFOs, SEQ and
-  the envelope on the same parameter still add on top, live. Your hand always wins: touch the knob or move its CC
-  while a take plays and the parameter follows you at once; the take comes back at the next start of its loop.
-  Recording again replaces the take of each LREC knob you move during the new take; the others keep theirs (no
+- **The modulation Source list** (2.7, by request): none, VEL, CC, LFO, LFO2, LFO3, MOD SEQ, LIVE REC, PTCH, KEY, MODW,
+  MVOL, MPAN, ENV, EXP1, EXP2, PUMP, LINR. `MOD SEQ` is the sequence source (`SEQ` before 2.7), `LIVE REC` the take
+  source (`LREC` before 2.7). LIVE REC is listed on a pad's MOD page and on its FX 1 to FX 4 send pages only; a
+  sequence's own MOD page, and every list without `BBEXTRA.BIN`, is the same list without it. The Delay and Reverb
+  cells list none, CC, MOD SEQ, PTCH, MODW, MVOL, MPAN. Only the names and the order change: a slot keeps its source
+  and preset.xml its name, so every project opens, looks and sounds as before.
+- **LIVE REC** (2.6; free takes since 2.7): record what your hand does to a knob, and play it back exactly. A new
+  Source, `LIVE REC` (`LREC` before 2.7), after MOD SEQ in the Source list on a pad's MOD page and on the FX 1 to FX 4
+  `...` send pages. Pick it
+  on a slot: its Amount goes to +100 % if it was 0, a `Take:` row shows under it (Empty, Armed, Rec, the take's length
+  such as `12.4 s`, 1 loop / 2 loops for a 2.6 take, or No lane; its other choice, Clear, empties the take), and the
+  slot's lane is set aside (2.7: turning the Source list on past LIVE REC to another source puts the Amount back and
+  leaves nothing set aside). Press REC while playing: the take starts in that very instant. Turn the knob, or move
+  the MIDI controller of a CC slot on the same parameter: the slot's small box beside the knob on the pad's screen
+  turns red and every change is recorded at its time (real time, 2.67 ms steps; on an FX send its fader, whether the
+  pad sounds at that moment or not). Press REC again (or STOP): the take
+  ends there and plays at once from its start, looping over exactly the time between your two presses, without a
+  seam. REC pressed while stopped arms the take (the box outlined red); it starts exactly when you press PLAY. PLAY
+  restarts every take from its beginning; stopped, the knob alone. A take follows no tempo (seconds, not beats): the
+  parameter goes through exactly the values your hand gave it (0 turned to +2 replays 0 to +2). On screen the take
+  moves the knob's grey needle (below), while the white needle and the number stay on the knob's setting; a value shown
+  without a needle (Pan on Conf, Start, Length, Loop Start, Loop End, a Slicer or ChopShop pad's Slice, the Waveform
+  screen's knobs, the Mixer's Level) shows, in cyan, the value the pad plays from the take (2.6 showed the setting and the
+  take added up).
+  LFOs, MOD SEQ and the envelope on the same parameter still
+  add on top, live. Your hand always wins: touch the knob or move its CC while a take plays and the parameter follows
+  you at once; the take comes back at its next start (in the first 128 ms after a take ends or PLAY, a hand still
+  settling does not stop it). Takes of 2.6 (one or two whole loops) load, play locked to their loops and save exactly
+  as in 2.6.
+  Recording again replaces the take of each LIVE REC knob you move during the new take; the others keep theirs (no
   overdub). Takes are saved with the project (in the slot's `src`) and come back exactly. REC keeps its own job:
   notes played on the pads or over MIDI during a take go into the selected sequence, as always. A project without
-  LREC sounds, looks and saves exactly as before. It needs `BBEXTRA.BIN`: without it the Source list is stock's, an
-  LREC slot loads as none, and a project saved there loses its takes.
+  LIVE REC sounds, looks and saves exactly as before. It needs `BBEXTRA.BIN`: without it the Source list has no LIVE
+  REC, a LIVE REC slot loads as none, and a project saved there loses its takes.
 - **Live Mode** (from upstream pull request #31): a `Live Mode:` row on TOOLS > MIDI, after USB Dev Out, Off or On,
   saved with the other TOOLS settings. On: notes on the MIDI Seq channel play the pad selected on the Pads screen,
   chromatically and with their velocity, the way the Keys screen plays it, instead of going into the selected sequence.
@@ -278,11 +325,14 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   FX 2 sends) -> the grid's FX 3 / FX 4 page -> the XY page (Repeater / Crusher) -> EQ, and from any other screen it
   opens the grid first. Under FX 1
   and FX 2 a `...` button opens the picked pad's MOD page for that send (with no pad picked it does nothing): Source
-  LFO 1, 2 or 3 or a MIDI CC, Amount and Learn, saved with the project as any of the pad's modulation is. An LFO moves
-  the send around its fader by Amount (a fader at 0 stays closed); LFO 1 is the pad's own (on a Sample or Multi pad,
-  its newest note's). A CC moves the fader itself (CC 0..127 -> 0..100 %): the grid's send bar and the saved value
-  follow it, and a fader moved by hand stays until the CC moves again. Other sources do nothing on a send. Without
-  `BBEXTRA.BIN` the FX button, the grid and the sends are stock's.
+  LFO 1, 2 or 3 or a MIDI CC, Amount and Learn, saved with the project as any of the pad's modulation is. An LFO or a
+  MOD SEQ moves the send along its bar by Amount, from where the fader stands: Amount 50 % with the LFO / step at its top
+  is half the bar, so from 0 it reaches the middle and from 50 % the top; slots add up, a negative Amount pushes down,
+  and a fader at 0 opens too (2.7; on FX 1-4; up to 32 MOD SEQ slots on sends, 8 before 2.7; a send's LIVE REC take
+  plays at fader 0 too); LFO 1 is the pad's own (on a Sample or Multi pad, its newest note's). A CC moves the
+  fader itself (CC 0..127 -> 0..100 %): the grid's send bar and the saved value follow it, and a fader moved by hand
+  stays until the CC moves again. Other sources do nothing on a send. Without `BBEXTRA.BIN` the FX button, the grid
+  and the sends are stock's.
 - **FX 3 (crusher) and FX 4 (flanger).** The grid's second page: with a pad picked, the top knobs set its FX 3 / FX 4
   sends; INFO on a box opens CRUSHER / FLANGER (four knobs). Wet only, into Out 1 before the master EQ; sends default
   to 0 (the sound is unchanged). The same `...` buttons, on this page, open the picked pad's MOD page for its FX 3 / FX 4
@@ -298,14 +348,38 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   "n/60"). Points 5-60 are saved as `<eqpoint>`, removed stock points as `<eqgone>`, which stock 3.1.9 skips.
 - **Touch to load**: tap a name in the sample browser to open a folder or load a sample (on lift, if the finger moved
   8 px or less), through the Load button's own path.
-- **The screen shows what a MIDI controller plays.** On a pad's editing screen (the Main, LFO and LFO+ knobs, and list
-  rows such as Pan on Conf) and on the Mixer (Level and Pan), a value a MIDI source moves (a CC slot, Mod Wheel, MIDI
-  Vol, MIDI Pan) shows what the pad plays: the needle and the number follow the controller, the number in cyan while it
-  differs from the knob's own setting, which a small orange dot marks. Turning the knob starts from its setting, so
-  nothing jumps. The sound is unchanged, and LFOs are not shown this way. The same goes for the Pos page (Start,
-  Length, Loop Start, Loop End), the Waveform screen's four knobs, the Delay, Reverb, FX3 and FX4 cells' knobs (CC
-  slots) and a sequence's Step Len and Step Count knobs on its screen and its step screen (its CC slots, those of the
-  layer playing). Without `BBEXTRA.BIN` the knobs show their settings, as on JOEBOX 2.
+- **A MIDI CC turns the knob itself, over its whole range** (2.7, by request). A CC slot on a pad's knob is no longer
+  added to the knob: CC 0 is the knob's minimum, 64 its centre (0 dB on Level, 0 on Filter, Pitch and Pan, the middle
+  elsewhere), 127 its maximum. The slot's Amount gives the direction only (a negative one reverses it). The knob, its
+  number, the save and LIVE REC follow as if a hand turned it; a knob turned by hand stays until the controller moves
+  again, then jumps to it. It works on Level, Filter, Pitch (whole semitones), Res, Pan, Attack, Decay, Release, LFO Rate
+  and Depth, a Granular pad's Speed, the Wavetable and Oscillator knobs, Start, Length, Loop Start and Loop End of a
+  Sample or Granular pad (from 0 to the end of the sample; each loop point stops at the other), Slice and Slice Seq of a
+  Slicer or ChopShop pad (Slice from the first slice to the last, 64 the middle one; it follows when slices are added or
+  removed) and a sequence's Step Len and Step Count (1 to 256, 1 to 64 on a EUCLID sequence). MIDI Vol and MIDI Pan slots do the same with CC 7 and CC 10 of the
+  pad's MIDI In channel. Stock gives every pad such a slot on Level and on Pan: with a MIDI In set, a CC 7 or CC 10 on that
+  channel moves that pad's Level or Pan, and the project saves it (set these slots to none to avoid it). A sequence's Transpose has
+  no knob to move: its CC transposes from -48 semitones (0) through none (64) to +47 (127) at Amount 100 %, less with a
+  smaller Amount. As before: Mod
+  Wheel and Pitch bend (added to the knob), the CC of the FX 1 to FX 4 sends (it moves the fader) and of the Delay,
+  Reverb, FX3 and FX4 knobs (added to the knob). Without `BBEXTRA.BIN` every CC is added to the knob, as in stock.
+- **The screen shows what a MIDI controller plays.** Where a controller is added to the knob (Mod Wheel and Pitch bend
+  on a pad; a CC slot on the Delay's, the Reverb's, FX3's and FX4's knobs), the knob shows what is played: the needle and
+  the number follow the controller, the number in cyan while it differs from the knob's own setting, which a small orange
+  dot marks. Turning the knob starts from its setting, so nothing jumps. The sound is unchanged, and LFOs are not shown
+  this way (they move the grey needle, below). It is on a pad's editing screen (the Main, LFO and LFO+ knobs, and list
+  rows such as Pan on Conf), the Pos page (Start, Length, Loop Start, Loop End, Slice), the Waveform screen's four knobs, the
+  Mixer (Level and Pan) and the four effects' knob pages. Without `BBEXTRA.BIN` the knobs show their settings, as on
+  JOEBOX 2.
+- **The grey needle: what the pad plays now** (2.7). A knob with a needle that something other than MIDI modulates (LFO
+  1 / 2 / 3, MOD SEQ, LIVE REC, ENV, VEL, KEY, EXP1, EXP2, PUMP, LINR) gets a second needle, in grey, at the value the
+  engine plays at that moment, every source added up. The white needle, the number and the orange dot stay on the
+  knob's setting and what your hand or a MIDI controller does (Pitch bend too, since 2.7). Where both meet, only the
+  white one shows. It is on the pad's Main page (Level, Filter, Pitch, Res, Attack, Decay, Release), the LFO page (Rate,
+  Depth), a Granular pad's Speed and the Delay's and Reverb's knobs (MOD SEQ); the Mixer shows it as a grey Pan marker,
+  and the FX grid, with a pad picked, as a grey line across the FX 1 to FX 4 bars where the send plays now. A pad that is
+  silent shows its last note, LFO 2 / 3, MOD SEQ and LIVE REC moving on. Values without a needle look as before. The
+  sound is unchanged, and without `BBEXTRA.BIN` there is no grey needle.
 - **CPU and RAM on the title bar.** The loop box at the top right of every screen shows the load, like `C38% R63%`, in
   the small font of the cell names, updated 4 times a second at most. Both are peaks over the last second (0.75 to
   1 s), not averages. C is the audio engine's load in its worst single block, the figure TOOLS measures (over 100%
@@ -430,8 +504,10 @@ From 3.1.n and earlier:
 
 - **Solo** in the mixer: MIX cycles Mixer → Mute → Solo. Tap pads to solo them (yellow).
 - **Slicer knobs**: on the waveform screen, bottom-left = slice Start, bottom-right = slice End, top-right = Zoom.
-- **Pad-1 ducker**: four modulation Sources (EXP1, EXP2, PUMP, LINR) that fire when pad 1 plays. Put your kick
-  on pad 1, set a negative Amount on another pad's Level, and you have sidechain pumping. About 0.65 dB per 1%.
+- **Ducker**: four modulation Sources (EXP1, EXP2, PUMP, LINR) that fire when their trigger pad plays: pad 1, or
+  since 2.7 any pad, picked on the MOD page's **Pad:** row (1 to 16) under the slot's Source. Without `BBEXTRA.BIN`
+  there is no Pad row, and a slot on another pad than pad 1 loads as none. Put your kick on the trigger pad, set a negative Amount on another pad's Level, and you have
+  sidechain pumping. About 0.65 dB per 1%.
 - **Chords on the Keys screen**: top-right knob picks a shape (Tri, 7th, 9th, Su2, Su4, 6th, Ad9, Pwr, Oct, Opn, Shl,
   Qrt, m7, m9, Mj7). In-scale shapes follow the Keys Scale/Root. Chords record into sequences.
 - **Note conditions**: the piano roll's PLAY list gains 1:2 … 8:8 ("play the Ath of every B loops").
@@ -489,18 +565,27 @@ New in CYBERBOX:
   ratchet with a chance or A:B condition whose first hit finds the engine's queue for pad lights and MIDI out full
   plays only that first hit (on MIDI, where stock drops that note too, nothing). Past 124 ratcheted notes in the
   pattern shown, the extra ones draw plain (they still play), and on 64-step patterns x4 and x8 may show fewer splits.
-- LIVE REC: 16 LREC slots at most hold a take at once, one per parameter (one more, or a second one on the same knob,
-  reads `No lane` and does nothing). A take keeps 384 changes at most (at most one per 2.67 ms audio block); past
-  that it stops recording and keeps what it has. The first LREC pick or load sets aside 66 KB of memory until the
-  next restart (the biggest project that loads is then about 15 KB smaller); with less than 64 KB to spare it reads
-  `No lane`. It does nothing on Granular pads (as LFO and SEQ there) and isn't offered on the Delay and Reverb
-  cells' knobs, the FX3 / FX4 knobs or a sequence's own MOD page, where a CC slot works. A send fader at 0 stays
-  closed (stock never mixes it). A take keeps the loop length it was recorded on: a later Step Count change doesn't
+- LIVE REC: 16 LIVE REC slots at most hold a take at once, one per parameter (one more, or a second one on the same knob,
+  reads `No lane` and does nothing). A take keeps 24,960 changes at most (one per 2.67 ms audio block at most: 66 s of
+  a knob moved without a pause, many minutes of ordinary playing), all takes together 32,256; when that runs out, the
+  takes of the knobs being re-recorded give up their old takes first, then every take ends there together and REC
+  turns off. The first LIVE REC pick (or the first load of a project with LIVE REC) sets aside 68 KB of memory until
+  the next restart, the first take 198 KB more (the biggest project that loads is then about 57 KB smaller); with less
+  than 64 KB to spare it reads `No lane`, and with no room for the 198 KB a take ends at 384 changes (REC turns off
+  there: a take never goes on with changes missing). A project with
+  long takes loads with about 12 bytes of memory per change on top of its preset.xml. It works on every pad kind and
+  every knob of a pad's MOD page (2.7: on Clip and Slicer pads the take is heard, Slicer's Slice and the LFO's Rate and
+  Depth included; a take on the LFO's Rate, free or synced, is heard in the notes already sounding too; Pitch, Start,
+  Length, Loop Start and Loop End record the knob's own setting, play it back as the knob would and show the value
+  playing, Pitch on its grey needle, the others as a number in cyan, whatever the slot's Amount); it isn't offered
+  on the Delay and Reverb cells' knobs, the FX3 / FX4 knobs or a sequence's own MOD page, where a CC slot works. A
+  send's take plays with its fader at 0 too (2.7). A 2.6 take keeps the loop length it was recorded on: a later Step Count change doesn't
   stretch it (tempo and Groove follow). A pasted pad gets its own copy of each take within 16 screen frames (well
-  under a second) and plays it; after that a Clear, a new take or a change on one pad leaves the other's alone. With
+  under a second) and plays it in step with the original; after that a Clear, a new take or a change on one pad leaves the other's alone. With
   all 16 lanes in use the pasted slot reads `No lane` and plays nothing until one frees (its take is still saved). No
   UNDO step for a take, as for the other slot edits. A playing take costs
-  about 210 instructions an audio block (0.02 %), an empty one about 50, and nothing until the first LREC pick.
+  about 210 instructions an audio block (0.02 %), an empty one about 50. A slot just picked LIVE REC, before its first
+  REC press, costs about 85 a block (however many there are); nothing once no slot is on LIVE REC.
 - CYBERBOX keeps about 18 KB more memory for itself than JOEBOX 2 (each pad's settings got room for the color, the
   name, the Wavetable's and Oscillator's rows and, since 2.6, a Slicer's slice Directions, 4.4 KB; the Waveform view
   keeps its frames), out of the ~1.5 MB left after start-up for loading projects (~1 MB before 2.5: the reverb's
@@ -519,16 +604,17 @@ New in CYBERBOX:
   Direction: about +13 to +35 instructions per read (Stretch models), bit-identical output. Each is small next to what
   the sounds cost.
 - Almost everything new needs `BBEXTRA.BIN`: colors, names, Oscillator, Wavetable and their pictures, Live Mode, the
-  Sequence Grid's Cut / Copy / Paste, EUCLID sequences, ratchets, slice Directions, LIVE REC, the outlined Waveform labels, the
-  FX screen's page order and send modulation, the CC display, and the title bar's CPU / RAM readout with its
+  Sequence Grid's Cut / Copy / Paste, EUCLID sequences, ratchets, slice Directions, LIVE REC, the ducker's Pad row, the outlined Waveform labels, the
+  FX screen's page order and send modulation, a CC turning the knob, the CC display, the grey needle, and the title bar's CPU / RAM readout with its
   Monitoring row. Without it the screens look as on JOEBOX 2: the
   Color and Live Mode lists and Oscillator / Wavetable in the Mode list read `---`, no names show and the grid's knob
   has its stock two positions. Nothing is lost: a project opened and saved there keeps its colors, names and
   Oscillator / Wavetable settings, and they come back once the right `BBEXTRA.BIN` is in (but changing an Oscillator
-  or Wavetable pad's mode there forgets its Shape or wavetable). Slice Directions and LIVE REC takes are the exception: there every
-  slice plays Forward and an LREC slot does nothing, and a save made there drops them. The new Mode list layout
+  or Wavetable pad's mode there forgets its Shape or wavetable). Slice Directions, LIVE REC takes and ducker slots
+  on pads 2 to 16 are the exception: there every slice plays Forward and those slots do nothing, and a save made there
+  drops them. The new Mode list layout
   and the extra memory CYBERBOX keeps for itself stay either way.
-- `BBEXTRA.BIN` is now about 280 KB: the first start after copying it takes a second or two longer while the Blackbox
+- `BBEXTRA.BIN` is now about 390 KB: the first start after copying it takes a second or two longer while the Blackbox
   writes it.
 
 From earlier builds:

@@ -141,6 +141,18 @@ static unsigned file_verdict(void)
 
 /* ---- bank 2's flash controller ---- */
 
+/* While bank 2 is erased / written: MPU region 10 (free: stock uses 4, 5, 8, 9) makes it Device, execute-never, so the
+   core never fetches or loads from it speculatively (a stalled fetch would outlast the watchdog). rasr 0 = off. */
+static void b2_shield(uint32_t rasr)
+{
+    volatile uint32_t *mpu = (volatile uint32_t *)0xe000ed98u;
+    mpu[0] = 10u;
+    mpu[1] = B2_BASE;
+    mpu[2] = rasr;
+    __asm__ volatile("dsb\n isb");
+}
+#define SHIELD_ON ((1u << 28) | (3u << 24) | (1u << 18) | (1u << 16) | (19u << 1) | 1u)
+
 /* As ST's own flash driver does round every step: nothing may still be sitting in the core's write buffer when the
    status register is read. Over USB each step was milliseconds apart; from here they are consecutive instructions. */
 static inline void barrier(void)
@@ -267,6 +279,7 @@ int b2_program(void)
         return 0;                /* a settled "not paired" (pair bits 2 or 3) or nothing: never "not yet", never paired */
     int ok = src_word(&s, first) && header_ok(first) && owned() && flash_unlock();
     uint32_t len = first[2];
+    b2_shield(SHIELD_ON);
     for (unsigned sector = 0; ok && sector * B2_SECTOR < len; sector++)
     {
         ok = flash_erase(sector);
@@ -281,6 +294,7 @@ int b2_program(void)
     if (ok)
         ok = flash_word(0, first); /* the header last: it is what makes the payload valid */
     FLASH_CR2 = CR_PSIZE64 | CR_LOCK;
+    b2_shield(0);
     fw_f_close(s.file);
     /* The caches may still hold the old bank 2: the pairing check read it before it was rewritten. */
     for (uint32_t a = B2_BASE; ok && a < B2_BASE + len; a += 32u)

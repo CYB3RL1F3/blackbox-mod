@@ -33,6 +33,8 @@ struct px_font {
 };
 
 typedef uint32_t __attribute__((may_alias, aligned(4))) px_word;
+typedef uint16_t __attribute__((may_alias, aligned(1))) px_half;   /* two pixels, at any address: the store the compiler
+                                                                      made of the byte pairs below since they exist */
 
 #define FW_RECT 0x0808E995u   /* FUN_0808e994 (Thumb) */
 #define FW_LINE 0x0808EA7Fu   /* FUN_0808ea7e */
@@ -160,6 +162,30 @@ void px_text_b2(int32_t x, int32_t y, const struct px_font *f, uint32_t ch, uint
     uint32_t r = (uint16_t)((uint32_t)y - 2u + 2u * fh);       /* the glyph's first row's lower line; upper: r + 1 */
     uint8_t *base = s->buf + x;
     c &= 0xFFu;
+    if (r + 1u < sh && r + 2u >= 2u * fh) {          /* every line on the surface, as on every screen (2.8): a row's two
+                                                        lines from one address, its set bits from the left */
+        uint32_t w = s->w, step = 2u * w, c2 = c | c << 8;
+        uint8_t *hi = base + (sh - 2u - r) * w;
+        for (; fh; fh--, row += bpr, hi += step) {
+            uint32_t bits = (uint32_t)row[0] << 24;
+            if (bpr > 1u) {
+                bits |= (uint32_t)row[1] << 16;
+                if (bpr > 2u)
+                    bits |= (uint32_t)row[2] << 8;
+            }
+            bits = bits >> (32u - fw) << (32u - fw);   /* bit 31 is the left column; none past the glyph's width */
+            if (!bits)
+                continue;
+            uint8_t *lo = hi + w;
+            do {
+                uint32_t n = (uint32_t)__builtin_clz(bits);
+                bits &= ~(0x80000000u >> n);
+                ((px_half *)hi)[n] = (uint16_t)c2;
+                ((px_half *)lo)[n] = (uint16_t)c2;
+            } while (bits);
+        }
+        return;
+    }
     for (uint32_t k = 0; k < fh; k++, row += bpr, r = (uint16_t)(r - 2u)) {
         uint32_t bits = bpr == 1 ? row[0] : bpr == 2 ? (uint32_t)row[0] << 8 | row[1]
                                                      : (uint32_t)row[0] << 16 | (uint32_t)row[1] << 8 | row[2];

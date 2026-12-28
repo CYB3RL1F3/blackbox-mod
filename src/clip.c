@@ -45,7 +45,17 @@ static inline float cut(float u, const struct half *h)
     return (u < 0.0f ? -y : y) - u;
 }
 
+/* Fast code (src/itcm.list): the body runs from ITCM as clip_block_fast. Bank 1 calls clip_block by a BL,
+   so this symbol stays in bank 2's flash (a veneer in the cave would cost bank-1 bytes) and passes the call
+   on with its arguments untouched: one tail call (test_itcm.py). Without bank 2 neither runs. */
+static void clip_block_fast(struct clip_state *s, int type, float amount, float shape, float *l, float *r, int n)
+    __attribute__((noipa));
 void clip_block(struct clip_state *s, int type, float amount, float shape, float *l, float *r, int n)
+{
+    clip_block_fast(s, type, amount, shape, l, r, n);
+}
+
+static void clip_block_fast(struct clip_state *s, int type, float amount, float shape, float *l, float *r, int n)
 {
     if (type <= CLIP_OFF || type >= CLIP_TYPES || n <= 0) {
         s->magic = 0;

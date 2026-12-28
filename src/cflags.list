@@ -1,0 +1,7 @@
+# Extra compiler flags for one file of src/: "object flag flag ..." lines, added to build.sh's CFLAGS. The file is part of
+# the id both banks carry (build.sh B2_ID): a flag changes bank 2's code without changing a source (test_b2flags.py).
+#
+# wt_dsp: the Wavetable render, -O2 for the whole file and not just its pragma's (test_wtrender.py)
+wt_dsp -O2
+# pitch_dsp: stock's operations exactly, nothing fused but its own; -O2 since 2.8 (test_pitchpair.py)
+pitch_dsp -O2 -ffp-contract=off

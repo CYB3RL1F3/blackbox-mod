@@ -47,6 +47,27 @@ for line in subprocess.run(["arm-none-eabi-nm", "-n", "out/cave.elf"], capture_o
     if len(p) >= 3 and p[-2] in "TtWw":
         funcs[int(p[0], 16) & ~1] = p[-1]
         funcs_all[p[-1]] = int(p[0], 16) & ~1
+# 2.7 FAST CODE (src/itcm.c, build.sh): bank 2 stores .itcm's image at __itcm_lma, right after the header, but it is
+# linked for - and runs from - ITCM at __itcm_vma. Its bytes are code at those addresses: every scan below decodes them
+# there (at(o)), a branch inside the image lands in the image, and the payload proper is what follows it.
+itcm = {p[-1]: int(p[0], 16) for p in (l.split() for l in subprocess.run(["arm-none-eabi-nm", "out/cave.elf"], capture_output=True,
+        text=True, check=True).stdout.splitlines()) if len(p) == 3 and p[-1] in ("__itcm_vma", "__itcm_end", "__itcm_lma")}
+IV, IE, IOFF = itcm.get("__itcm_vma", 0), itcm.get("__itcm_end", 0), itcm.get("__itcm_lma", B2) - B2   # none: no image
+IEND = IOFF + IE - IV                                     # bank2.bin offset where the payload proper starts
+
+
+def at(o):
+    """the address the byte at bank2.bin offset o runs at"""
+    return IV + o - IOFF if IOFF <= o < IEND else B2 + o
+
+
+def in_image(t):
+    return IV <= t < IE
+
+
+check(f"the ITCM image ({IE - IV:,} B, linked for {IV:#x}) is stored right after the header, 16-aligned at both ends, "
+      "and inside ITCM above its first KB", IOFF == 16 and IV == 0x400 and IE <= 0x10000 and (IE - IV) % 16 == 0
+      and IEND <= len(linked), itcm)
 
 # --- 1. the build links the payload that is physically on the unit
 if NEW:
@@ -93,6 +114,8 @@ for line in subprocess.run(["arm-none-eabi-nm", "--special-syms", "-n", "out/cav
     p = line.split()
     if len(p) == 3 and p[2].split(".")[0] in ("$t", "$d", "$a") and B2 <= int(p[0], 16) < B2 + len(linked):
         maps.setdefault(int(p[0], 16) - B2, set()).add(p[2].split(".")[0])
+    elif len(p) == 3 and p[2].split(".")[0] in ("$t", "$d", "$a") and in_image(int(p[0], 16)):
+        maps.setdefault(IOFF + int(p[0], 16) - IV, set()).add(p[2].split(".")[0])   # the ITCM image, where it is stored
 marks = sorted(maps)
 code = [(o, marks[k + 1] if k + 1 < len(marks) else len(linked)) for k, o in enumerate(marks) if maps[o] == {"$t"}]
 mdd = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
@@ -106,9 +129,9 @@ def walk(blob):
     for lo, hi in code:
         o = lo
         while o < hi:
-            ins = list(mdd.disasm(blob[o:min(hi, o + 4)], B2 + o, 1))
+            ins = list(mdd.disasm(blob[o:min(hi, o + 4)], at(o), 1))
             if not ins:
-                bad.append(B2 + o)
+                bad.append(at(o))
                 o += 2
                 continue
             i = ins[0]
@@ -116,7 +139,7 @@ def walk(blob):
             if i.size == 4:
                 seconds.add(o + 2)
             if (CS_GRP_JUMP in i.groups or CS_GRP_CALL in i.groups) and i.operands and i.operands[-1].type == ARM.ARM_OP_IMM:
-                branches.append((B2 + o, i.mnemonic, i.operands[-1].imm))
+                branches.append((at(o), i.mnemonic, i.operands[-1].imm))
             o += i.size
     return starts, seconds, bad, branches
 
@@ -130,7 +153,7 @@ def strict_sweep(blob):
             continue
         h1, h2 = struct.unpack_from("<HH", blob, off)
         if (h1 & 0xF800) == 0xF000 and (h2 & 0xD000) in (0xD000, 0x9000, 0xC000):
-            ins = list(md.disasm(blob[off:off + 4], B2 + off, 1))
+            ins = list(md.disasm(blob[off:off + 4], at(off), 1))   # the ITCM image at the addresses it runs at
             if ins and ins[0].mnemonic in ("bl", "blx", "b"):
                 tgt = int(ins[0].op_str.lstrip("#"), 16)
                 if 0x08000000 <= tgt < 0x08200000 and not B2 <= tgt < B2 + len(blob):
@@ -151,8 +174,21 @@ outside = {}
 for site, _, tgt in branches:
     if CAVE_LO <= tgt < CAVE_HI:
         leaving.setdefault(tgt, []).append(site)
-    elif not B2 <= tgt < B2 + len(linked):
+    elif not (B2 + IEND <= tgt < B2 + len(linked) or in_image(tgt)):   # the payload proper, or the ITCM image where it runs
         outside.setdefault(tgt, []).append(site)
+# the only way between the ITCM image and the rest is the linker's long-branch veneer (ldr.w pc, [pc]; its target word):
+# each one in the image or in the payload proper (never in the cave), and each target inside one of the two
+veneers = {}
+for a, name in funcs.items():
+    if name.endswith("_veneer"):
+        o = a - IV + IOFF if in_image(a) else a - B2
+        word = struct.unpack_from("<HHI", linked, o) if 0 <= o <= len(linked) - 8 else None
+        veneers[name] = (a, word)
+bad_veneers = {n: (hex(a), w) for n, (a, w) in veneers.items()
+               if not (in_image(a) or B2 + IEND <= a < B2 + len(linked)) or not w or w[:2] != (0xF85F, 0xF000)
+               or not (in_image(w[2] & ~1) or B2 + IEND <= (w[2] & ~1) < B2 + len(linked)) or not w[2] & 1}
+check(f"every long-branch veneer ({len(veneers)}) sits in the ITCM image or in bank 2 and goes to Thumb code in one of "
+      "the two: nothing reaches stock or the cave through one", not bad_veneers, bad_veneers)
 # ... and JOEBOX 2's stricter sweep too, over the payload on the unit: whatever it finds must be the second half of a
 # real 32-bit instruction (by the walk above), never an instruction start or data
 unexplained = [B2 + o for o in strict_sweep(deployed) if o not in seconds]
@@ -165,7 +201,7 @@ check("...and none leaves bank 2 at all: it is leaf DSP, calling only itself", n
 # mid-function literal pool, whose last two halfwords are made 0x0000 0xffff - which the old sweep read as a 16-bit
 # instruction and a 32-bit prefix, and so stepped over the instruction after them
 after_pool = [lo for lo, _ in code if marks.index(lo) and maps[marks[marks.index(lo) - 1]] == {"$d"}
-              and lo - marks[marks.index(lo) - 1] >= 4 and B2 + lo not in funcs]
+              and lo - marks[marks.index(lo) - 1] >= 4 and B2 + lo not in funcs and lo >= IEND]   # (flash: the cave in reach)
 c = after_pool[0]
 tgt = CAVE_LO + 0x100
 d = tgt - (B2 + c + 4)
@@ -326,21 +362,21 @@ check("...and the stock delay runs every block in its place after that", all(st 
 
 # --- 5. THE FLASH HAS TO READ CLEANLY TOO (3.2.t). The payload on the test unit was byte-perfect and still misread one
 # word read in 700: the chip corrects a single flipped bit silently and bus-faults on two. b2_paired now clears the
-# ECC flags, reads every flash word of the payload sixteen times past the data cache, and refuses bank 2 if a flag
-# is set. Here the flash controller is modelled just far enough: a write to CCR2 clears flags in SR2, and a read
-# hook can raise SNECCERR the way a marginal word would.
+# ECC flags, reads every flash word of the payload sixteen times past the data cache, and refuses bank 2 if the
+# uncorrectable flag is set (since 2.7 a corrected error, whose bits were read right, no longer refuses it). Here the flash controller is modelled just far enough: a write to CCR2 clears flags in SR2, and a read
+# hook can raise SNECCERR or DBECCERR the way a marginal word would.
 from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
-SR2_REG, CCR2_REG, DCIMVAC_REG, SNECC = 0x52002110, 0x52002114, 0xE000EF5C, 1 << 25
+SR2_REG, CCR2_REG, DCIMVAC_REG, SNECC, DBECC = 0x52002110, 0x52002114, 0xE000EF5C, 1 << 25, 1 << 26
 
 
-def boot_check(stale_flag=False, misread_on=None):
-    """One fresh boot's verdict. misread_on: raise SNECCERR on that payload read (counted from 0), or never."""
+def boot_check(stale_flag=False, misread_on=None, flag=SNECC):
+    """One fresh boot's verdict. misread_on: raise flag on that payload read (counted from 0), or never."""
     em = Emu(IMAGE, "out/cave.elf")
     em.uc.mem_map(0x38800000, 0x1000)                    # backup SRAM + its clock: the scan's mark (3.3.a)
     em.uc.mem_map(0x58024000, 0x1000)
     seen = {"reads": 0, "inval": 0, "words": set()}
-    em.w32(SR2_REG, SNECC if stale_flag else 0)
+    em.w32(SR2_REG, flag if stale_flag else 0)
 
     def on_write(uc, access, addr, size, value, _):
         if addr == CCR2_REG:
@@ -352,7 +388,7 @@ def boot_check(stale_flag=False, misread_on=None):
     def on_read(uc, access, addr, size, value, _):
         if seen.get("last_inval") == addr:               # a read of a line just dropped from the cache: a real one
             if seen["reads"] == misread_on:
-                em.w32(SR2_REG, em.r32(SR2_REG) | SNECC)
+                em.w32(SR2_REG, em.r32(SR2_REG) | flag)
             seen["reads"] += 1
             seen["words"].add(addr)
             seen["last_inval"] = None
@@ -370,11 +406,14 @@ check("a payload that reads cleanly is accepted", live == 1, live)
 check(f"every one of the {words} flash words is read, sixteen times over ({seen['reads']:,} real reads)",
       len(seen["words"]) == words and seen["reads"] == 16 * words, (len(seen["words"]), seen["reads"]))
 check("each of those reads is forced past the data cache first", seen["inval"] >= seen["reads"], seen["inval"])
-live, _ = boot_check(stale_flag=True)
-check("a flag left over from before the scan does not condemn a good payload (it is cleared first)", live == 1, live)
+for kind, flag in (("corrected", SNECC), ("uncorrectable", DBECC)):
+    live, _ = boot_check(stale_flag=True, flag=flag)
+    check(f"a {kind} flag left over from before the scan does not condemn a good payload (it is cleared first)", live == 1, live)
 for label, n in (("the very first read", 0), ("a read in the middle", 8 * words + 123), ("the very last read", 16 * words - 1)):
+    live, _ = boot_check(misread_on=n, flag=DBECC)
+    check(f"ONE uncorrectable error on {label} -> bank 2 is refused, and the effects bypass", live == 0, live)
     live, _ = boot_check(misread_on=n)
-    check(f"ONE corrected bit error on {label} -> bank 2 is refused, and the effects bypass", live == 0, live)
+    check(f"ONE corrected bit error on {label} -> read right, so bank 2 stays on (2.7)", live == 1, live)
 
 print(f"\n{fails} failure(s)")
 sys.exit(1 if fails else 0)

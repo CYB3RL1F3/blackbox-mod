@@ -56,13 +56,18 @@ BUS = [
                    "40ea01039b0710d10b1a043b0c2b0cd393080ad030b5b0e83050a1e83050013bf9d1bde8304002f003022ab150f8043b"
                    "41f8043b013af9d1704700bf00bf")),
     (0x0805F5C6, bytes.fromhex("67f0cebf"), bw(0x0805F5C6, 0x080617E8)),      # FUN_0805f5c0's tail call: the copy above
-    # 0x080c7550 (x[i] *= s0; r0 src, r1 dst, r2 n): its only caller, FUN_0805fd14, passes dst = src. An odd first
-    # element, then two a step (was one).
-    #   lsrs r3, r2, #1; ittt cs; vldmiacs r0!, {s15}; vmulcs s15, s15, s0; vstmiacs r1!, {s15}; cbz r3, 2f
-    #   1: vldmia r0!, {s14, s15}; vmul s14, s14, s0; vmul s15, s15, s0; vstmia r1!, {s14, s15}; subs r3, #1; bne 1b
-    #   2: bx lr
-    (0x080C7550, bytes.fromhex("13463ab1f0ec017a67ee807ae1ec017a013bf7d1704713462ab150f8042b41f8042b013bf9d17047"),
-     bytes.fromhex("530822bff0ec017a67ee807ae1ec017a4bb1b0ec027a27ee007a67ee807aa1ec027a013bf5d17047")),
+    # 0x080c7550 (x[i] *= s0; r0 src, r1 dst, r2 n): its only caller, FUN_0805fd14, passes dst = src. Four elements a step
+    # (stock one, 2.5 two), then the last n % 4 one by one (2.8). It takes 54 bytes: stock's own 22 and the two loops
+    # after them that nothing reaches any more, the copy 0x080c7566 (FUN_0805f5c0's, above) and the fill 0x080c7578
+    # (FUN_0805f614's, below). r2 leaves 0 (stock: n), r3 untouched (stock: 0) and s12-s14 hold products: scratch that no
+    # caller of FUN_0805fd14, nor the callers of those that return right after it, reads (test_busgain.py).
+    #   subs r2, #4; blt 2f
+    #   1: vldmia r0!, {s12-s15}; vmul s12..s15, s12..s15, s0; subs r2, #4; vstmia r1!, {s12-s15}; bge 1b
+    #   2: adds r2, #4; beq 4f; 3: vldmia r0!, {s15}; vmul s15, s15, s0; subs r2, #1; vstmia r1!, {s15}; bne 3b; 4: bx lr
+    (0x080C7550, bytes.fromhex("13463ab1f0ec017a67ee807ae1ec017a013bf7d17047" "13462ab150f8042b41f8042b013bf9d17047"
+                               "0b4619b1a0ec010a013bfbd17047"),
+     bytes.fromhex("043a0ddbb0ec046a26ee006a66ee806a27ee007a67ee807a043aa1ec046af1da043207d0f0ec017a67ee807a013ae1ec017a"
+                   "f7d17047")),
     # FUN_08093e9c, a store's setting (store, id; 0 when absent): the first entry whose u16 id equals r1, as before, in
     # 5 instructions an entry (was 7); r1 kept, as stock keeps it. Then, in the 22 bytes that frees, the zero fill that
     # FUN_0805f614 (dst, n) reaches with s0 = +0.0 (was 0x080c7578, one vstm a step): two zero words a step.

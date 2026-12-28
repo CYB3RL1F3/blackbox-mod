@@ -16,7 +16,8 @@
  * screen) waits in SDRAM, and the keyboard's notify (vtable word 0x080f1814) is wrapped: when the keyboard has just
  * closed back to the screen that opened it, with OK, the text becomes the name (name.c: 12 characters, in the cell's
  * own settings, so it saves with the project). Every other use of the keyboard (Save As, New, Rename of files,
- * Record) passes through untouched: it was never opened from here, so nothing is pending, or it returns elsewhere.
+ * Record) passes through untouched: it was never opened from here, so nothing is pending, or it returns elsewhere. The
+ * name of a .clip / .seq file (2.8) is asked for the same way by saveload_ui.c, which gets the keyboard's end first.
  * SHOWN: on the Pads screen (the cell's name info, FUN_0809ad74, before stock splits it into its two lines), and
  * wherever else stock shows the pad's sample name through that info (the FX grid, the Mixer, the pad's other screens'
  * headers: patches/padcolour.py NAME_SITES, the same stub); in the Waveform screen's header (its label copies:
@@ -29,6 +30,7 @@
 #include "name.h"
 #include "padcolour.h"
 #include "slicedir.h"
+#include "saveload.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*kb_text_fn)(uint8_t *nv, const char *text);
@@ -147,7 +149,8 @@ static struct rn_state *state(void)
     return b ? (struct rn_state *)(b + J3_RENAME) : 0;
 }
 
-static void *store_for(unsigned id)
+/* a pad's cell, a sequence's first layer (saveload_ui.c asks too) */
+void *store_for(unsigned id)
 {
     struct {
         uint32_t tag;
@@ -199,7 +202,10 @@ int rn_kb_notify_b2(uint8_t *nv, const void *msg)
     uint8_t prev = APP[APP_PREV];
     int r = fw_kb_notify(nv, msg);
     struct rn_state *s = state();
-    if (s && s->magic == RN_MAGIC && s->pending && APP[APP_SCREEN] != SCREEN_KB) {
+    if (APP[APP_SCREEN] != SCREEN_KB && slu_kb_done(nv, nv[NV_OK], prev)) {
+        if (s)
+            s->pending = 0;          /* a .clip's / .seq's name: not a rename an earlier screen left behind */
+    } else if (s && s->magic == RN_MAGIC && s->pending && APP[APP_SCREEN] != SCREEN_KB) {
         if (prev == s->origin && nv[NV_OK]) {
             char text[NAME_MAX + 1];
             int n = 0;

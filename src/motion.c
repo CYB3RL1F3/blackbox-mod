@@ -47,8 +47,17 @@ static inline float sine(uint32_t phase)
     return 4.0f * y * (1.0f - (y < 0.0f ? -y : y));
 }
 
-void motion_block(struct motion_state *s, int type, float rate, float depth, float in_level, float *l, float *r,
-                  int n)
+/* Fast code (src/itcm.list): the body runs from ITCM as motion_block_fast. Bank 1 calls motion_block by a BL,
+   so this symbol stays in bank 2's flash (a veneer in the cave would cost bank-1 bytes) and passes the call
+   on with its arguments untouched: one tail call (test_itcm.py). Without bank 2 neither runs. */
+static void motion_block_fast(struct motion_state *s, int type, float rate, float depth, float in_level, float *l, float *r, int n)
+    __attribute__((noipa));
+void motion_block(struct motion_state *s, int type, float rate, float depth, float in_level, float *l, float *r, int n)
+{
+    motion_block_fast(s, type, rate, depth, in_level, l, r, n);
+}
+
+static void motion_block_fast(struct motion_state *s, int type, float rate, float depth, float in_level, float *l, float *r, int n)
 {
     if (type <= MOTION_OFF || type >= MOTION_TYPES || n <= 0 || !l) {
         if (s->magic == MAGIC)

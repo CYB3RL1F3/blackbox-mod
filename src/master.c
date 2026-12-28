@@ -57,6 +57,14 @@ typedef unsigned (*selected_fn)(uint8_t *rows);
 #define fw_set_screen    ((set_screen_fn)FN(0x0809eaec))
 #define fw_selected      ((selected_fn)FN(0x080b9d20))
 
+/* Stock functions called with a direct BL rather than through a literal (4 bytes less a call, same callee and
+   arguments): the line allocator FUN_0806aa80 and the SDRAM pool's bump allocator FUN_0804436c (never freed), set in
+   master_thunk.S, and the settings lookup FUN_08093e9c (live_thunk.S) where a function calls it once (pct, master_on,
+   master_title, master_info_knob) */
+void ma_line_alloc(int *line, int floats);
+uint32_t ma_perm_alloc(uint32_t bytes, int one);
+int live_fw_setting(const void *store, unsigned param);
+
 #define GUI_PTR    0x24002e6cu   /* the GUI task's object pointer (literal @0x08043e54) */
 #define GUI_TOOLS  0x1fa58       /* GUI: the Tools view */
 #define TOOLS_ROWS 0x218         /* Tools view: its settings row list */
@@ -101,6 +109,7 @@ static const char *const mfx_names_none[MFX_COUNT] = {"Off", "---", "---", "---"
    these). NOT 0x1b9..0x1be: the insert's knobs are P_INS_RATE + k there (test_param_ids.py). */
 #include "tapescam.h"
 #include "monitor.h"
+#include "gridorder.h"
 #define P_TS_INPUT  0x1c8
 #define P_TS_DRIVE  0x1c9
 #define P_TS_COLOR  0x1ca
@@ -139,6 +148,15 @@ int b2_live(void);               /* cpu.c: is bank 2, where prism_block lives, t
 #define PRISM_MEM   (*(volatile uint32_t *)0x38800f70u)
 #define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
 #define PRISM_KEY   0x5052534du
+/* master_block's answer, kept in patch RAM (solo.c: the gap above the heap; 0x2405ff54..0x2405ff5f was free) so the
+   ~70 calls an audio block make skip bkp_enable's two device reads and the check. Written by master_alloc only, with
+   what prism_mem() gives from then on: PRISM_MEM / PRISM_CHECK have no other writer and are never written again this
+   boot, and nothing clears BKPRAMEN or DBP once master_alloc's bkp_enable has set them (every store to RCC_AHB4ENR or
+   PWR_CR1 in the image and in bank 2 is an orr). Nothing calls master_block before master_alloc (the first mod code
+   a boot runs, in main). 0, as in a rig that never runs master_alloc: master_block works it out as before.
+   An absolute symbol (master_thunk.S), so each access is one literal and a 16-bit load / store. */
+extern volatile uint32_t ma_cache;
+#define MB_CACHE    ma_cache
 #define EXTRA_BYTES 0x3e110u      /* behind Prism's: (+ 0x10 at 0x3e100: stretch.c's pointer word, STR_PTR_OFFSET) lfo.c's state (0x1000), usbdev.c's audio ring (0x6000), filter.c's S950 bank (0x4000), insert.c's bank (0x22000), comp.c's clipper (0x100; the delay's High Cut state in its tail, hicut.h), the EQ screen's RTA (0x10000, rta.h), the filter's switch crossfade (0x1000, filter.h) */
 
 /* which master page the knob screen shows, and whether it is showing one (backup SRAM, next to munchi's words) */
@@ -185,13 +203,13 @@ static const uint16_t page_mfx[] = {P_WOW, P_FLUTTER, P_SAT, P_DROPOUT, P_NOISE,
 void master_register(void *table)
 {
     fw_register_list(table, P_MFX, "Master FX:", b2_present() ? mfx_names : mfx_names_none, MFX_COUNT, "mfx");
-    fw_register_num(table, P_WOW, TYPE_PCT, "Wow:", 0, 1000, "mfxwow");
-    fw_register_num(table, P_FLUTTER, TYPE_PCT, "Flutter:", 0, 1000, "mfxflutter");
-    fw_register_num(table, P_SAT, TYPE_PCT, "Saturate:", 0, 1000, "mfxsat");
-    fw_register_num(table, P_DROPOUT, TYPE_PCT, "Dropout:", 0, 1000, "mfxfail");
-    fw_register_num(table, P_NOISE, TYPE_PCT, "Noise:", 0, 1000, "mfxnoise");
-    fw_register_num(table, P_HICUT, TYPE_PCT, "Hi Cut:", 0, 1000, "mfxhicut");
-    fw_register_num(table, P_LOCUT, TYPE_PCT, "Lo Cut:", 0, 1000, "mfxlocut");
+    /* VHS's seven (P_WOW .. P_LOCUT, consecutive ids), in this order: the same calls as one line each, in fewer bytes */
+    static const char *const vhs_label[7] = {"Wow:", "Flutter:", "Saturate:", "Dropout:", "Noise:", "Hi Cut:", "Lo Cut:"};
+    static const char *const vhs_xml[7] = {"mfxwow", "mfxflutter", "mfxsat", "mfxfail", "mfxnoise", "mfxhicut", "mfxlocut"};
+    _Static_assert(P_LOCUT - P_WOW == 6 && P_FLUTTER == P_WOW + 1 && P_SAT == P_WOW + 2 && P_DROPOUT == P_WOW + 3
+                   && P_NOISE == P_WOW + 4 && P_HICUT == P_WOW + 5, "VHS ids consecutive");
+    for (int k = 0; k < 7; k++)
+        fw_register_num(table, P_WOW + k, TYPE_PCT, vhs_label[k], 0, 1000, vhs_xml[k]);
     static const char *const fx_label[4] = {"Drive FX:", "Move FX:", "Space FX:", "Tex FX:"};
     static const char *const fx_xml[4] = {"prismdrivefx", "prismmovefx", "prismspacefx", "prismtexfx"};
     static const char *const amt_label[4] = {"Drive:", "Motion:", "Space:", "Texture:"};
@@ -242,12 +260,15 @@ void master_defaults(void *store)
     /* TAPESCAM: its author's defaults exactly (Input 70 %, Tone 50 %, Output 100 %, Widen On, the rest 0 / Off / New / High).
        Measured (test_tapescam.py): a 1 kHz tone comes out at about unity, so switching it on does not jump the level;
        lows under ~150 Hz and highs over ~6 kHz are cut by its gain stage on purpose */
-    static const uint16_t ts_id[12] = {P_TS_INPUT, P_TS_DRIVE, P_TS_COLOR, P_TS_WOBBLE, P_TS_NOISE, P_TS_TONE,
-                                       P_TS_OUTPUT, P_TS_COMP, P_TS_AGE, P_TS_SPEED, P_TS_WIDEN,
-                                       P_MON};   /* and, after TAPESCAM's, Tools' Monitoring (monitor.h, 2.6) */
-    static const uint16_t ts_def[12] = {700, 0, 0, 0, 0, 500, 1000, 0, 0, 0, 1, MON_DEFAULT};
-    for (int k = 0; k < 12; k++)
-        fw_store_add(store, ts_id[k], ts_def[k]);
+    static const uint8_t ts_id[13] = {   /* - 0x140: a byte each (2.8) */
+#define TS_ID(p) ((p) - 0x140)
+        TS_ID(P_TS_INPUT), TS_ID(P_TS_DRIVE), TS_ID(P_TS_COLOR), TS_ID(P_TS_WOBBLE), TS_ID(P_TS_NOISE), TS_ID(P_TS_TONE),
+        TS_ID(P_TS_OUTPUT), TS_ID(P_TS_COMP), TS_ID(P_TS_AGE), TS_ID(P_TS_SPEED), TS_ID(P_TS_WIDEN),
+        TS_ID(P_MON),    /* and, after TAPESCAM's, Tools' Monitoring (monitor.h, 2.6) */
+        TS_ID(P_GORD)};  /* and Clips Order (gridorder.h, 2.8), read at this place: GORD_IDX */
+    static const uint16_t ts_def[13] = {700, 0, 0, 0, 0, 500, 1000, 0, 0, 0, 1, MON_DEFAULT, GORD_DEFAULT};
+    for (int k = 0; k < 13; k++)
+        fw_store_add(store, ts_id[k] + 0x140, ts_def[k]);
 }
 
 /* ---- knob pages ---- */
@@ -312,7 +333,7 @@ const char *master_title(void)
         return 0;
     if (UI->page == PAGE_COMP)
         return "Comp";
-    int type = fw_setting(SETTINGS, P_MFX);                  /* 8 characters at most: longer wraps (cpu.c) */
+    int type = live_fw_setting(SETTINGS, P_MFX);             /* 8 characters at most: longer wraps (cpu.c) */
     if (type == MFX_TAPE)
         return UI->page == PAGE_MFX2 ? "Tape 2" : "Tape 1";
     return type == MFX_PRISM ? (UI->page == PAGE_MFX2 ? "Prism 2" : "Prism 1") : type == MFX_VHS ? "VHS" : "MFX";
@@ -392,7 +413,7 @@ unsigned master_info_knob(uint8_t *app)
         fw_set_screen(app, SCREEN_PAD_CONF, 0, 0);
         return CELL_GLOBAL;
     }
-    int t = fw_setting(SETTINGS, P_MFX);
+    int t = live_fw_setting(SETTINGS, P_MFX);
     int more = UI->page == PAGE_MFX && (t == MFX_PRISM || t == MFX_TAPE);
     UI->active = 0;
     fw_set_screen(app, SCREEN_TOOLS, 0, 0);
@@ -449,7 +470,7 @@ static inline float unit(float v)
 
 static inline float pct(unsigned param)
 {
-    return unit((float)fw_setting(SETTINGS, param) * 0.001f);
+    return unit((float)live_fw_setting(SETTINGS, param) * 0.001f);
 }
 
 static void vhs(float *l, float *r, int n)
@@ -470,10 +491,6 @@ static void vhs(float *l, float *r, int n)
 
 /* ---- Prism ---- */
 
-typedef void (*line_alloc_fn)(int *line, int floats);
-typedef uint32_t (*perm_alloc_fn)(uint32_t bytes, int one);
-#define fw_line_alloc ((line_alloc_fn)FN(0x0806aa80))
-#define fw_perm_alloc ((perm_alloc_fn)FN(0x0804436c))    /* bump allocator of the SDRAM pool; never freed */
 
 /*
  * Replaces the last of the delay constructor's three line allocations (bl FUN_0806aa80 @0x0805462a): runs once per
@@ -481,6 +498,7 @@ typedef uint32_t (*perm_alloc_fn)(uint32_t bytes, int one);
  */
 void stretch_alloc(uint8_t *master);   /* stretch.c */
 void j3_alloc(uint8_t *master);        /* j3.c */
+uint8_t *prism_mem(void);              /* the asm block below */
 
 void master_alloc(int *line, int floats)
 {
@@ -488,11 +506,12 @@ void master_alloc(int *line, int floats)
                                                                reset, then arm the watchdog's early wakeup. Here
                                                                because this is the one hook that runs once per boot,
                                                                and it runs before any audio block. */
-    fw_line_alloc(line, floats);
-    uint32_t mem = fw_perm_alloc(PRISM_BYTES + EXTRA_BYTES, 1);
+    ma_line_alloc(line, floats);
+    uint32_t mem = ma_perm_alloc(PRISM_BYTES + EXTRA_BYTES, 1);
     bkp_enable();
     PRISM_MEM = mem;
     PRISM_CHECK = mem ^ PRISM_KEY;
+    MB_CACHE = (uint32_t)prism_mem();                        /* read back: what master_block returns from here on */
     if (mem) {
         *(volatile uint32_t *)mem = 0;                       /* Prism and the LFOs start clean, whatever a reset left there */
         *(volatile uint32_t *)(mem + PRISM_BYTES) = 0;
@@ -505,18 +524,74 @@ void master_alloc(int *line, int floats)
     j3_alloc(mem ? (uint8_t *)mem : 0);                      /* j3.c: rename + Wavetable, after stretch's */
 }
 
-static uint8_t *prism_mem(void)
-{
-    uint32_t mem = PRISM_MEM;
-    return mem >= 0xc0000000u && mem < 0xc4000000u - PRISM_BYTES - EXTRA_BYTES && (mem ^ PRISM_KEY) == PRISM_CHECK ? (uint8_t *)mem : 0;
-}
-
-/* lfo.c: the same block (its part starts PRISM_BYTES in) */
-uint8_t *master_block(void)
-{
-    bkp_enable();
-    return prism_mem();
-}
+/*
+ * master_block (lfo.c and the others: the same block, their parts start PRISM_BYTES in) and prism_mem, in one asm
+ * block. master_block = MB_CACHE ? MB_CACHE : (bkp_enable(), prism_mem()):
+ *   - the cached answer: four instructions, no stack, no device read (about 70 calls an audio block);
+ *   - 0 (a rig that never runs master_alloc): od.c's bkp_enable inline (the same reads and writes of RCC_AHB4ENR and
+ *     PWR_CR1, in the same order: from RCC_AHB4ENR, PWR_CR1 = +0x320), then falls into prism_mem. No call and no
+ *     stack, so this path costs fewer instructions than 2.6's master_block (push, bl bkp_enable, pop, b prism_mem),
+ *     which paid no cache check.
+ * prism_mem is the C function it replaces, instruction for instruction (gcc -Os of: mem = PRISM_MEM; mem >= 0xc0000000
+ * && mem < 0xc4000000 - PRISM_BYTES - EXTRA_BYTES && (mem ^ PRISM_KEY) == PRISM_CHECK ? mem : 0). Clobbers r0-r3 and
+ * the flags only.
+ */
+_Static_assert(0xc4000000u - PRISM_BYTES - EXTRA_BYTES - 1u - 0xc0000000u == 0x03f6b6efu, "prism_mem's range literal");
+_Static_assert(PRISM_KEY == 0x5052534du, "prism_mem's key literal");   /* (PRISM_MEM / PRISM_CHECK: 0x38800f70 / 74) */
+__asm__(
+    "   .pushsection .text\n"
+    "   .syntax unified\n"
+    "   .thumb\n"
+    "   .align  1\n"
+    "   .global master_block\n"
+    "   .type   master_block, %function\n"
+    "   .thumb_func\n"
+    "master_block:\n"
+    "   ldr     r0, 1f\n"
+    "   ldr     r0, [r0]\n"                    /* MB_CACHE */
+    "   cbz     r0, 2f\n"
+    "   bx      lr\n"
+    "2: ldr     r3, 3f\n"                      /* none yet: bkp_enable, inline */
+    "   ldr     r2, [r3]\n"                    /* RCC_AHB4ENR */
+    "   lsls    r1, r2, #3\n"                  /* BKPRAMEN (bit 28) */
+    "   bmi     4f\n"
+    "   ldr     r2, [r3]\n"
+    "   orr     r2, r2, #0x10000000\n"
+    "   str     r2, [r3]\n"
+    "   ldr     r2, [r3]\n"                    /* the clock settles */
+    "4: ldr.w   r2, [r3, #0x320]\n"            /* PWR_CR1 */
+    "   lsls    r2, r2, #23\n"                 /* DBP (bit 8) */
+    "   bmi     5f\n"
+    "   ldr.w   r2, [r3, #0x320]\n"
+    "   orr     r2, r2, #0x100\n"
+    "   str.w   r2, [r3, #0x320]\n"
+    "   .size   master_block, .-master_block\n"
+    "   .global prism_mem\n"
+    "   .type   prism_mem, %function\n"
+    "   .thumb_func\n"
+    "prism_mem:\n"
+    "5: mov.w   r3, #0x38800000\n"
+    "   ldr     r2, 6f\n"
+    "   ldr.w   r0, [r3, #0xf70]\n"            /* PRISM_MEM */
+    "   add.w   r1, r0, #0x40000000\n"
+    "   cmp     r1, r2\n"
+    "   bhi     7f\n"
+    "   ldr.w   r2, [r3, #0xf74]\n"            /* PRISM_CHECK */
+    "   ldr     r3, 8f\n"
+    "   eors    r3, r0\n"
+    "   cmp     r3, r2\n"
+    "   it      ne\n"
+    "   movne   r0, #0\n"
+    "   bx      lr\n"
+    "7: movs    r0, #0\n"
+    "   bx      lr\n"
+    "   .align  2\n"
+    "1: .word   ma_cache\n"
+    "3: .word   0x580244e0\n"                  /* RCC_AHB4ENR */
+    "6: .word   0x03f6b6ef\n"                  /* 0xc4000000 - PRISM_BYTES - EXTRA_BYTES - 1 - 0xc0000000 */
+    "8: .word   0x5052534d\n"                  /* PRISM_KEY */
+    "   .size   prism_mem, .-prism_mem\n"
+    "   .popsection\n");
 
 static void prism(float bpm, float *l, float *r, int n)
 {
@@ -566,7 +641,7 @@ int master_on(void)
 #ifdef SLICE_DIAG
     sdiag_block();
 #endif
-    int type = fw_setting(SETTINGS, P_MFX);
+    int type = live_fw_setting(SETTINGS, P_MFX);
     bkp_enable();
     if (type != MFX_VHS && *VHS_MAGIC_AT == VHS_MAGIC)
         *VHS_MAGIC_AT = 0;
@@ -589,3 +664,4 @@ void master_fx(float bpm, float *l, float *r, int n)
     else
         vhs(l, r, n);
 }
+

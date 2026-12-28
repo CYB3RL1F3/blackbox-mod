@@ -1,5 +1,6 @@
 /* 2.6: what the FX edit steps keep between audio blocks in bank 2 (no click, gap or jump when an FX setting changes
-   while it sounds): j3.h J3_FXEDIT, in the J3 block (zeroed at boot). Audio task only. */
+   while it sounds): j3.h J3_FXEDIT, in the J3 block (zeroed at boot). Audio task only, but for rvf_boot (2.7), which
+   the boot writes before the scheduler starts. */
 #ifndef FXEDIT_H
 #define FXEDIT_H
 #include <stdint.h>
@@ -10,6 +11,8 @@ struct fxedit {
     uint8_t dly_type, dly_fade;      /* the delay's Type: the one played on (fx34.c dly_type_b2), its fade-out step */
     uint8_t comp_ran, comp_last;     /* the compressor model run this block / the block before (compm.c) */
     float room_len[8];               /* Room: where each line read at the end of the last block (fx2_room.c) */
+    uint8_t rvf_boot, rvf_core;      /* 2.7, the reverb's lines in fast RAM (fx2_room.c): the boot's targets ready or
+                                        not; the first core call of the boot seen, and whether it moved the lines */
 };
 _Static_assert(sizeof(struct fxedit) <= J3_FXEDIT_BYTES, "struct fxedit fits j3.h's J3_FXEDIT_BYTES");
 

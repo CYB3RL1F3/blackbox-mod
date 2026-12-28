@@ -134,9 +134,9 @@ check("every xml name is unique", len({l[3] for l in lists} | {n[4] for n in num
 e.stub(0x08093EF6, lambda: added.append((e.arg(1), e.arg(2))))
 e.call("comp_defaults", 0x24072000, 0xB4, 1)
 d = dict(added)
-check("defaults: Sweet 30 %, Doubler 0, Tape 0, Cassette 25 %, Tilt flat, Time 1/8, Mix 100 %; 43 global entries added in all (TAPESCAM's eleven, Monitoring On (2.6), Pre-roll, Groove, Theme, Live Mode, then the clipper's three)",
-      [d[i] for i in range(0x19D, 0x1A9)] == [1, 0, 1, 2, 300, 0, 0, 250, 500, 300, 3, 1000] and len(added) == 43 and len(d) == 43 and d.get(0x144) == 0 and d.get(0x145) == 0 and d.get(0x16E) == 1, added)
-check("stock has 41 global settings, ours add 42: 83 of the store's 96", 41 + len(added) - 1 == 83 and e.uc.mem_read(0x08094820, 2) == bytes.fromhex("6021"))
+check("defaults: Sweet 30 %, Doubler 0, Tape 0, Cassette 25 %, Tilt flat, Time 1/8, Mix 100 %; 44 global entries added in all (TAPESCAM's eleven, Clips Order Top to bottom (2.8), Monitoring On (2.6), Pre-roll, Groove, Theme, Live Mode, then the clipper's three)",
+      [d[i] for i in range(0x19D, 0x1A9)] == [1, 0, 1, 2, 300, 0, 0, 250, 500, 300, 3, 1000] and len(added) == 44 and len(d) == 44 and d.get(0x144) == 0 and d.get(0x145) == 0 and d.get(0x16E) == 1 and d.get(0x196) == 1, added)
+check("stock has 41 global settings, ours add 43: 84 of the store's 96", 41 + len(added) - 1 == 84 and e.uc.mem_read(0x08094820, 2) == bytes.fromhex("6021"))
 
 # --- the page
 LIST, CELL = 0x24074000, 0x24075000

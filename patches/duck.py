@@ -25,7 +25,7 @@ PATCHES = [
     hook(0x0805A138, 0x08056810, "env_mod_setup"),
     hook(0x08058C34, 0x0805623C, "env_mod_attach"),
     hook(0x0805A8DA, 0x0805623C, "env_mod_attach"),
-    # UI: pad modulation Source list grows from 8 to 17 entries (KEY, LFO2, LFO3, ENV, 4 duck shapes, SEQ)
+    # UI: pad modulation Source list grows from 8 to 17 entries (LFO2, LFO3, MOD SEQ, KEY, ENV, 4 duck shapes; src/duck.c)
     (0x0808CCC0, word(0x080ECD0C), word(NAMES)),      # parameter registration: names
     (0x080B6964, word(0x080ECD0C), word(NAMES)),      # knob page: names
     (0x0809A69C, word(0x080ECCFC), word(CODES)),      # app: list index -> source code
@@ -34,16 +34,21 @@ PATCHES = [
     (0x0808CB3E, bytes.fromhex("cdf800b0"), bytes.fromhex("11210091")),  # registration count: str fp(8),[sp] -> movs r1,#17; str r1,[sp]
     (0x080B67CC, bytes.fromhex("082b"), bytes.fromhex("112b")),          # knob page loop: cmp r3,#8 -> #17
     (0x080B7994, bytes.fromhex("0820"), bytes.fromhex("1120")),          # modulation screen loop: movne r0,#8 -> #17
-    # SEQ (V2.3, src/seqsrc.c): the 17th pad source, and the 7th of the delay / reverb list (param 0x54: none PTCH MODW
-    # MVOL MPAN CC, stock's table at 0x080eccd8 / names 0x080ecce4). That list's new tables go where stock's pad tables
-    # were (0x080eccfc codes, 0x080ecd0c names: 48 bytes no code reads since the pad list moved above), "SEQ" after them
+    # MOD SEQ (V2.3's SEQ, src/seqsrc.c): a pad source (src/duck.c), and one of the delay / reverb list (param 0x54:
+    # stock's none PTCH MODW MVOL MPAN CC, its table at 0x080eccd8 / names 0x080ecce4). That list's new tables go where
+    # stock's pad tables were (0x080eccfc codes, 0x080ecd0c names: 48 bytes no code reads since the pad list moved
+    # above), in the pad list's relative order (2.7, by request): none CC MOD SEQ PTCH MODW MVOL MPAN. "MOD SEQ", the one
+    # string both lists point at, goes in the last two words of stock's delay / reverb name table (0x080eccf4: no code
+    # reads that table since the registration below points at the new one); the four bytes after the new names (V2.3's
+    # "SEQ") are stock's again
     *[(a, word(0x080ECCD8), word(0x080ECCFC)) for a in (0x0809A6A8, 0x080B7B18)],   # app: index -> code; MOD page: code -> index
     (0x0808CCC8, word(0x080ECCE4), word(0x080ECD0C)),                    # registration: names
     (0x0808CB52, bytes.fromhex("0622"), bytes.fromhex("0722")),          # registration count: movs r2,#6 -> #7
     (0x080B7996, bytes.fromhex("0620"), bytes.fromhex("0720")),          # modulation screen loop, FX cells: moveq r0,#6 -> #7
-    (0x080ECCFC, STOCK[0x080ECCFC - BASE:0x080ECD2C - BASE],
-     struct.pack("<7H", 0, 0x19, 0x1A, 0x1C, 0x1D, 0x8000, 0x4000) + bytes(2)
-     + STOCK[0x080ECCE4 - BASE:0x080ECCFC - BASE] + struct.pack("<I", 0x080ECD28) + b"SEQ\0"),
+    (0x080ECCF4, STOCK[0x080ECCF4 - BASE:0x080ECD28 - BASE],
+     b"MOD SEQ\0" + struct.pack("<7H", 0, 0x8000, 0x4000, 0x19, 0x1A, 0x1C, 0x1D) + bytes(2)
+     + STOCK[0x080ECCE4 - BASE:0x080ECCE8 - BASE] + STOCK[0x080ECCF8 - BASE:0x080ECCFC - BASE] + struct.pack("<I", 0x080ECCF4)
+     + STOCK[0x080ECCE8 - BASE:0x080ECCF8 - BASE]),   # none CC "MOD SEQ" PTCH MODW MVOL MPAN
     # the delay / reverb slot setup: a SEQ slot gets its state there (rename_thunk.S seq_fx: stock's without bank 2)
     hook(0x0805218C, 0x080519E0, "seq_fx"),
     # LFO 2 / 3 (src/lfo.c): pad defaults, the pad store's size (stock 64, of which it uses 59; JOEBOX 2 96, CYBERBOX 110: below), the tab bar, page 3

@@ -26,11 +26,34 @@
  * task preempts this one, so a commit is whole on either side of a read). The decoder writes into the fresh LR_LOADED
  * lane lr_lane_load gives (not bound yet: nothing plays it), using xbuf as scratch for B (the loader and the writer both
  * run on the disk task, never at once); any error leaves that lane empty. It reads the name up to its 0 and no further.
+ *
+ * 2.7, a FREE take (loops LR_LOOPS_FREE: REC to REC in blocks): B is
+ *   0x20, mbind (u8: 0..15 a sequence, 16 the bar, 0xff none), varint mfrac (0..65535), varint T (its length in
+ *   blocks, 1..2^30), varint count (1..LR_TAKE_MAX), then the events as above (pos below T), then the u16 sum.
+ *   0x21 instead of 0x20: a KNOB take (loops LR_LOOPS_KNOB: Pitch, Start, Length, Loop Start / End, whose knob is an
+ *   int of the engine's pad, not an entry of the sum): each event's 32 bits are that int (any value), not a float.
+ * Its name fits xbuf ("lv", the "'" separators, the 0): written there as a 0x10 take is. Longer: written straight into
+ * the preset file here, with stock's f_write (0x08086a06) on the FIL the writer prints through (*0x24020084; Print
+ * holds nothing back: each run goes to f_write at once, 0x0804b216 / 0x0804b242), as ' src="lv' + base64 + '"' -
+ * the bytes attr_str would write, no separators (no Print run) - through the disk task's own buffer; the name returned is 0 and
+ * savexml.c's modsources writes no src of its own. While it reads, the take's buffer is pinned (lr_pin): a commit or a
+ * Clear meanwhile leaves its events and chunks as they were until the pin goes. No heap. The decoder reads such a name
+ * in two passes over its characters (the sum and the length, then the events into the buffer and the chunks it takes),
+ * with no buffer of B. "lv." is a slot that waits for its REC press (LR_CODE_PEND): no lane until then.
  */
 #include <stdint.h>
 #include "liverec.h"
 
 #define LR_VERSION 0x10u
+#define LR_VERSION_FREE 0x20u
+#define LR_VERSION_KNOB 0x21u           /* a free take of a knob setting (an int: no float rule on its events) */
+typedef int (*f_write_fn)(void *fil, const void *buf, unsigned n, unsigned *written);
+#define fw_f_write ((f_write_fn)0x08086a07u)
+#define FIL_PTR (*(void *volatile *)0x24020084u)   /* the FIL the preset writer prints through (savexml.c) */
+#define FIL_POS(f) (*(const volatile uint32_t *)((const uint8_t *)(f) + 0x38))
+#define DISK_BUF (*(char *const *)0x2401f7b8u)     /* the disk task's own buffer and its size (saveload.c): a command's to
+                                                      use, and the save's own code does not */
+#define DISK_BUF_SIZE (*(const uint32_t *)0x2401f7bcu)
 #define LR_LEN_MAX (1u << 30)
 #define LR_EXP 0x7f800000u      /* a float's exponent bits: all set = Inf or NaN */
 
@@ -144,12 +167,195 @@ static const char *encode(struct lr_pool *p, const volatile struct lr_lane *l)
     return p->xbuf;
 }
 
+/* ---- a free take (2.7) ---- */
+struct fe {
+    char *o, *beg, *end;    /* the next character; xbuf; the last place a character may go */
+    uint32_t acc;
+    unsigned nacc, run, mode;   /* mode 0: count only; 1: into xbuf ("'" every LR_SEP_EVERY); 2: streamed */
+    uint32_t raw, sum;
+    int bad;
+    unsigned stage, i;      /* where fe_take is: 0 the header, 1 event i, 2 done */
+    uint32_t pp, pb;        /* the event before */
+};
+#define FE_ROOM 32u         /* streamed: fe_take stops while xbuf has less room than an event's characters (<= 14) */
+
+static inline __attribute__((always_inline)) void fe_put(struct fe *f, char c)
+{
+    if (f->o >= f->end) {
+        f->bad = 1;
+        return;
+    }
+    *f->o++ = c;
+}
+
+static inline __attribute__((always_inline)) void fe_c(struct fe *f, uint32_t v)
+{
+    if (f->mode == 1 && !f->run--) {
+        fe_put(f, '\'');
+        f->run = LR_SEP_EVERY - 1u;
+    }
+    fe_put(f, b64[v & 63u]);
+}
+
+static __attribute__((noinline)) void fe_b(struct fe *f, uint32_t b)
+{
+    b &= 0xffu;
+    f->sum += b;
+    f->raw++;
+    if (!f->mode)
+        return;
+    f->acc = f->acc << 8 | b;
+    if (++f->nacc == 3) {
+        fe_c(f, f->acc >> 18);
+        fe_c(f, f->acc >> 12);
+        fe_c(f, f->acc >> 6);
+        fe_c(f, f->acc);
+        f->acc = 0;
+        f->nacc = 0;
+    }
+}
+
+static void fe_v(struct fe *f, uint32_t v)
+{
+    while (v >= 0x80u) {
+        fe_b(f, v | 0x80u);
+        v >>= 7;
+    }
+    fe_b(f, v);
+}
+
+struct ftake {
+    struct lr_pool *p;
+    struct lr_arena *a;
+    unsigned buf, n, mbind, mfrac;
+    uint32_t T;                       /* (mfrac's bit 16: a knob take, its events any int; else floats, no Inf / NaN) */
+};
+
+/* B of a free take through f (every byte, then the base64 tail); 0 if it breaks a rule of the format. Streamed (mode
+   2) it returns 1 with f->stage below 2 when xbuf is nearly full: the caller writes it out and calls again (the file
+   writes come from the caller's frame, not from down here) */
+static int fe_take(const struct ftake *t, struct fe *f)
+{
+    if (!f->stage) {
+        fe_b(f, t->mfrac >> 16 ? LR_VERSION_KNOB : LR_VERSION_FREE);
+        fe_b(f, t->mbind);
+        fe_v(f, t->mfrac & 0xffffu);
+        fe_v(f, t->T);
+        fe_v(f, t->n);
+        f->stage = 1;
+        f->i = f->pp = f->pb = 0;
+    }
+    for (; f->i < t->n; f->i++) {
+        if (f->mode == 2 && f->o + FE_ROOM > f->end)
+            return !f->bad;
+        unsigned i = f->i;
+        const volatile u32_alias *w = (const volatile u32_alias *)lr_ev_at(t->p, t->a, t->buf, i);
+        uint32_t pos = w[0], bits = w[1];
+        if (pos < f->pp || pos >= t->T || (!i && pos) || (!(t->mfrac >> 16) && (bits & LR_EXP) == LR_EXP))
+            return 0;
+        fe_v(f, pos - f->pp);
+        fe_v(f, lr_zz((int32_t)(bits - f->pb)));
+        f->pp = pos;
+        f->pb = bits;
+        if (f->bad)
+            return 0;
+    }
+    f->stage = 2;
+    uint32_t s = f->sum;
+    fe_b(f, s);
+    fe_b(f, s >> 8);
+    if (f->nacc == 1) {
+        fe_c(f, f->acc >> 2);
+        fe_c(f, f->acc << 4);
+    } else if (f->nacc == 2) {
+        fe_c(f, f->acc >> 10);
+        fe_c(f, f->acc >> 4);
+        fe_c(f, f->acc << 2);
+    }
+    return !f->bad;
+}
+
+static const char src_open[] = " src=\"lv";
+static const char src_close[] = "\"";
+
+static const char *free_name(struct lr_pool *p, volatile struct lr_lane *l)
+{
+    struct ftake t;
+    struct fe f;
+    t.p = p;
+    t.a = lr_arena_of(p);
+    for (unsigned k = 0;; k++) {
+        uint32_t s = l->serial;
+        barrier();
+        t.buf = l->buf;
+        t.n = l->count;
+        t.T = l->len;
+        t.mbind = l->mbind;
+        t.mfrac = l->mfrac | (l->loops == LR_LOOPS_KNOB ? 0x10000u : 0u);
+        if (l->take != LR_TAKE || !t.n || t.n > LR_TAKE_MAX || t.buf >= LR_BUFS || !t.T || t.T > LR_LEN_MAX ||
+            (t.n > LR_CAP && !t.a) || (t.mbind > LR_BAR && t.mbind != 0xffu))
+            return lv_none;
+        lr_pin(t.a, 0, t.buf);        /* its events and chunks stay as they are while they are read */
+        barrier();
+        if (l->serial == s)
+            break;
+        lr_unpin(t.a, 0);
+        if (k)
+            return lv_none;
+    }
+    const char *r = lv_none;
+    void *fil;
+    f.o = f.beg = f.end = 0;
+    f.acc = f.nacc = f.raw = f.sum = 0;
+    f.run = LR_SEP_EVERY;
+    f.mode = f.stage = 0;
+    f.bad = 0;
+    if (fe_take(&t, &f)) {
+        uint32_t chars = (f.raw * 4u + 2u) / 3u, total = 2u + chars + (chars - 1u) / LR_SEP_EVERY + 1u;
+        f.beg = f.o = p->xbuf;
+        f.acc = f.nacc = f.raw = f.sum = 0;
+        f.run = LR_SEP_EVERY;
+        f.stage = 0;
+        if (total <= LR_XBUF) {       /* the name: as a 0x10 take's */
+            f.end = p->xbuf + LR_XBUF - 1u;
+            f.mode = 1;
+            *f.o++ = 'l';
+            *f.o++ = 'v';
+            if (fe_take(&t, &f)) {
+                *f.o = 0;
+                r = p->xbuf;
+            }
+        } else if ((fil = FIL_PTR) != 0) {   /* streamed: the attribute written here, no name returned */
+            unsigned w = 0;
+            /* through stock's disk buffer: FatFs hands whole sectors to the SD's DMA where they lie, and that one is
+               uncached and at a word's address (xbuf is neither: under a sector a write, FatFs copies it) */
+            char *b = DISK_BUF ? DISK_BUF : p->xbuf;
+            unsigned room = DISK_BUF ? DISK_BUF_SIZE & ~511u : 511u;
+            f.mode = 2;
+            fw_f_write(fil, src_open, sizeof src_open - 1u, &w);
+            for (int more = 1; more;) {   /* (checked by the first pass: it cannot break a rule now) */
+                f.o = f.beg = b + (DISK_BUF ? FIL_POS(fil) & 511u : 0u);
+                f.end = b + room;
+                more = fe_take(&t, &f) && f.stage < 2;
+                if (f.o > f.beg)
+                    fw_f_write(fil, f.beg, (unsigned)(f.o - f.beg), &w);
+            }
+            fw_f_write(fil, src_close, sizeof src_close - 1u, &w);
+            r = 0;
+        }
+    }
+    lr_unpin(t.a, 0);
+    return r;
+}
+
 const char *lr_xml_name(uint32_t code)
 {
     volatile struct lr_lane *l = lr_lane_of(code);
     struct lr_pool *p = lr_pool(0);
     if (!l || !p)
         return lv_none;
+    if (LR_IS_FREE(l->loops))
+        return free_name(p, l);
     for (unsigned k = 0;; k++) {
         uint32_t s = l->serial;
         barrier();
@@ -265,13 +471,136 @@ static void decode(struct lr_pool *p, volatile struct lr_lane *l, const char *s)
     l->serial = l->serial + 1u;
 }
 
+/* ---- a free take (2.7): read in two passes over the characters, no buffer of B ---- */
+struct br {
+    const char *s;
+    uint32_t acc;
+    unsigned nb;
+    int bad;
+};
+
+static int br_byte(struct br *r)      /* the next byte of B, -1 at the end (or a bad character: bad) */
+{
+    while (r->nb < 8u) {
+        uint32_t c = (uint8_t)*r->s;
+        if (!c)
+            return -1;
+        r->s++;
+        if (c == '\'')
+            continue;
+        uint32_t v = b64_val(c);
+        if (v > 63u) {
+            r->bad = 1;
+            return -1;
+        }
+        r->acc = r->acc << 6 | v;
+        r->nb += 6;
+    }
+    r->nb -= 8;
+    int b = (int)(r->acc >> r->nb) & 0xff;
+    r->acc &= (1u << r->nb) - 1u;
+    return b;
+}
+
+static uint32_t br_v(struct br *r, uint32_t *left)   /* a varint within the `left` bytes before the sum */
+{
+    uint32_t v = 0;
+    for (unsigned k = 0; k < 5; k++) {
+        int b = *left ? br_byte(r) : -1;
+        if (b < 0 || (k == 4 && b > 0x0f)) {
+            r->bad = 1;
+            return 0;
+        }
+        --*left;
+        v |= ((uint32_t)b & 0x7fu) << (7 * k);
+        if (!(b & 0x80))
+            return v;
+    }
+    r->bad = 1;
+    return 0;
+}
+
+static void decode_free(struct lr_pool *p, volatile struct lr_lane *l, const char *s)
+{
+    struct br r = {s, 0, 0, 0};
+    uint32_t n = 0, sum = 0, w0 = 0, w1 = 0;
+    for (int b; (b = br_byte(&r)) >= 0; n++) {   /* pass 1: the length and the sum */
+        if (n >= 2)
+            sum += w0;
+        w0 = w1;
+        w1 = (uint32_t)b;
+    }
+    if (r.bad || r.nb >= 6 || r.acc || n < 9 || (w0 | w1 << 8) != (sum & 0xffffu))
+        return;
+    uint32_t left = n - 2u, buf = l->buf;
+    r.s = s;
+    r.acc = r.nb = 0;
+    int v0 = br_byte(&r), mb = br_byte(&r);
+    left -= 2u;
+    uint32_t mfrac = br_v(&r, &left), T = br_v(&r, &left), cnt = br_v(&r, &left);
+    uint32_t exp = v0 == (int)LR_VERSION_KNOB ? 0u : LR_EXP;
+    if ((v0 & ~1) != (int)LR_VERSION_FREE || (mb > (int)LR_BAR && mb != 0xff) || r.bad || mfrac > 0xffffu || !T ||
+        T > LR_LEN_MAX || !cnt || cnt > LR_TAKE_MAX || buf >= LR_BUFS)
+        return;
+    struct lr_arena *a = cnt > LR_CAP ? lr_arena(1) : 0;
+    if (cnt > LR_CAP && !a)
+        return;                       /* no room for the arena: the lane stays empty */
+    uint32_t pp = 0, pb = 0, taken = 0, i = 0;
+    for (; i < cnt; i++) {
+        uint32_t d = br_v(&r, &left), z = br_v(&r, &left);
+        if (r.bad || d >= T - pp || (!i && d))
+            break;
+        pp += d;
+        pb += (uint32_t)lr_unzz(z);
+        if (exp && (pb & LR_EXP) == LR_EXP)
+            break;
+        if (i >= LR_CAP && !((i - LR_CAP) & (LR_CHUNK - 1u))) {
+            int c = lr_chunk_take(a);
+            if (c < 0)
+                break;
+            a->list[buf][taken++] = (uint8_t)c;
+        }
+        volatile u32_alias *w = (volatile u32_alias *)lr_ev_at(p, a, buf, i);
+        w[0] = pp;
+        w[1] = pb;
+    }
+    if (i < cnt || left) {
+        lr_chunks_free(a, buf, LR_CAP + taken * LR_CHUNK);
+        return;
+    }
+    l->loops = (uint8_t)(exp ? LR_LOOPS_FREE : LR_LOOPS_KNOB);
+    l->bind = (uint8_t)LR_SECS;
+    l->len = T;
+    l->start = LR_START_NOW;          /* it starts where it is first played */
+    l->mbind = (uint8_t)mb;
+    l->mfrac = (uint16_t)mfrac;
+    l->count = (uint16_t)cnt;
+    barrier();
+    l->take = LR_TAKE;
+    l->serial = l->serial + 1u;
+}
+
+/* the first byte of B (its version), -1 if there is none */
+static int first_byte(const char *s)
+{
+    struct br r = {s, 0, 0, 0};
+    return br_byte(&r);
+}
+
 uint32_t lr_xml_code(const char *name)
 {
+    if (name[2] == '.' && !name[3]) { /* a slot waiting for its REC press: reserved after the load (lr_frame) */
+        lr_pool(1);
+        return LR_CODE_PEND;
+    }
     int k = lr_lane_load();
     struct lr_pool *p = lr_pool(0);
     if (k < 0 || k >= (int)LR_LANES || !p)
         return LR_CODE_NOLANE;
     volatile struct lr_lane *l = &p->lane[k];
-    decode(p, l, name + 2);
+    if ((first_byte(name + 2) & ~1) == (int)LR_VERSION_FREE)   /* 0x20 / 0x21 */
+        decode_free(p, l, name + 2);
+    else
+        decode(p, l, name + 2);
     return LR_CODE(k, l->gen);
 }

@@ -11,12 +11,12 @@ task writing settings.tml); a reboot that reads that file back with stock's own 
 boot at 0x080a2398); the GUI frame (wt_poll_b2 -> mon_frame) and the audio block (-> mon_block); a pad playing a WAV.
 Under emu (test_monitor.py's rig): the status bar's progress box drawn by stock's code and by the readout's, against the
 stock image's own box.
-Checked: the row on Tools Main after Theme (with bank 2 only), registered as Live Mode is (an Off / On list, saved in
-settings.tml as "monitoring"); On by default, on a fresh card and whenever settings.tml has no value or another value
-than 0; a turn writes the setting and saves settings.tml as a turn of Theme does; Off survives a reboot; Off: the box is
-stock's (its vtable, its pixels, playing / stopped / red figures), no readout, the audio side's work skipped (a cost
-ceiling); On: the readout as 2.6 (test_monitor.py); without bank 2 no row, no registration, no readout; audio the same
-bytes On and Off.
+Checked: the row on Tools Main after Theme, before 2.8's Clips Order (with bank 2 only), registered as Live Mode is (an
+Off / On list, saved in settings.tml as "monitoring"); On by default, on a fresh card and whenever settings.tml has no
+value or another value than 0; a turn writes the setting and saves settings.tml as a turn of Theme does; Off survives a
+reboot; Off: the box is stock's (its vtable, its pixels, playing / stopped / red figures), no readout, the audio side's
+work skipped (a cost ceiling); On: the readout as 2.6 (test_monitor.py); without bank 2 no row, no registration, no
+readout; audio the same bytes On and Off.
 NOT checked: the panel itself (the owner's unit).
 """
 import os
@@ -39,7 +39,8 @@ B2 = open("out/bank2.bin", "rb").read()
 B2LO = 0x08100000
 APP, DISK, SCRATCH = fwrig.APP, fwrig.DISK_OBJ, fwrig.SCRATCH
 SET = APP + 0x8C90
-P_MON, P_LIVE, P_THEME = 0x16E, 0x1F0, 0x144
+P_MON, P_LIVE, P_THEME, P_GORD = 0x16E, 0x1F0, 0x144, 0x196
+R_MON = 12                                            # Monitoring's row: right after Theme, Clips Order (2.8) after it
 MAIN = [0xBA, 0x1DB, 0xB4, 0xBB, 0xBC, 0xBD, 0x7F, 0xCD, 0xF6, 0xF7, 0x19B, 0x144]   # Tools Main (patches/master.py)
 SCR_TOOLS, SCR_GRID = 0x25, 0x2C
 TOOLS_OFF, LIST_OFF = 0x1FA58, 0x218                  # GUI + 0x1fa58 the Tools view, + 0x218 its list widget
@@ -252,8 +253,8 @@ check(f"registered as Live Mode is (its sibling Off / On setting): an Off / On l
       f"'monitoring' ({mon})", mon is not None and live is not None and mon[0] == live[0] and mon[1:] ==
       ("Monitoring:", ["Off", "On"], "monitoring") and live[2] == ["Off", "On"], (mon, live))
 main = u.tools_tab(0)
-check("Tools Main: stock's twelve rows (Headphone .. Theme), then Monitoring, On", [r for r, _ in main] == MAIN + [P_MON]
-      and main[-1][1] == 1, [(hex(r), v) for r, v in main])
+check("Tools Main: stock's twelve rows (Headphone .. Theme), then Monitoring, On, then Clips Order", [r for r, _ in main] ==
+      MAIN + [P_MON, P_GORD] and main[R_MON][1] == 1, [(hex(r), v) for r, v in main])
 tabs_b2 = [[r for r, _ in u.tools_tab(t)] for t in (1, 2, 3)]
 check("the box shows the readout (mon_vt on it, a text worked out)",
       u.r32(u.gui + BAR) == mon_vt and u.mon()[M_TEXT] != 0, (hex(u.r32(u.gui + BAR)), u.mon()[M_TEXT:]))
@@ -273,8 +274,8 @@ u.uc.hook_del(h)
 f_off = u.saved()
 rows_off = u.rows()
 check("turned Off: the setting 0, the row reads 0 (Off), settings.tml saved with monitoring=\"0\" by stock's set path",
-      u.setting() == 0 and rows_off[-1] == (P_MON, 0) and f_off is not None and b'monitoring="0"' in f_off,
-      (u.setting(), rows_off[-1:], f_off is not None))
+      u.setting() == 0 and rows_off[R_MON] == (P_MON, 0) and f_off is not None and b'monitoring="0"' in f_off,
+      (u.setting(), rows_off[R_MON:], f_off is not None))
 u.turn(11, 2)
 f_theme = u.saved()
 check("Theme turned the same way: set and settings.tml saved the same way (the siblings' feedback)",
@@ -341,7 +342,7 @@ check("rebooted with the Off file (stock's settings request): Monitoring Off, th
       b.setting() == 0 and b.r32(b.gui + BAR) == BAR_VT and b.mon()[M_TEXT] == 0 and b.mon()[M_HOT] == MON_OFF,
       (b.setting(), hex(b.r32(b.gui + BAR)), b.mon().hex()))
 rows_b = b.tools_tab(0)
-check("... and Tools Main shows it Off", rows_b[-1] == (P_MON, 0), rows_b[-1:])
+check("... and Tools Main shows it Off", rows_b[R_MON] == (P_MON, 0), rows_b[R_MON:])
 for what, data, want in (("no 'monitoring' attribute (a file from before 2.6)", f_off.replace(b' monitoring="0"', b""), 1),
                          ('monitoring="7"', f_off.replace(b'monitoring="0"', b'monitoring="7"'), 7),
                          ('monitoring="-1"', f_off.replace(b'monitoring="0"', b'monitoring="-1"'), -1),
@@ -357,7 +358,7 @@ for what, data, want in (("no 'monitoring' attribute (a file from before 2.6)", 
     check(f"settings.tml with {what}: value {v}, Monitoring {'On' if want else 'Off'}", v == want and on == (want != 0),
           (v, on))
     # the row shows the state the readout uses (On for any value but 0), not stock's clamp of the raw value
-    row = b.tools_tab(0)[-1]
+    row = b.tools_tab(0)[R_MON]
     check(f"... and Tools Main's row reads {'On' if want else 'Off'}, as the readout", row == (P_MON, int(want != 0)), row)
 
 # a hand-edited value, then turned on the row: Off saves 0, On saves 1, exactly as from a stock value
@@ -372,8 +373,8 @@ f_t1 = b.saved()
 check("from monitoring=\"-1\" (row On): turned Off saves monitoring=\"0\", turned On again saves monitoring=\"1\"; "
       "the setting 0 then 1, the readout Off then On",
       f_t0 is not None and b'monitoring="0"' in f_t0 and f_t1 is not None and b'monitoring="1"' in f_t1
-      and b.setting() == 1 and b.rows()[-1] == (P_MON, 1) and b.r32(b.gui + BAR) == mon_vt,
-      (f_t0 is not None, f_t1 is not None, b.setting(), b.rows()[-1:]))
+      and b.setting() == 1 and b.rows()[R_MON] == (P_MON, 1) and b.r32(b.gui + BAR) == mon_vt,
+      (f_t0 is not None, f_t1 is not None, b.setting(), b.rows()[R_MON:]))
 
 # ---- without bank 2: no row, no registration, no readout
 n = Unit(b2live=False)

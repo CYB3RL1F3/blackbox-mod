@@ -1,13 +1,15 @@
-"""Granular resampler and Keyframe playhead, CPU only (CYBERBOX 2.6: src/gran_b2.c gran_rs_b2, src/stretch_dsp.c
-kf_render), on the patched image. No sample changes.
+"""Granular resampler and Keyframe playhead, CPU only (CYBERBOX 2.6, 2.8: src/gran_b2.c, src/stretch_dsp.c kf_render), on
+the patched image. No sample changes.
 
- A gran_rs_b2 (bank 2, the granular voice's two resampler calls in one pass): the two channels' kernels interleaved, the
-   kernel's coefficients computed once per source index (a pitched-down grain reuses them while the index stays), and
-   an overlap check that hands any call whose outputs overlap the samples it reads to stock's own two calls.
-   Held against stock's code in the same emulator (stock's call bytes written back) and against the image without
-   bank 2, on random input (rates -24..+24 semitones, mostly pitched down, NaN / denormal samples) and on overlapping
-   buffers; then its cost: instructions, and the cycles of a static in-order dual-issue Cortex-M7 scoreboard over the
-   instructions it ran (FP latencies 3 / fma 4, loads 2; the scratch model the 2.6 research used, reduced to this loop).
+ A gran_grain_b2 (bank 2, the grain renderer; 2.8, until 2.7 its resampler alone, gran_rs_b2): the two channels' kernels
+   interleaved, the kernel's coefficients computed once per source index (a pitched-down grain reuses them while the index
+   stays), an overlap check that hands any grain whose resampled outputs overlap the samples it reads to stock's own two
+   calls, and the mix without a division a frame. Held against stock's code in the same emulator (stock's call bytes
+   written back) and against the image without bank 2, on random input (rates -24..+24 semitones, mostly pitched down,
+   NaN / denormal samples) and on overlapping buffers (tools/diff_gran.py's rig: the whole renderer, from the voice's
+   call); then the cost of its stages, between the same two calls of stock's getters on both sides: instructions, and the
+   cycles of a static in-order dual-issue Cortex-M7 scoreboard over the instructions it ran (FP latencies 3 / fma 4,
+   loads 2; the scratch model the 2.6 research used, reduced to this loop).
  B kf_render (bank 2, Clip Stretch model Keyframe): the playhead held in registers between keyframe windows. Every
    read of the Keyframe runs below (stereo and mono, five rates, splices included) is pinned to the base image's
    output bytes (2.6 before the change), and its cost per frame must stay under a ceiling the base exceeds; without bank
@@ -23,13 +25,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, "tools")
+import diff_gran as D
 import fwrig
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from capstone.arm import ARM_OP_REG
-from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE
-from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
-                               UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11, UC_ARM_REG_S0,
-                               UC_ARM_REG_SP)
+from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R11, UC_ARM_REG_S0, UC_ARM_REG_SP
 
 fails = 0
 T0 = time.time()
@@ -142,98 +144,47 @@ def model_cycles(uc, trace):
     return cyc + 1 + extra
 
 
-# ---------------------------------------------------------------- A: gran_rs_b2
-s = fwrig.Sim(fwrig.IMAGE, True, {f"g{k}.wav": fwrig.wav16(48000 * 20, seed=k + 3) for k in range(3)})
-assert s.ok
-e, uc = s.e, s.uc
-sym = e.sym
-STOCK_RS = bytes.fromhex("08f038fa")          # bl 0x080603ec @0x08057f78
-STOCK_FILL = bytes.fromhex("9fed010a")        # vldr s0, [pc, #4] @0x0805f614
+# ---------------------------------------------------------------- A: gran_grain_b2
 img = open(fwrig.IMAGE, "rb").read()
 at = lambda a, n: img[a - 0x08040000:a - 0x08040000 + n]
-HAVE = "gran_rs_b2" in sym and "gran_rs" in sym
-check("A: the patched image calls gran_rs at 0x08057f78, its bank 2 half gran_rs_b2 in bank 2; stock's second call "
-      "(bl 0x080603ec @0x08057f92, the overlap fallback's) untouched",
-      HAVE and at(0x08057F78, 4) != STOCK_RS and 0x08100000 <= sym.get("gran_rs_b2", 0) < 0x081C0000
-      and at(0x08057F92, 4) == bytes.fromhex("08f02bfa"))
-for _ in range(8):
-    assert s.step(gui=True), s.b.crashes
-MEM = 0x71000000
-while any(lo < MEM + 0x40000 and MEM <= hi for lo, hi, _p in uc.mem_regions()):
-    MEM += 0x01000000
-uc.mem_map(MEM, 0x40000)
-FRAME = (s.audio_sp - 0x600) & ~7
-MAGIC_AT = 0x2405FFD0                          # cpu.c M->magic: anything else and b2_live() says no
-B2LO = sym["gran_rs_b2"] & ~1
-B2HI = B2LO + 0x400
-INFO, CNT, TRACE, TRON = {}, [0], [], [False]
-
-
-def onb(u, a, sz, _):
-    k = INFO.get((a, sz))
-    if k is None:
-        k = INFO[(a, sz)] = len(list(MD.disasm_lite(bytes(u.mem_read(a, sz)), a))) or 1
-    CNT[0] += k
-
-
-def onc(u, a, sz, _):
-    if TRON[0]:
-        TRACE.append(a)
-
-
-hb = uc.hook_add(UC_HOOK_BLOCK, onb)
-hc = uc.hook_add(UC_HOOK_CODE, onc, begin=B2LO, end=B2HI)
-uc.ctl_flush_tb()
-
-
-def flash(a, b):
-    uc.mem_write(a, b)
-    uc.ctl_remove_cache(a, a + len(b))
-
-
-def mode(m):
-    """'new': the image with bank 2; 'off': bank 2 absent for b2_live(); 'stock': stock's call bytes written back"""
-    flash(0x08057F78, STOCK_RS if m == "stock" else at(0x08057F78, 4))
-    flash(0x0805F614, STOCK_FILL if m == "stock" else at(0x0805F614, 4))
-    if m == "off":
-        mode.magic = e.r32(MAGIC_AT)
-        e.w32(MAGIC_AT, 0)
-    elif hasattr(mode, "magic"):
-        e.w32(MAGIC_AT, mode.magic)
-        del mode.magic
-
-
-CALLEE = (UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10,
-          UC_ARM_REG_R11, UC_ARM_REG_SP)
+rig = D.Rig(fwrig.IMAGE)
+sym = rig.sym
+HAVE = "gran_grain_b2" in sym and "gran_grain" in sym
+check("A: the patched image calls gran_grain at 0x08058086, its bank 2 half gran_grain_b2 in bank 2; stock's two resampler "
+      "calls (bl 0x080603ec @0x08057f78, @0x08057f92) untouched",
+      HAVE and at(D.CALL, 4) != D.STOCK_CALL and 0x08100000 <= sym.get("gran_grain_b2", 0) < 0x081C0000
+      and at(0x08057F78, 4) == bytes.fromhex("08f038fa") and at(0x08057F92, 4) == bytes.fromhex("08f02bfa"))
 WORDS = 0x1F00
 
 
-def resample(case, m, lay=(0, 0x8000, 0x10000, 0x14000), trace=False):
-    """FUN_08057db8 from 0x08057f5a to 0x08057f96 (after the second call). lay: byte offsets in MEM of the left source,
-    right source, left output, right output (they may overlap). -> ok, instructions, everything the calls leave"""
-    n, lim, rate, ph, srcl, srcr = case
-    mode(m)
-    SL, SR, DL, DR = (MEM + o for o in lay)
-    V = MEM + 0x30000
-    uc.mem_write(MEM, b"\xC3" * 0x30000)
-    uc.mem_write(SL, srcl)
-    uc.mem_write(SR, srcr)
-    uc.mem_write(V, bytes(range(256)))
-    uc.mem_write(V + 0x20, struct.pack("<f", ph) if not isinstance(ph, bytes) else ph)
-    uc.mem_write(V + 0x24, struct.pack("<f", rate))
-    fr = bytearray(random.Random(n).randrange(256) for _ in range(0x60))
-    struct.pack_into("<IIIII", fr, 0x14, n, 0x11111111, 0x22222222, 0x33333333, 0x44444444)
-    struct.pack_into("<IIII", fr, 0x24, SL, SR, DL, DR)
-    uc.mem_write(FRAME, bytes(fr))
-    for r, v in zip(CALLEE, (V, 0x55, lim, 0, 0x88, 0x99, 0xAA, 0xBB)):
-        uc.reg_write(r, v)
-    CNT[0] = 0
-    TRACE.clear()
-    TRON[0] = trace
-    ok = s.b.run(0x08057F5A, 0x08057F96, FRAME, 200_000, "gran")
-    TRON[0] = False
-    return ok, CNT[0], (bytes(uc.mem_read(FRAME, 0x60)), bytes(uc.mem_read(MEM, 0x30000)),
-                        bytes(uc.mem_read(V, 0x100)), [uc.reg_read(r) for r in CALLEE])
+def grain(n, lim, rate, ph, srcl, srcr, lay=(0, 0x8000, 0x10000, 0x14000)):
+    """one grain of n frames whose resampler reads at most lim samples (its calls' limit). lay: byte offsets of the left
+    source, right source, left output, right output (they may overlap)"""
+    image = bytearray(b"\xC3" * D.SIZE)
+    b = D.BUF - D.MEM
+    for o, src in zip(lay, (srcl, srcr)):
+        image[b + o:b + o + len(src)] = src[:D.SIZE - b - o]
+    return D.case(bytes(image[:D.SIZE]), n=n, room=lim, rate=rate, phase=ph if isinstance(ph, float) else struct.unpack("<I", ph)[0],
+                  at=[o // 4 for o in lay] + [None, None], what="granclip")
+
+
+def same(c, modes=("new", "off")):
+    a = rig.run(c, "stock")
+    return a[0] is True and all(rig.run(c, m) == a for m in modes)
+
+
+def stage(c, m, name):
+    """-> (got to its end, instructions, the addresses that ran) of one stage: 'resample', from stock's getter of the
+    resampler's buffers to that of the output's, or 'mix', from there to the end"""
+    ok = rig.run(c, m)[0]
+    tr = []
+    for st, a, sz in rig.trace:
+        e_ = a + sz
+        while st == name and a < e_:
+            tr.append(a)
+            a += decoded(rig.uc, a)[3]
+    assert len(tr) == rig.count.get(name, 0)
+    return ok is True, len(tr), tr
 
 
 R = random.Random(2612)
@@ -246,7 +197,7 @@ def rnd_src(k, words=WORDS):
 
 
 cases = []
-for k in range(140):
+for k in range(420):
     if k % 4 == 0:
         st = R.uniform(0, 24)                  # pitched up
     elif k % 4 == 3:
@@ -260,15 +211,18 @@ for k in range(140):
     ph = R.random() if k % 13 else R.choice((0.0, 0.99999994, struct.pack("<I", 0x7FC00000), 1.5))
     cases.append((n, lim, rate, ph, rnd_src(k), rnd_src(k + 1)))
 bad, cost = [], [0, 0, 0]
+rig.meter(True)
 for i, c in enumerate(cases):
-    a, b, d = resample(c, "stock"), resample(c, "new"), resample(c, "off")
-    if not (a[0] and b[0] and d[0] and a[2] == b[2] == d[2]):
-        bad.append((i, c[:3], a[0], b[0], d[0]))
-    cost[0] += a[1]; cost[1] += b[1]; cost[2] += d[1]
-check(f"A1: {len(cases)} random calls (-24..+24 semitones, three in four pitched down; n 0..256; limits cut short, -1; "
-      "NaN / denormal samples and phases): both outputs, both indexes and phases, the frame, the callee-saved registers "
-      "and all memory around them bit for bit stock's, with bank 2 and without", not bad, bad[:4])
-print(f"  (instructions: stock {cost[0]:,}, with bank 2 {cost[1]:,}, without {cost[2]:,})")
+    g = grain(*c)
+    r = [(rig.run(g, m), rig.count.get("resample", 0)) for m in ("stock", "new", "off")]
+    if not (r[0][0][0] is True and r[0][0] == r[1][0] == r[2][0]):
+        bad.append((i, c[:3], [x[0][0] for x in r]))
+    cost = [k + x[1] for k, x in zip(cost, r)]
+rig.meter(False)
+check(f"A1: {len(cases)} random grains (-24..+24 semitones, three in four pitched down; n 0..256; limits cut short, -1; "
+      "NaN / denormal samples and phases): the resampled channels, the outputs, the grain with its index and phase, the "
+      "callee-saved registers and all memory around them bit for bit stock's, with bank 2 and without", not bad, bad[:4])
+print(f"  (instructions of the resampler's stage: stock {cost[0]:,}, with bank 2 {cost[1]:,}, without {cost[2]:,})")
 
 # outputs overlapping the samples read: stock's own two calls (the left call ends before the right one starts)
 OVL = [("left output on the right source", (0, 0x8000, 0x8000 + 0x40, 0x14000)),
@@ -283,8 +237,7 @@ for name, lay in OVL:
         rate = (0.5, 0.7071, 0.9, 1.0001, 1.5, 2.0)[k]
         n = 128
         c = (n, int(n * rate) + 8, rate, R.random(), rnd_src(k), rnd_src(k + 1))
-        a, b = resample(c, "stock", lay), resample(c, "new", lay)
-        if not (a[0] and b[0] and a[2] == b[2]):
+        if not same(grain(*c, lay)):
             bad.append((name, rate))
 check(f"A2: outputs overlapping the samples read ({len(OVL)} layouts x 6 rates): everything bit for bit stock's two "
       "calls", not bad, bad[:4])
@@ -299,8 +252,7 @@ for name, lay in SAME:
     for rate in (0.5, 0.7071):
         for k in range(3):
             c = (128, int(128 * rate) + 8, rate, (0.1, 0.6, R2.random())[k], src2(), src2())
-            a, b, d = resample(c, "stock", lay), resample(c, "new", lay), resample(c, "off", lay)
-            if not (a[0] and b[0] and d[0] and a[2] == b[2] == d[2]):
+            if not same(grain(*c, lay)):
                 bad.append((name, rate, k))
 check(f"A2b: a channel's output 2 samples into its own source ({len(SAME)} layouts x rates 0.5, 0.7071 x 3 phases): "
       "everything bit for bit stock's two calls, with bank 2 and without", not bad, bad[:4])
@@ -330,8 +282,7 @@ bad = []
 for name, lay in A2C:
     for rate in (0.5, 0.7071, 1.5, 2.0, 4.0):
         c = (128, int(128 * rate) + 8, rate, R7.random(), src7(), src7())
-        a, b, d = resample(c, "stock", lay(rate)), resample(c, "new", lay(rate)), resample(c, "off", lay(rate))
-        if not (a[0] and b[0] and d[0] and a[2] == b[2] == d[2]):
+        if not same(grain(*c, lay(rate))):
             bad.append((name, rate))
 check(f"A2c: outputs in the upper half of a source's read range (4 output/source pairs), the right output on a source "
       f"only past the left output's end (4 layouts) x 5 rates 0.5..4: everything bit for bit stock's two calls, with "
@@ -339,45 +290,51 @@ check(f"A2c: outputs in the upper half of a source's read range (4 output/source
 # just apart: the one-pass loop runs (fewer instructions than stock's two calls) and still matches
 lay = (0, 0x8000, 0x8000 + 4 * (136 + 4), 0x14000)
 c = (128, 136, 1.0001, 0.25, rnd_src(1), rnd_src(2))
-a, b = resample(c, "stock", lay), resample(c, "new", lay)
+rig.meter(True)
+c = grain(*c, lay)
+a, b = stage(c, "stock", "resample"), stage(c, "new", "resample")
 check("A3: the left output starting just past the samples the right kernel may read: bit for bit stock's, through the "
-      f"one-pass loop ({b[1]:,} instructions, stock {a[1]:,})", a[0] and b[0] and a[2] == b[2] and b[1] < 0.8 * a[1],
-      (a[1], b[1]))
+      f"one-pass loop ({b[1]:,} instructions, stock {a[1]:,})", same(c) and b[1] < 0.8 * a[1], (a[1], b[1]))
 
-# cost: instructions and the scoreboard's cycles per frame, one 128-frame call per rate
-per = {}
+# cost: instructions and the scoreboard's cycles per frame, one 128-frame grain per rate
+per, mix = {}, {}
 for rate in (0.5, 0.7071, 1.5):
-    c = (128, int(128 * rate) + 8, rate, 0.375, rnd_src(3), rnd_src(4))
-    ok, ins, _ = resample(c, "new", trace=True)
-    tr = list(TRACE)
-    per[rate] = (ins / 128, model_cycles(uc, tr) / 128, len(tr) / 128)
-    print(f"  (rate {rate}: {per[rate][2]:.1f} instructions / frame in gran_rs_b2, {per[rate][1]:.1f} model cycles / "
-          f"frame)")
+    c = grain(128, int(128 * rate) + 8, rate, 0.375, rnd_src(3), rnd_src(4))
+    ok, ins, tr = stage(c, "new", "resample")
+    per[rate] = (ins / 128, model_cycles(rig.uc, tr) / 128, len(tr) / 128)
+    for m in ("stock", "new"):
+        ok, ins, tr = stage(c, m, "mix")
+        mix[(rate, m)] = (ins / 128, model_cycles(rig.uc, tr) / 128)
+    print(f"  (rate {rate}: {per[rate][2]:.1f} instructions / frame in the resampler's stage, {per[rate][1]:.1f} model cycles / "
+          f"frame; in the mix {mix[(rate, 'new')][0]:.1f} / {mix[(rate, 'new')][1]:.1f})")
 # the base (2.6 before the change, same calls): rate 0.5 46.1 instructions 76.8 model cycles a frame; 0.7071 47.8 / 78.6;
-# 1.5 50.1 / 81.1. This build: 35.3 / 38.5, 41.5 / 44.2, 50.3 / 52.3 (the overlap check: about 30 instructions a call)
+# 1.5 50.1 / 81.1. 2.7 (gran_rs_b2 alone): 35.3 / 38.5, 41.5 / 44.2, 50.3 / 52.3. This build, the whole stage (its overlap
+# check and what stock does around the two calls included): 36.7 / 31.8, 41.3 / 35.1, 47.7 / 39.6
 check(f"A4: model cycles / frame: rate 1.5 (every frame a new index: the interleave alone) {per[1.5][1]:.1f} <= 60 (base "
       f"81.1); rate 0.7071 {per[0.7071][1]:.1f} <= 50 (base 78.6); rate 0.5 {per[0.5][1]:.1f} <= 44 (base 76.8)",
       per[1.5][1] <= 60 and per[0.7071][1] <= 50 and per[0.5][1] <= 44, per)
+check(f"A4b: ... and under 2.7's: {per[1.5][1]:.1f} <= 44 (52.3), {per[0.7071][1]:.1f} <= 39 (44.2), {per[0.5][1]:.1f} <= 35 (38.5)",
+      per[1.5][1] <= 44 and per[0.7071][1] <= 39 and per[0.5][1] <= 35, per)
 check(f"A5: instructions / frame: rate 0.5 {per[0.5][2]:.1f} <= 38 (base 46.1); rate 1.5 {per[1.5][2]:.1f} <= 51 "
       "(base 50.1)", per[0.5][2] <= 38 and per[1.5][2] <= 51, per)
+# the mix: stock divides once a frame (26.3 model cycles a frame, the division counted as one cycle here); 2.8 9.7
+check(f"A5b: the mix, model cycles / frame: {mix[(1.5, 'new')][1]:.1f} <= 11 (stock {mix[(1.5, 'stock')][1]:.1f}), in no more "
+      "instructions than stock's", all(mix[(r, "new")][1] <= 11 and mix[(r, "new")][0] <= mix[(r, "stock")][0] for r in per), mix)
 # no rate costs more than the base (2.6 before tonight's items, snap2215: the one-pass loop without the coefficient
-# cache or the overlap check), full 128-frame calls, phase 0.375, the same harness: instructions / frame in gran_rs_b2
+# cache or the overlap check), full 128-frame calls, phase 0.375: instructions / frame in gran_rs_b2 then, in the whole
+# stage now (rate 1.0 has none: stock reads the sample as it is)
 BASE6 = {0.25: 44.133, 0.5: 46.133, 0.7071: 47.758, 0.9: 49.320, 1.0: 50.133, 1.0001: 50.133, 1.5: 50.133, 2.0: 50.133,
          2.9966: 50.133, 4.0: 50.133}
 R6 = random.Random(2614)
 src6 = lambda: struct.pack(f"<{WORDS}f", *(R6.gauss(0, 0.5) for _ in range(WORDS)))
 got6 = {}
 for rate in BASE6:
-    ok, ins, _ = resample((128, int(128 * rate) + 8, rate, 0.375, src6(), src6()), "new", trace=True)
-    got6[rate] = round(len(TRACE) / 128, 3) if ok else 1e9
+    ok, ins, _ = stage(grain(128, int(128 * rate) + 8, rate, 0.375, src6(), src6()), "new", "resample")
+    got6[rate] = round(ins / 128, 3) if ok else 1e9
 check("A6: instructions / frame, full 128-frame calls, -24..+24 semitones: no rate above the base's ("
       + ", ".join(f"{r} {got6[r]:.2f}/{BASE6[r]:.2f}" for r in BASE6) + ")",
       all(got6[r] <= BASE6[r] for r in BASE6), got6)
-mode("new")
-uc.hook_del(hb)
-uc.hook_del(hc)
-check("A: the machine still runs: one more step", s.step(gui=True), s.b.crashes)
-del s, e, uc
+del rig
 
 # ---------------------------------------------------------------- B: Keyframe (emu.py rig, as test_stretch.py)
 from emu import STACK, Emu

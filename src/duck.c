@@ -165,22 +165,28 @@ int duck_block(uint8_t *engine, void *a, void *b)
  * KEY (3.1.W) is stock's own per-note source, code 0xe, "key" in the preset format: the engine attaches it on both
  * pad classes (FUN_0805623c: voice + 0x8c; FUN_08067018 case 0xe) but the menu never offered it. Its value is
  * (note - 60) / 60, set when the voice starts (FUN_08058548): 0 at middle C, 0.2 per octave, either side.
- * SEQ (V2.3, seqsrc.c) is the last entry, here and in the delay / reverb list (patches/duck.py).
+ * MOD SEQ (V2.3 "SEQ", seqsrc.c) and the order below (2.7, by request): none VEL CC LFO LFO2 LFO3 MOD SEQ PTCH KEY MODW
+ * MVOL MPAN ENV EXP1 EXP2 PUMP LINR. On a pad's page LIVE REC is listed after MOD SEQ (liverec_ui.c, seqpage.c). The
+ * delay / reverb list (patches/duck.py) keeps the same relative order. One "MOD SEQ" string for both lists, in stock's
+ * old tables (patches/duck.py). The list is UI only: a slot keeps its code (preset.xml its name), so the order changes
+ * no project and no sound.
  */
 const char *const duck_source_names[17] = {
     (const char *)0x080cea68, /* none */ (const char *)0x080cea94, /* VEL  */
-    "KEY",
+    (const char *)0x080cea90, /* CC   */
     (const char *)0x080ce644, /* LFO  */ "LFO2", "LFO3",       /* lfo.c */
+    (const char *)0x080eccf4, /* MOD SEQ: in stock's old table (patches/duck.py), seqsrc.c */
     (const char *)0x080cea70, /* PTCH */
+    "KEY",
     (const char *)0x080cea78, /* MODW */ (const char *)0x080cea80, /* MVOL */
-    (const char *)0x080cea88, /* MPAN */ (const char *)0x080cea90, /* CC   */
+    (const char *)0x080cea88, /* MPAN */
     "ENV",                                       /* envmod.c: the pad's ADSR; ahead of the duck shapes (by request) */
     "EXP1", "EXP2", "PUMP", "LINR",
-    (const char *)0x080ecd28, /* SEQ: in stock's old table (patches/duck.py), seqsrc.c */
 };
 const uint16_t duck_source_codes[17] = {
-    0, 0xd, 0xe, 4, 5, 6, 0x19, 0x1a, 0x1c, 0x1d, 0x8000,   /* stock, with key after velocity, lfo2 / lfo3 after the LFO */
+    0, 0xd, 0x8000, 4, 5, 6,                     /* none, velocity, cc, the LFO, lfo2, lfo3 */
+    0x4000,                                      /* MOD SEQ (V2.3): 0x4000 | glide << 5 | sequence, stepmod.h */
+    0x19, 0xe, 0x1a, 0x1c, 0x1d,                 /* pitch, key, modwheel, mainvol, mainpan */
     1,                                           /* env1 */
     0x12, 0x11, 0x10, 0xf,                       /* mod4, mod3, mod2, mod1 */
-    0x4000,                                      /* SEQ (V2.3): 0x4000 | glide << 5 | sequence, stepmod.h */
 };

@@ -93,6 +93,7 @@
 #include "wt.h"
 #include "wt_voice.h"
 #include "wt_play.h"
+#include "saveload.h"
 
 #define APP_PADS 0x24020088u + 0x1840u /* the app's pad stores: + row x 0xf0 + col x 0x30 */
 #define P_MODE 0x8b
@@ -373,8 +374,11 @@ static void d2_step(struct wt_cache *c, struct wt_heap *h, struct wt_live *L, ui
     volatile uint64_t *dst = (volatile uint64_t *)((uintptr_t)D2_BLOCK + at);
     uint32_t diff = 0;
     if (k < MJ_COPY)
+    {
+        wt_fr1_touch(); /* D2 written: FR1's copies of what it held stale first (wt_dsp.c) */
         while (src < stop)
             *dst++ = *src++;
+    }
     else
     {
         __asm__ volatile("dsb" ::: "memory");
@@ -545,6 +549,23 @@ static int plain(const uint8_t *store)
     return get(store, P_MODE) == 0 && !get(store, P_MULTISAM);
 }
 
+/* plain() where osc_wt reads the store (the 16 pads a frame, a voice start): the two at the places a pad's defaults give
+   them, else the walks. Exact as osc_wt is: no store holds an id twice. e, n: the store's entries and their count */
+#define AT_MODE 8u
+#define AT_MULTISAM 32u
+static inline __attribute__((always_inline)) int plain_at(const uint8_t *store, const uint8_t *e, unsigned n)
+{
+    if (n > AT_MULTISAM && *(const uint16_t *)(e + 8u * AT_MODE) == P_MODE &&
+        *(const uint16_t *)(e + 8u * AT_MULTISAM) == P_MULTISAM)
+        return !(*(const uint32_t *)(e + 8u * AT_MODE + 4u) | *(const uint32_t *)(e + 8u * AT_MULTISAM + 4u));
+    return plain(store);
+}
+static __attribute__((noinline)) int plain_ix(const uint8_t *store)
+{
+    const uint8_t *e = *(const uint8_t *const *)(store + 4);
+    return plain_at(store, e, e ? *(const uint16_t *)(store + 0xa) : 0u);
+}
+
 /* the table a pad plays (0..19), or -1: not a Wavetable pad (an Oscillator pad never is: P_OSC wins). Also padshape.c's
    test, so a screen draws a shape exactly for the pads the engine plays as Wavetable pads. ix 0 (the screens): its Wave
    first, P_OSC only if that is a table, as before. pl: plain(store), already read (a note start), or -1: read it */
@@ -557,7 +578,8 @@ static inline __attribute__((always_inline)) int pad_table(volatile uint8_t *ix,
         osc_wt(ix, store, v);
     else
         v[1] = get(store, P_WT);
-    if (v[1] < 1 || v[1] > WT_TABLES || (ix ? v[0] : get(store, P_OSC)) || !(pl < 0 ? plain(store) : pl))
+    if (v[1] < 1 || v[1] > WT_TABLES || (ix ? v[0] : get(store, P_OSC)) ||
+        !(pl < 0 ? ix ? plain_ix(store) : plain(store) : pl))
         return -1;
     return v[1] - 1;
 }
@@ -565,6 +587,21 @@ static inline __attribute__((always_inline)) int pad_table(volatile uint8_t *ix,
 int wt_pad_table(const uint8_t *store)
 {
     return pad_table(0, store, -1);
+}
+
+_Static_assert(WTA_IDX % 2u == 0u && J3_WT % 2u == 0u, "the kept places are read two at a time");
+/* pad_table(ix, store, -1) for the 16 pads a frame: osc_wt's look at the kept places here, no call, its Wave read first
+   (most pads: 0); a store whose places do not hold the two ids: pad_table (osc_wt's walk) */
+static inline __attribute__((always_inline)) int pad_table_ix(volatile uint8_t *ix, const uint8_t *store)
+{
+    const uint8_t *e = *(const uint8_t *const *)(store + 4);
+    uint32_t k = *(const uint32_t *)(store + 8); /* its type, its count */
+    unsigned at = ((const volatile uint16_t *)(volatile void *)ix)[k & 1u]; /* the two places (WTA_IDX is even) */
+    unsigned n = e ? k >> 16 : 0u, a = at & 0xffu, b = at >> 8;
+    if (a >= n || b >= n || *(const uint16_t *)(e + 8u * a) != P_OSC || *(const uint16_t *)(e + 8u * b) != P_WT)
+        return n ? pad_table(ix, store, -1) : -1; /* (no settings at all: no Wave) */
+    unsigned t = *(const uint32_t *)(e + 8u * b + 4u) - 1u;
+    return t >= WT_TABLES || *(const int32_t *)(e + 8u * a + 4u) || !plain_at(store, e, n) ? -1 : (int)t;
 }
 
 static unsigned clip(int v, int hi)
@@ -586,7 +623,7 @@ static inline __attribute__((always_inline)) int pad_osc(volatile uint8_t *ix, c
     if (ix)
         osc_wt(ix, store, v);
     int shape = ix ? v[0] : get(store, P_OSC);
-    if (!shape || !(pl < 0 ? plain(store) : pl))
+    if (!shape || !(pl < 0 ? ix ? plain_ix(store) : plain(store) : pl))
         return 0;
     if (p)
     {
@@ -658,6 +695,7 @@ static __attribute__((noinline)) int note_start(uint8_t *area, struct wt_slot *s
         }
         s->table = (int8_t)t;
         s->detune = (uint8_t)detune;
+        wt_levels_start(area - J3_WT + J3_WTMEMO); /* 2.7: where the render's levels are kept (wt_dsp.c) */
         wt_note_on(&s->v.w, decay, w[N_POS], w[N_SWEEP]);
         unsigned u = (unsigned)w[N_UNISON], pos = clip(w[N_POS], 1000);
         s->v.w.oscs = (uint8_t)(u == 1 ? 5 : u == 2 ? 7 : 3); /* the row's 3 / 5 / 7 (anything else: 3) */
@@ -698,7 +736,7 @@ void *wt_source(uint8_t *area, uint32_t pad_id, const void *stream)
     if (!st)
         return 0;
     osc_wt(area + WTA_IDX, st, v);
-    if ((!v[0] && (v[1] < 1 || v[1] > WT_TABLES)) || !plain(st))
+    if ((!v[0] && (v[1] < 1 || v[1] > WT_TABLES)) || !plain_ix(st))
         return 0;
     uint32_t *s = (uint32_t *)(area + WTA_SRC);
     if (s[8] != (uint32_t)stream)
@@ -816,30 +854,32 @@ static int guard(uint8_t *area, struct wt_slot *s, float cycles, int n, int f)
     return OSC_LITE;
 }
 
+/* Zeros (+0.0) in n frames of both channels: sixteen frames a channel a step, one store each (d0-d7 all zero bits; the
+   buffers are float arrays, word aligned as stock's own vldr / vstr on them need), then the rest one by one. */
+static inline __attribute__((always_inline)) void zeros(float *l, float *r, int n)
+{
+    __asm__ volatile("subs %[n], %[n], #16\n\tblt 2f\n\t"
+                     "vmov d0, %[z], %[z]\n\tvmov d1, %[z], %[z]\n\tvmov d2, %[z], %[z]\n\t"
+                     "vmov d3, %[z], %[z]\n\tvmov d4, %[z], %[z]\n\tvmov d5, %[z], %[z]\n\t"
+                     "vmov d6, %[z], %[z]\n\tvmov d7, %[z], %[z]\n"
+                     "1:\n\tvstmia %[l]!, {d0-d7}\n\tvstmia %[r]!, {d0-d7}\n\t"
+                     "subs %[n], %[n], #16\n\tbge 1b\n"
+                     "2:\n\tadds %[n], %[n], #16\n\tble 4f\n"
+                     "3:\n\tstr %[z], [%[l]], #4\n\tstr %[z], [%[r]], #4\n\t"
+                     "subs %[n], %[n], #1\n\tbne 3b\n"
+                     "4:"
+                     : [l] "+r"(l), [r] "+r"(r), [n] "+r"(n)
+                     : [z] "r"(0)
+                     : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
+}
+
 /* A held note whose envelope sits in Sustain at level 0 (see A NOTE'S END): parked, as stock's sample voice goes on
    there - silent, its time running (so a timed note still ends at its Decay, a Hold note at its envelope's release or
    Hold's end), nothing rendered and nothing charged; Sustain raised again, it sounds again where it has got to. *t0:
    its time at the block's start. 1 = it has ended. */
 static __attribute__((noinline)) int park(struct wt_slot *s, float *l, float *r, int n, uint32_t *t0)
 {
-    int i = n >= 16 ? n & ~15 : 0;
-    if (i)
-    { /* the same zeros (+0.0), sixteen frames a channel a step, one store each: d0-d7 all zero bits (the buffers are
-         float arrays, word aligned as stock's own vldr / vstr on them need). A parked voice's every block
-         (test_wtlive.py SUSTAIN 0's cost). */
-        float *a = l, *b = r;
-        int k = i >> 4;
-        __asm__ volatile("vmov d0, %[z], %[z]\n\tvmov d1, %[z], %[z]\n\tvmov d2, %[z], %[z]\n\t"
-                         "vmov d3, %[z], %[z]\n\tvmov d4, %[z], %[z]\n\tvmov d5, %[z], %[z]\n\t"
-                         "vmov d6, %[z], %[z]\n\tvmov d7, %[z], %[z]\n"
-                         "1:\n\tvstmia %[a]!, {d0-d7}\n\tvstmia %[b]!, {d0-d7}\n\t"
-                         "subs %[k], %[k], #1\n\tbne 1b"
-                         : [a] "+r"(a), [b] "+r"(b), [k] "+r"(k)
-                         : [z] "r"(0)
-                         : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
-    }
-    for (; i < n; i++)
-        l[i] = r[i] = 0.0f;
+    zeros(l, r, n); /* a parked voice's every block (test_wtlive.py SUSTAIN 0's cost) */
     if (s->magic == SLOT_OSC)
     {
         struct osc_voice *o = &s->v.o;
@@ -979,8 +1019,7 @@ static __attribute__((noinline)) uint32_t wt_live(uint8_t *area, struct wt_slot 
     }
     else
     {
-        for (int i = 0; i < n; i++)
-            l[i] = r[i] = 0.0f;
+        zeros(l, r, n); /* both renders add into them */
         wt_render_xf(&was, table_get(c, h, was_tab), l, r, n, cycles, was_det, 0);
         v->pos += glide;
         wt_render_xf(v, tab, l, r, n, cycles, det, 1);
@@ -996,7 +1035,16 @@ static __attribute__((noinline)) int unheld(const uint8_t *pad, const struct wt_
     return (m != 2 && m != 3) || ((s->magic == SLOT_MAGIC || s->magic == SLOT_OSC) && s->stamp == stamp && s->trig);
 }
 
+/* Fast code (src/itcm.list): the body runs from ITCM as wt_voice_read_fast. Bank 1 calls wt_voice_read by a BL,
+   so this symbol stays in bank 2's flash and passes the call on with its arguments untouched: one tail call. */
+static int wt_voice_read_fast(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice, int n, int offset, uint8_t *out)
+    __attribute__((noipa));
 int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice, int n, int offset, uint8_t *out)
+{
+    return wt_voice_read_fast(area, rate, pad, voice, n, offset, out);
+}
+
+static int wt_voice_read_fast(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice, int n, int offset, uint8_t *out)
 {
     *(int32_t *)(voice + 0x10) = -0x10000; /* the position, pinned (see above) */
     *(int32_t *)(voice + 0x14) = -1;
@@ -1158,6 +1206,7 @@ static __attribute__((noinline)) void live_scan(uint8_t *area)
     if (L->scan == now)
         return;
     L->scan = now;
+    wt_fr1_step(); /* 2.7: the Wavetable's frame-pair copy the audio task asked for, if any (wt_dsp.c FR1) */
     uint32_t mix = 0x811c9dc5u, kept = 0, waits = 0;
     for (unsigned k = 0; k < 16u; k++)
     {
@@ -1197,7 +1246,7 @@ void wt_gui_step(uint8_t *area)
             const uint8_t *end = st + 4u * 0x30u;
             do
             {
-                int t = pad_table(area + WTA_IDX, st, -1);
+                int t = pad_table_ix(area + WTA_IDX, st);
                 if (t >= 0)
                     want |= 1u << t;
                 st += 0x30u;
@@ -1294,6 +1343,7 @@ void wt_table_out(uint8_t *area)
 static int take_out(struct wt_cache *c, struct wt_heap *h, int done)
 {
     int n = 0;
+    wt_fr1_touch(); /* the blocks go back to the heap: FR1's copies of them stale first (wt_dsp.c) */
     for (int s = 0; s < WT_SLOTS; s++)
     {
         if (!c->base[s] || (done && c->frames[s] != WT_FRAMES))
@@ -1336,6 +1386,15 @@ static int heap_cmd(struct wt_heap *h)
     return 0;
 }
 
+/* A pass that runs no command although one waits (saveload.h sl_fileop): the last one has returned, the GUI may go on */
+void wt_fileop_idle(uint8_t *area)
+{
+    struct wt_heap *h = (struct wt_heap *)(area + WTA_HEAP);
+    h->busy = 0;
+    if (!h->giving)
+        h->hold = 0;
+}
+
 /* Stock's file commands that use the SDRAM heap (research 12-20: only these reach tinyxml): settings load 0x04, project
    load 0x22, Pack 0x23, Clean 0x24, and Save / Save As (0x20 / 0x21) when they also export the Ableton set (flag set;
    Save As always does). The settings save 0x05 (~10 KB) needs the GUI held off but not the tables back. */
@@ -1357,7 +1416,7 @@ int wt_fileop(uint8_t *area, uint8_t *mgr)
                                                                         moves the read index */
     unsigned cmd = slot[4], flag = slot[5];
     int give = cmd == 0x04 || cmd == 0x22 || cmd == 0x23 || cmd == 0x24 || ((cmd == 0x20 || cmd == 0x21) && flag);
-    if (!give && cmd != 0x05)
+    if (!give && cmd != 0x05 && cmd != SL_CMD)   /* a .clip / .seq (saveload.h): as the settings save */
     {
         if (!h->giving)
             h->hold = 0;

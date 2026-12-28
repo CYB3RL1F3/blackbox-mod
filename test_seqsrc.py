@@ -49,15 +49,17 @@ def at(a, n=1, fmt="H"):
 # ---- the lists
 names = lambda tab, n: [e.cstr(struct.unpack("<I", img[tab - BASE + 4 * i:tab - BASE + 4 * i + 4])[0]) for i in range(n)]
 pad_codes, pad_names = e.sym["duck_source_codes"], e.sym["duck_source_names"]
-check("pad Source list: 17 entries, SEQ last with code 0x4000 (registration, knob page, MOD page counts 17)",
-      at(pad_codes, 17)[16] == 0x4000 and names(pad_names, 17)[16] == "SEQ" and names(pad_names, 17)[:16] ==
-      ["none", "VEL", "KEY", "LFO", "LFO2", "LFO3", "PTCH", "MODW", "MVOL", "MPAN", "CC", "ENV", "EXP1", "EXP2", "PUMP", "LINR"]
+check("pad Source list: 17 entries, MOD SEQ (code 0x4000) after LFO3, in the order of 2.7 (registration, knob page, MOD page "
+      "counts 17)",
+      at(pad_codes, 17)[6] == 0x4000 and names(pad_names, 17) ==
+      ["none", "VEL", "CC", "LFO", "LFO2", "LFO3", "MOD SEQ", "PTCH", "KEY", "MODW", "MVOL", "MPAN", "ENV", "EXP1", "EXP2",
+       "PUMP", "LINR"]
       and img[0x0808CB3E - BASE:0x0808CB40 - BASE] == b"\x11\x21" and img[0x080B67CC - BASE] == 0x11 and img[0x080B7994 - BASE] == 0x11,
       names(pad_names, 17))
 fx_codes = struct.unpack("<I", img[0x0809A6A8 - BASE:0x0809A6AC - BASE])[0]
 fx_names = struct.unpack("<I", img[0x0808CCC8 - BASE:0x0808CCCC - BASE])[0]
-check("delay / reverb Source list (0x54): none PTCH MODW MVOL MPAN CC + SEQ (0x4000), count 7 at registration and on the MOD page",
-      at(fx_codes, 7) == [0, 0x19, 0x1A, 0x1C, 0x1D, 0x8000, 0x4000] and names(fx_names, 7) == ["none", "PTCH", "MODW", "MVOL", "MPAN", "CC", "SEQ"]
+check("delay / reverb Source list (0x54): none CC MOD SEQ (0x4000) PTCH MODW MVOL MPAN, count 7 at registration and on the MOD page",
+      at(fx_codes, 7) == [0, 0x8000, 0x4000, 0x19, 0x1A, 0x1C, 0x1D] and names(fx_names, 7) == ["none", "CC", "MOD SEQ", "PTCH", "MODW", "MVOL", "MPAN"]
       and struct.unpack("<I", img[0x080B7B18 - BASE:0x080B7B1C - BASE])[0] == fx_codes and img[0x0808CB52 - BASE] == 7 and img[0x080B7996 - BASE] == 7,
       (at(fx_codes, 7), names(fx_names, 7)))
 check("...its tables are in stock's old pad tables (no bank 1 code space), which nothing reads any more",

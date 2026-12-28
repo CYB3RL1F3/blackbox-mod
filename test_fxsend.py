@@ -31,8 +31,8 @@ FX 3 / FX 4 (fx34.c's page 2 of the grid), bank 2 live: a preset's <modsource de
 same "..." open stock's MOD page on the picked pad's FX 3 / FX 4 send (target 0x14e / 0x14f, "MOD: FX3 Send" /
 "MOD: FX4 Send"), BACK -> page 2; Learn puts the CC slot there; the CC moves row 4's send (stock's set path) and the bar;
 LFO 2 on pad (0,1)'s FX 3 (fader 600, 80 %): fx34's send mix gets the fader's gain x 10^(Amount x LFO / 500), 0 at
-x <= 0; a send at fader 0 with an LFO stays closed (never asked); saved as <modsource dest="fx3send" / "fx4send">, back
-after a reload, the CC still moving it.
+x <= 0; a send at fader 0 with an LFO opens at the bar position Amount x LFO (2.7: 10^(2 (Amount x LFO / 1000 - 1)),
+closed where that is <= 0); saved as <modsource dest="fx3send" / "fx4send">, back after a reload, the CC still moving it.
 LFO 1 on a Clip / Slicer pad's FX 3 (the call site gives the pad's kind), an Amount edited in place (counts once the pad
 is read again), an LFO 2 taken off a pad's FX 3 (no longer worked out).
 Bank 2 erased: stock's page order, stock's grid (vtable, rects, no "..."), stock's gains, a CC moves nothing.
@@ -218,7 +218,10 @@ def class_b(u, gain=0.5):
     """the stub as the Clip / Slicer render calls it (@0x08068c04 FX 1, @0x08068bb0 FX 2): r4 = pad (1,0)'s engine object,
     r3 = its send gain (+0xb84 / +0xb88), s0 = the gain; stock's mix stubbed to catch what it gets -> {send: s0 | None}"""
     e, uc = u.e, u.uc
-    p0 = e.r32((e.r32(0x2400A9C0 + 0x10810) & 0xFFFFFFFF) + 8) & 0xFFFFFFFF   # the pads (ccvis.c), not a pinned address
+    p0 = e.r32(0x2400A9C0 + 0x9A74) + 0x12810                 # the pads (ccvis.c engine_pad0), not a pinned address
+    for _ in range(4):
+        p0 = (e.r32(p0) & 0xFFFFFFFF) + 0x10
+    p0 -= 0x10
     pad = next(a for a in (p0 + i * 0x1390 for i in range(16)) if e.r32(a + 0x18) & 0xFFFF == 0x100)
     keep = bytes(uc.mem_read(pad + 0x388, 8))
     uc.mem_write(pad + 0x38C, struct.pack("<f", 0.25))     # a Clip / Slicer pad's LFO 1 (its source object + 0x388)
@@ -529,12 +532,18 @@ calls, rets, lrs = [], [], set()
 mst = u.master()
 
 
+def lfo1_of(pad):                                   # fxsend.c lfo1_of, a Sample / Multi pad: its newest note's LFO 1
+    v, pool = u.e.r32(pad + 0x2C) & 0xFFFFFFFF, u.e.r32(pad + 0x24) & 0xFFFFFFFF
+    ok = pool <= v < pool + 32 * 0x540 and u.e.r8(v + 0x2C) and u.e.r32(v + 4) & 0xFFFFFFFF == u.e.r32(pad + 0x18) & 0xFFFFFFFF
+    return f32(u.e.r32(v + 0x524)) if ok else 0.0
+
+
 def m34_in(uc, a, sz, d):
     b, pad = uc.reg_read(UC_ARM_REG_R1), uc.reg_read(UC_ARM_REG_R0) & 0xFFFFFFFF
     lrs.add(uc.reg_read(UC_ARM_REG_LR) & 0xFFFFFFFE)
     p = b >> 1
     calls.append((b, f32(uc.reg_read(UC_ARM_REG_S0)), f32(u.e.r32(mst + LFO_STATE + 24 + (p * 2) * 28 + 4)),
-                  uc.reg_read(UC_ARM_REG_R2)))
+                  uc.reg_read(UC_ARM_REG_R2), f32(u.e.r32(mst + LFO_STATE + 24 + (p * 2 + 1) * 28 + 4)), lfo1_of(pad)))
 
 
 hi = u.uc.hook_add(UC_HOOK_CODE, m34_in, begin=MOD34, end=MOD34)
@@ -559,9 +568,19 @@ hc = u.uc.hook_add(UC_HOOK_CODE, m34_cost)
 u.steps(30)
 for x in [hi, hc] + hr:
     u.uc.hook_del(x)
-bad34, closed34, seen34 = [], 0, []
-for (b, g, v2, cls), out in zip(calls, rets):
-    want = min(g * 10 ** (800 * v2 / 500), 1.0) if b == 2 else g
+bad34, closed34, seen34, at0 = [], 0, [], {4: [0, 0, 0], 8: [0, 0, 0]}
+for (b, g, v2, cls, v3, v1), out in zip(calls, rets):
+    if b == 2:
+        want = min(g * 10 ** (800 * v2 / 500), 1.0)
+    elif b in at0:                                  # 2.7: at fader 0, the bar position Amount x LFO (base 10^-2)
+        y = 1000 * v3 if b == 4 else 400 * v1       # (0,2): LFO 3 at 100 %; (1,0): LFO 1 at 40 %
+        want = min(0.01 * 10 ** (y / 500), 1.0)
+        at0[b][0] += 1
+        at0[b][1 if want > 0.01 else 2] += 1
+        if 0 < y < 2 and out in (0.0, want):        # (the edge: exp2_f's 0.3 % may close it or not)
+            continue
+    else:
+        want = g
     want = 0.0 if want <= 0.01 else want
     seen34.append(want) if b == 2 else None
     closed34 += want == 0.0 and b == 2
@@ -570,26 +589,37 @@ for (b, g, v2, cls), out in zip(calls, rets):
 g600 = 10 ** (2 * (600 / 1000 - 1))
 check(f"LFO 2 on pad (0,1)'s FX 3 (fader 600: {g600:.4f}, 80 %): fx34's send mix gets the fader's gain x "
       f"10^(Amount x LFO / 500), at most 1, 0 (not mixed) at x <= 0, every block ({len(seen34)} blocks: "
-      f"{min(seen34, default=0):.4f} .. {max(seen34, default=0):.4f}); pad (0,2)'s FX 4 (no LFO) not asked (2.5: fx34.c "
-      f"calls fxs_mod34 only for a send with an LFO / SEQ slot; 2.4 called it for every send, which handed the fader's gain "
-      f"back)",
+      f"{min(seen34, default=0):.4f} .. {max(seen34, default=0):.4f}); pad (0,2)'s FX 3 (LFO 3, 100 %) and pad (1,0)'s "
+      f"(LFO 1, 40 %) at fader 0: the gain at the bar position Amount x LFO, 0 where that is <= 0 (2.7); pad (0,2)'s FX 4 "
+      f"(no LFO) not asked (2.5: fx34.c calls fxs_mod34 only for a send with an LFO / SEQ slot; 2.4 called it for every "
+      f"send, which handed the fader's gain back)",
       len(calls) == len(rets) and seen34 and not bad34 and closed34 > 0 and max(seen34) > 2 * g600
-      and {b for b, *_ in calls} == {2} and all(abs(g - g600) < 1e-4 for b, g, *_ in calls if b == 2),
+      and {b for b, *_ in calls} == {2, 4, 8} and all(abs(g - g600) < 1e-4 for b, g, *_ in calls if b == 2)
+      and all(g == 0.0 for b, g, *_ in calls if b in at0),
       (len(calls), len(rets), bad34[:4], {b for b, *_ in calls}))
-check("...pad (0,2)'s FX 3 at fader 0 with an LFO 3 slot stays closed: never mixed, never modulated (no call for it)",
-      4 not in {b for b, *_ in calls} and u.s.setting(ROW3, 0x152) == 0)
+check(f"...pad (0,2)'s FX 3 at fader 0 with an LFO 3 slot and pad (1,0)'s with an LFO 1 slot are no longer closed by "
+      f"their fader (2.7): asked every block with the fader's 0, the gain at the bar position Amount x LFO, opened where "
+      f"it is > 0 ((1,0)'s LFO 1: {at0[8][1]} blocks), closed where it is <= 0 ((0,2)'s LFO 3, at its default, stays <= 0 "
+      f"here: {at0[4][2]} blocks; (1,0): {at0[8][2]})",
+      at0[4][0] == len(seen34) and at0[8][0] == len(seen34) and at0[8][1] > 0 and not bad34
+      and u.s.setting(ROW3, 0x152) == 0, at0)
 per34 = st34["n"] / max(len(calls), 1)
-print(f"  cost: {per34:.0f} instructions a modulated FX 3 / FX 4 send (fxs_mod34), {len(calls) / 30:.1f} a frame")
+nmod = len({b for b, *_ in calls})
+print(f"  cost: {per34:.0f} instructions a modulated FX 3 / FX 4 send (fxs_mod34), {len(calls) / 30:.1f} a frame "
+      f"({nmod} modulated sends)")
 check("...the cost: at most 170 instructions a modulated send (fxs_mod34; 2.4's 99 a call averaged in the calls for sends "
-      "without a slot, which 2.5 no longer makes), at most 0.7 calls a frame here (2.4: 1.1)",
-      0 < per34 <= 170 and len(calls) / 30 <= 0.7, (per34, len(calls) / 30))
+      "without a slot, which 2.5 no longer makes), at most 0.7 calls a frame per modulated send here (2.4: 1.1)",
+      0 < per34 <= 170 and len(calls) / 30 / max(nmod, 1) <= 0.7, (per34, len(calls) / 30, nmod))
 
 # LFO 1 on a Clip / Slicer pad's FX 3 (pad (1,0), +40 %): fx34_mix_b2's call site tells the pad's kind (@0x08068c0e:
 # Clip / Slicer, its own LFO 1 at + 0x38c); an Amount edited in place (the MOD page's knob)
 # counts once the pad is read again; an LFO 2 taken off a pad's FX 3 stops being worked out (lfo_release)
 u.amsg(0x33, 0, 0x154, 600)                          # row 3: pad (1,0)'s FX 3 send
 u.steps(20)
-P0 = u.e.r32((u.e.r32(0x2400A9C0 + 0x10810) & 0xFFFFFFFF) + 8) & 0xFFFFFFFF
+P0 = u.e.r32(0x2400A9C0 + 0x9A74) + 0x12810                   # the pads (ccvis.c engine_pad0)
+for _ in range(4):
+    P0 = (u.e.r32(P0) & 0xFFFFFFFF) + 0x10
+P0 -= 0x10
 P10 = next(a for a in (P0 + i * 0x1390 for i in range(16)) if u.e.r32(a + 0x18) & 0xFFFF == 0x100)
 keep38 = bytes(u.uc.mem_read(P10 + 0x388, 8))
 BUF, SRCB, DSTB = SCRATCH + 0xA00, SCRATCH + 0x900, SCRATCH + 0x940

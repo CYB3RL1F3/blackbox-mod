@@ -206,10 +206,11 @@ check("the mode list (0xb7, \"DispMode:\") has 4 entries with bank 2: PADS, KEYS
       count == 4 and [e.cstr(e.r32(names + 4 * i) & 0xFFFFFFFF) for i in range(4)] == ["PADS", "KEYS", "MIDI", "MOD"],
       (count, hex(names)))
 check("the piano view and its roll run on the J3 vtable copies (the frame hook), every other slot stock's (2.5: the "
-      "view's notify slot 12 is euclid.c's, the mode list)",
+      "view's notify slot 12 is euclid.c's, the mode list; 2.7: its tick slot 0 is view_tick, the roll's redraw requests)",
       e.r32(u.pv) & 0xFFFFFFFF == u.sm + 0x148 and e.r32(u.roll) & 0xFFFFFFFF == u.sm + 0x108
       and u.vslot(u.pv, 12) & ~1 == e.sym["eu_notify"] & ~1
-      and all(u.vslot(u.pv, i) == e.r32(VIEW_VT + 4 * i) & 0xFFFFFFFF for i in range(32) if i not in (12, 13))
+      and u.vslot(u.pv, 0) & ~1 == e.sym["view_tick"] & ~1
+      and all(u.vslot(u.pv, i) == e.r32(VIEW_VT + 4 * i) & 0xFFFFFFFF for i in range(32) if i not in (0, 12, 13))
       and all(u.vslot(u.roll, i) == e.r32(ROLL_VT + 4 * i) & 0xFFFFFFFF for i in range(16) if i not in (0, 1, 4, 5, 6)))
 
 # --- the mode switch, by class

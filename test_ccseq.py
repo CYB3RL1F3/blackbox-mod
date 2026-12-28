@@ -11,9 +11,11 @@ Unicorn on the built image (test_ccvis.py's rig: its part before its checks, the
     0x0805dd30 run: its sum, fused x 512 onto the pattern's count, 1..512) and Step Len as FUN_0805cac0 plays it (the
     step's ticks) equal what ccvis.c's ccv_heard says, to the step / the tick. Transpose: no knob of these screens.
  2. THE SCREENS: sequence (0,0) with CC slots on Step Len and Step Count (layer 0, the active one): its sequence screen
-    (screen 0x1f, view 0x080f0f50: four corner knobs) and its step screen (screen 0x17, view 0x080f0084), after the CCs:
-    the two knobs drawn with the heard values in cyan, the image without ccv_frame none; after the frame every knob byte
-    for byte the stubbed image's but the driven ones' vtable word.
+    (screen 0x1f, view 0x080f0f50: four corner knobs) and its step screen (screen 0x17, view 0x080f0084). 2.7: the CCs
+    move the two knobs (src/ccabs.c: Step Len CC 64 -> the list's middle, Step Count CC 127 -> 256), drawn with their
+    settings as stock draws a setting (no cyan), on both screens as the image without ccv_frame draws them (the step
+    screen takes them from the set path, the sequence screen's knobs get them from ccabs.c), every knob's vtable stock's;
+    after the frame every knob byte for byte the stubbed image's; the ref ccvis.c reads is the view's.
  3. FX3 / FX4: ccv_heard for the eight knobs = clamp(setting + (hi - lo) x amount x CC, lo, hi), rounded (fx34.h's
     FX34_MOD_TARGETS), and FX3's knob page (ref 0x330) with a CC slot on Crush: drawn heard in cyan, the stubbed none.
 """
@@ -185,6 +187,7 @@ def scenario(clean):
         out[key + "_labels"] = w.labels_drawn(1, 0) + w.labels_drawn(0, 1)
         out[key + "_knobs"] = [bytes(w.uc.mem_read(k + 4, step - 4)) for k in ks]
         out[key + "_kvt"] = [w.e.r32(k) & 0xFFFFFFFF for k in ks]
+        out[key + "_set"] = (w.setting(APP + 0x1C00, 0x85), w.setting(APP + 0x1C00, 0x86))
         w.midi(cc(0, 60, 0), cc(0, 61, 0))
         w.steps(2)
     st = APP + 0x1C00
@@ -202,26 +205,28 @@ def scenario(clean):
 
 r, c = scenario(False), scenario(True)
 cy = lambda labs: sorted({t for t, col in labs if col == 5})  # noqa: E731
-sl, sc = r["set"]
-q = np.float32(1 / 15)
-d = int(np.float32(int(np.float32(np.float32(1.0 * 64 * 128 / 16383) / q) + np.float32(0.5))) * q * np.float32(15))
-want_len = min(14, sl + d) if d else sl
-want_cnt = max(1, min(512, int(np.float32(sc) + np.float32(512) * np.float32(0.3 * 127 * 128 / 16383))))
 names = [e.cstr(e.r32(0x080ECAA8 + 4 * i) & 0xFFFFFFFF) for i in range(15)]   # Step Len's list
+want_len, want_cnt = 7, 256                      # ccabs.c's law: CC 64 -> 0 + (14 - 0) / 2; CC 127 -> the top (1..256)
 for key, name in (("sq", "sequence screen (screen 0x1f, view 0x080f0f50)"), ("ss", "step screen (screen 0x17, view 0x080f0084)")):
     drv = [i for i, x in enumerate(r[key + "_ids"]) if x in (0x85, 0x86)]
-    check(f"the {name}: knobs {[hex(x) for x in r[key + '_ids']]}; before the CCs no value in cyan; after them Step Len "
-          f"({names[sl]} -> {names[want_len]}) and Step Count ({sc} -> {want_cnt}) drawn heard in cyan {cy(r[key + '_labels'])}, "
-          f"the image without this none; the ref ccvis.c reads (view + {r[key + '_ref']} + 4) is the one the view hands "
-          f"stock's store getter FUN_08097ce8",
+    txt = {t for t, col in r[key + "_labels"]}
+    ctxt = {t for t, col in c[key + "_labels"]}
+    same = set(r[key + "_labels"]) == set(c[key + "_labels"])
+    how = "as the image without this draws them"
+    check(f"the {name}: knobs {[hex(x) for x in r[key + '_ids']]}; 2.7: CC60 = 64 / CC61 = 127 move Step Len to "
+          f"{names[want_len]} and Step Count to {want_cnt} (settings {r[key + '_set']}, the same in the image without "
+          f"this), drawn with them, white, no value in cyan ({how}); the ref ccvis.c reads (view + {r[key + '_ref']} + "
+          f"4) is the one the view hands stock's store getter FUN_08097ce8",
           r[key + "_vt"] == {"sq": 0x080F0F50, "ss": 0x080F0084}[key] and len(drv) == 2 and
-          r[key + "_ref"] == [{"sq": 0x12A8, "ss": 0x34}[key]] and
-          not cy(r[key + "_before"]) and set(cy(r[key + "_labels"])) == {str(want_cnt), names[want_len]} and sl != want_len
-          and not cy(c[key + "_labels"]), (r[key + "_ids"], cy(r[key + "_labels"]), cy(c[key + "_labels"])))
-    check(f"... after the frame every knob of the {name.split(' (')[0]} byte for byte the stubbed image's; only the two "
-          f"driven ones' vtable word differs",
+          r[key + "_ref"] == [{"sq": 0x12A8, "ss": 0x34}[key]] and r[key + "_set"] == c[key + "_set"] == (want_len, want_cnt)
+          and any(names[want_len] in t for t in txt) and any(str(want_cnt) in t for t in txt) and
+          not cy(r[key + "_before"]) and not cy(r[key + "_labels"]) and not cy(c[key + "_labels"]) and
+          same and any(names[want_len] in t for t in ctxt) and any(str(want_cnt) in t for t in ctxt),
+          (r[key + "_ids"], r[key + "_set"], sorted(txt)[:12], sorted(ctxt)[:12], cy(r[key + "_labels"])))
+    vts = "every vtable word stock's"
+    check(f"... after the frame every knob of the {name.split(' (')[0]} byte for byte the stubbed image's; {vts}",
           r[key + "_knobs"] == c[key + "_knobs"] and
-          [i for i, (a, b) in enumerate(zip(r[key + "_kvt"], c[key + "_kvt"])) if a != b] == drv,
+          r[key + "_kvt"] == c[key + "_kvt"],
           [i for i, (a, b) in enumerate(zip(r[key + "_knobs"], c[key + "_knobs"])) if a != b])
 check(f"FX3's knob page (ref 0x330, knobs {[hex(x) for x in r['fx_ids'][:4]]}): Crush ({r['fx_crush']}) with its CC at "
       f"127 drawn heard in cyan {cy(r['fx_labels'])}, the image without this none; every knob byte for byte the same",

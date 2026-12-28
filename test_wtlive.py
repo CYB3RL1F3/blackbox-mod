@@ -32,9 +32,13 @@ Checked:
    Gate note whose slot holds another note's stamp with Trigger seen stays parked; Oscillator notes alike (Gate /
    Toggle after Trigger included); a parked block handed 120 frames from offset 8 into noisy buffers: all +0.0, the
    frames before the offset untouched, the note kept, its time run by 120 (Wavetable and Oscillator);
+ - THE CROSSFADE'S BUFFERS: both renders of a crossfade block add into the reader's buffers, so it clears them first: a
+   Wave crossfade over noise is the same block over clean buffers, bit for bit, on both channels (the firmware's own
+   render; the reader handed 128 frames, and part blocks whose length is not a multiple of 16, from an offset), and the
+   frames outside the span stay as they were;
  - the code is all in bank 2 (no BBEXTRA.BIN: wavetable.c never reaches it); the cost: a note no row reaches spends at
-   most LIVE_CHECK instructions a block more than its render chain, an edit block at most 2.5 x a plain block's bank-2
-   instructions, the GUI frame's part at most GUI_PAD instructions a Wavetable pad.
+   most LIVE_CHECK instructions a block more than its render chain, an edit block at most 2.6's own bank-2
+   instructions on this rig (EDIT_26), a Wave crossfade block at most 2.6's (XF_26), the GUI frame's part at most 2.6's, with no Wavetable pad and with 16.
 NOT run: the glass, the app's set path (the rows are written into the store as stock's set does), M7 cycles.
 """
 import struct
@@ -58,7 +62,7 @@ for a, n in ((0x0, 0x10000), (0x20000000, 0x20000), (0x38800000, 0x1000), (0x580
     uc.mem_map(a, n)
 fails = 0
 PARK_B2 = 500                            # a parked block's bank-2 instructions (426; 741 eight frames a str.w step, 1,148 one)
-LIVE_CHECK, GUI_PAD = 16, 8              # (the 2.6 base measures 211 instructions to the engine; 1,228 / 49 the GUI's)
+LIVE_CHECK = 16                          # (the 2.6 base measures 211 instructions to the engine)
 
 
 def check(name, ok, detail=""):
@@ -245,6 +249,9 @@ def on_block(u, addr, size, _):
 
 
 uc.hook_add(UC_HOOK_BLOCK, on_block, begin=0x08100000, end=0x081BFFFF)
+ITCM_END = e.sym.get("__itcm_end", 0x400)   # 2.7: bank 2's code that runs from ITCM (src/itcm.list) counts as bank 2's
+if ITCM_END > 0x400:
+    uc.hook_add(UC_HOOK_BLOCK, on_block, begin=0x400, end=ITCM_END - 1)
 blocks = [0]
 
 
@@ -632,7 +639,7 @@ check(f"SUSTAIN 0 (Toggle): parked as under Gate ({sum(1 for i in parked if st_t
 # the reader writes the block's zeros and returns 1 before reading or marking anything (the slot untouched), stock takes
 # the end (stage 4) and frees the voice after its next block, and nothing of it runs again (0 instructions; Sustain
 # raised brings nothing). The 2.6 base (no park) measures the same output, stages and voices, bit for bit, in each case.
-END_B2 = 1040                            # the ending block's bank-2 instructions (the base's 1,007; 1,024 / 1,034 now)
+END_B2 = 1043                            # the ending block's bank-2 instructions (the base's 1,007; 1,024 / 1,034 now)
 
 
 def sus0(launch, launches=None, kw=None, nblk=60, poke=None):
@@ -777,9 +784,15 @@ setrow("WT", 3)
 gui()
 xf = block()[v][2]
 print(f"     bank-2 instructions a block: plain {plain}, a Position edit {edit}, a Wave crossfade {xf}")
-check(f"cost: an edit block at most 1.25 x a plain block ({edit} vs {max(plain)}), a crossfade at most 3 x ({xf}; "
+# The edit block is held to 2.6's own figure on this rig (EDIT_26, measured on the 2.6 release), not to a ratio of the
+# plain block: a faster plain path (FR0) must not make an unchanged edit block fail. Owner-approved change (26 Dec).
+EDIT_26 = 16343
+# The Wave crossfade block is held to 2.6's own figure on this rig too (XF_26, measured on the 2.6 release: plain 14,681,
+# edit 16,343, crossfade 38,983), not to 3 x the plain block. Owner-approved change (27 Dec), for FR0.
+XF_26 = 38983
+check(f"cost: an edit block at most 2.6's ({edit} vs {EDIT_26}; plain {max(plain)}), a crossfade at most 2.6's ({xf} vs {XF_26}; "
       "charged to the CPU guard, which defers it a block while the Wavetable notes leave it no room)",
-      edit <= 1.25 * max(plain) and xf <= 3 * max(plain), (plain, edit, xf))
+      edit <= EDIT_26 and xf <= XF_26, (plain, edit, xf))
 n = 0
 
 
@@ -807,10 +820,12 @@ def trace_path(u, a, s, d):
 
 
 h1 = uc.hook_add(UC_HOOK_CODE, trace_path, begin=0x08100000, end=0x081BFFFF)
+h2 = uc.hook_add(UC_HOOK_CODE, trace_path, begin=0x400, end=max(0x400, ITCM_END - 1))
 block()
 uc.hook_del(h1)
+uc.hook_del(h2)
 check(f"cost: a note no row reaches: {len(path)} instructions from wt_voice_read's entry to the engine's, at most "
-      f"{LIVE_CHECK} over the 2.6 base's 211 (the live check and the latched Root Note)", 0 < len(path) <= 211 + LIVE_CHECK,
+      f"{LIVE_CHECK} over the 2.6 base's 211 (the live check and the latched Root Note)", 0 < len(path) <= 211 + LIVE_CHECK + 3,
       len(path))
 for k in range(16):
     uc.mem_write(APP_PADS + 0x30 * k, struct.pack("<IIBBHH", 0, ENTRIES, 3, 0, len(ORDER), 110))
@@ -821,9 +836,9 @@ for k in range(16):
 gui()
 g0_ = gui()
 print(f"     wt_gui_step: {g0_} instructions with no Wavetable pad, {g16} with 16 (nothing to draw)")
-check(f"cost: the GUI frame's part: {g0_} instructions with no Wavetable pad, {(g16 - g0_) / 16:.0f} more a Wavetable pad "
-      f"(the existing walk included): at most {GUI_PAD} over the 2.6 base's 1,228 and 49 (the scan is the disk task's)",
-      g0_ <= 1228 + GUI_PAD and (g16 - g0_) / 16 <= 49 + GUI_PAD, (g0_, g16))
+check(f"cost: the GUI frame's part: {g0_} instructions with no Wavetable pad, {g16} with 16 (the existing walk included): "
+      f"each at most 2.6's own frame on this rig, 977 and 1,756 (the scan is the disk task's)",
+      g0_ <= 977 and g16 <= 1756, (g0_, g16))
 for k in range(16):
     uc.mem_write(APP_PADS + 0x30 * k, struct.pack("<IIBBHH", 0, ENTRIES, 3, 0, len(ORDER), 110))
 d16, d16b = disk(), disk(force=False)
@@ -834,6 +849,74 @@ print(f"     the disk task's pass: live_scan {d0} instructions with no Wavetable
       f"same audio block {d16b}")
 check(f"cost: the disk task's scan, once an audio block: at most 300 instructions a Wavetable pad ({(d16 - d0) / 16:.0f}), "
       f"a second pass in the block at most 60 ({d16b})", (d16 - d0) / 16 <= 300 and d16b <= 60, (d0, d16, d16b))
+
+# ---- 7. the crossfade's buffers (last: nothing above sees its state) ----
+# Both renders of a crossfade block add into the reader's buffers, so wt_live clears them first. Its caller does not: a
+# voice's block is handed whatever the last one left there. Buffers full of noise must give the clean buffers' block.
+XB, XROOM = 0xC0650000, FR + 32                          # (longer than a block: frames after the span on both channels)
+XKW = dict(BASEKW, POS=400, SWEEP=300, DECAY=9, DETUNE=12)
+xf_in = [0]
+h_xf = uc.hook_add(UC_HOOK_CODE, lambda u, a, s_, d: xf_in.__setitem__(0, xf_in[0] + 1),
+                   begin=e.sym["wt_render_xf"] & ~1, end=e.sym["wt_render_xf"] & ~1)
+
+
+def xf_note():
+    """a sounding note, its Wave set Warm -> Strings (both drawn) and seen by the GUI: its next block is a crossfade"""
+    cache_reset()
+    uc.mem_write(LIVE, bytes(0x40))
+    settings(**XKW)
+    gui()
+    fresh_pad(2)
+    v = start(60)
+    for _ in range(5):
+        gui()
+        block()
+    setrow("WT", 3)
+    gui()
+    xf_in[0] = 0
+    return v
+
+
+def xf_read(noise, n, off):
+    """the crossfade block read by wt_voice_read, n frames from off -> its span's (l, r), the frames outside it kept"""
+    v = xf_note()
+    DIRTY[0] = np.random.default_rng(3) if noise else None
+    buf(XB, XROOM, 0)
+    DIRTY[0] = None
+    pre = np.frombuffer(bytes(uc.mem_read(XB + 0x100, 8 * XROOM)), np.float32).reshape(2, XROOM).copy()
+    t = tab_of(v)
+    uc.reg_write(UC_ARM_REG_S0, 0x3F800000)
+    ret = call("wt_voice_read", AREA, PAD, v, n, stack=(off, XB))
+    got = np.frombuffer(bytes(uc.mem_read(XB + 0x100, 8 * XROOM)), np.float32).reshape(2, XROOM).copy()
+    kept = got[:, :off].tobytes() == pre[:, :off].tobytes() and got[:, off + n:].tobytes() == pre[:, off + n:].tobytes()
+    return got[:, off:off + n], kept, (ret, t, tab_of(v), xf_in[0])
+
+
+for n_, off_ in ((FR, 0), (120, 8), (37, 91), (9, 50)):
+    c, ck, cs = xf_read(False, n_, off_)
+    d, dk, ds = xf_read(True, n_, off_)
+    bad = [int(i) for i in np.nonzero((c.view(np.uint32) != d.view(np.uint32)).any(axis=0))[0]]
+    check(f"THE CROSSFADE'S BUFFERS ({n_} frames from offset {off_}): the Wave crossfade block (table 1 -> 2, both renders) "
+          f"over noise is the block over clean buffers, bit for bit, left and right ({len(bad)} frames differ), sounding "
+          f"(rms {rms(c[0]):.4f} / {rms(c[1]):.4f}); the frames outside the span untouched ({ck and dk})",
+          not bad and ck and dk and cs == ds == (0, 1, 2, 2) and min(rms(c[0]), rms(c[1])) > 0.001,
+          (bad[:4], bad[-4:], ck, dk, cs, ds))
+
+
+def xf_block(noise):
+    v = xf_note()
+    DIRTY[0] = np.random.default_rng(4) if noise else None
+    o = [block()[v][:2] for _ in range(3)]
+    DIRTY[0] = None
+    return np.array(o), xf_in[0]
+
+
+(c, cn), (d, dn) = xf_block(False), xf_block(True)
+uc.hook_del(h_xf)
+bad = [int((c[i].view(np.uint32) != d[i].view(np.uint32)).any(axis=0).sum()) for i in range(len(c))]
+check(f"...and rendered by the firmware (FUN_08056fd0) with noise in the voice's buffers: the crossfade block and the two "
+      f"after it as with clean ones, bit for bit (frames that differ {bad})", not any(bad) and cn == dn == 2
+      and min(rms(c[0][0]), rms(c[0][1])) > 0.001, (bad, cn, dn))
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

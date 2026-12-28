@@ -58,11 +58,28 @@ struct stepmod {
     uint8_t eu_knob;                            /* 1: the last GUI frame saw a EUCLID sequence (stepmod_frame: one
                                                    more eu_knobs call once none is left puts Step Count's top back) */
     uint32_t drawn;                             /* the version last drawn */
+    uint32_t g4_prev;                           /* G4: what the roll showed after the last frame (roll_sig), 0 = unknown */
+    uint32_t g4_cur;                            /* ... after this one (0 until the roll's tick this frame) */
+    uint8_t g4_req;                             /* a "redraw me" the roll had before the view's tick set it again */
+    uint8_t _g4[3];
 };
 _Static_assert(sizeof(struct stepmod) <= J3_STEPMOD_BYTES, "struct stepmod outgrew its J3 slot");
 /* 2.6, stepmod.c struct smq: the MOD editor's changes waiting for the engine, in the last bytes of euclid.c's J3 slot
    (euclid.c checks that struct euclid leaves them) */
 #define STEPMOD_SMQ_BYTES 0xa8u
+
+/* the mask's bit of cell k. Two tasks write it (2.8: a .seq's exchange does in the audio task), so it is written with an
+   exclusive pair: neither loses the other's bit (an exception clears the monitor, the store then fails, again). The
+   SDRAM's MPU region is not shareable (0x08044136): the core's own monitor does it, as for fxsend.c's LFO flags */
+static inline void stepmod_mark(uint32_t *mask, unsigned k, uint32_t mode)
+{
+    uint32_t v, failed;
+    do {
+        __asm__ volatile("ldrex %0, [%1]" : "=&r"(v) : "r"(mask) : "memory");
+        v = mode == STEPMOD_MODE ? v | 1u << k : v & ~(1u << k);
+        __asm__ volatile("strex %0, %1, [%2]" : "=&r"(failed) : "r"(v), "r"(mask) : "memory");
+    } while (failed);
+}
 
 /* seq_play's MOD test, every block a sequence plays (bank 2: ratchet_play.c rt_fast, from bank 1 seqfix.c). k = the
    sequence's cell (row << 2 | col, < 16). 1 = it is MOD: its clock kept for the source, the player is not called. */

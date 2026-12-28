@@ -23,18 +23,29 @@
  *   Delay / reverb        stock's FX cell setup (FUN_080519e0, bl @0x0805218c) through seq_fx: stock's own attach for
  *                         a source object (FUN_0804e890, its path for the engine's global sources: the cell's
  *                         vtable + 0x40, as for MIDI).
- *   FX 1 - FX 4 sends     fxsend.c (GUI side) asks for a state per slot (seqsrc_send) and its send mix reads the
- *                         values (seqsrc_send_y), in the same gain law as the LFOs.
+ *   FX 1 - FX 4 sends     fxsend.c (GUI side) asks for a state per SEQ slot (seqsrc_send) and its send mix reads the
+ *                         values (seqsrc_send_y), in the same gain law as the LFOs. (2.7: 32 for the sends, 8 in
+ *                         struct seqsrc and 24 in J3_SEQX.)
  * Granular pads: none of these (stock's Granular class has its own slot setup, which drops what it does not know),
  * so SEQ does nothing there, as ENV / LFO 2 / LFO 3.
  * States are found by their slot (owner, target, slot), so a slot set again (a project loaded again) reuses its own.
  * When the 32 for pads and FX are all taken, the pads' states whose slot no longer says SEQ (the app's cell, as
  * fxsend.c reads it) are freed first; then a new slot gets no state (and stays silent).
+ *
+ * 2.7: EXP1 / EXP2 / PUMP / LINR triggered by pad 2..16 (duckpad.h, the MOD page's Pad row). seqsrc_fx_b2 runs on
+ * every slot command (stock's FUN_080519e0 is the engine's first stop for each, bl @0x0805218c): a per-pad code gets
+ * its own envelope attached by stock's own path for a global source (FUN_0804e890, what FUN_080519e0 does for 0x12
+ * with engine + 0xd600), so it works on every cell where EXP1 works and nowhere else; the message is then left with
+ * pad 1's stock code, so every module handler that sees it next (FUN_0805f32c's broadcast) treats it as EXP1.
  */
 #include <stdint.h>
 #include "j3.h"
 #include "stepmod.h"
 #include "liverec.h"
+#include "lfo.h"
+#include "duckpad.h"
+#include "ccabs.h"
+#include "saveload.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*setup_fn)(uint8_t *pad, uint8_t *cmd);
@@ -60,7 +71,8 @@ typedef void (*fxattach_fn)(uint8_t *mgr, const void *source, uint32_t cell, uns
 #define CELL_MODS 0x10
 
 #define SS_PADS 32u                /* pads and FX cells: set up by the engine (audio task) */
-#define SS_SENDS 8u                /* the FX sends: by fxsend.c (GUI task) */
+#define SS_SENDS 8u                /* the FX sends: by fxsend.c (GUI task); 8 here, */
+#define SS_SENDS_ALL 32u           /* 2.7: 24 more in J3_SEQX (j3.h): a state for 32 SEQ slots on the sends */
 #define OWN_PAD 0x100u             /* + p (0..15) */
 #define OWN_SEND 0x200u            /* + fxsend.c's send index (0..63) */
 #define OWN_FX 0x8000u             /* | the FX cell's id (15 bits) */
@@ -76,18 +88,163 @@ struct ss {
 };
 struct seqsrc {
     uint32_t pads;                 /* states 0..31 in use (written by the audio task only) */
-    uint32_t sends;                /* states 32..39 in use (GUI task only) */
+    uint32_t sends;                /* send states 0..31 in use (send_ss; GUI task only) */
     uint32_t last;                 /* the sample clock at the last tick */
     struct ss s[SS_PADS + SS_SENDS];
+    uint32_t dp;                   /* 2.7: bit p (1..15): an EXP / PUMP / LINR envelope of pad p + 1 was attached this
+                                      boot (dp_obj); bit 31: one is not at rest (dp_tick). 0 at boot (j3.c) */
 };
 _Static_assert(sizeof(struct seqsrc) <= J3_SEQSRC_BYTES, "j3.h gives the SEQ states J3_SEQSRC_BYTES");
 
+_Static_assert((SS_SENDS_ALL - SS_SENDS) * sizeof(struct ss) <= J3_SEQX_BYTES, "j3.h gives the extra send states J3_SEQX_BYTES");
 uint8_t *j3_block_b2(void);        /* padshape.c */
+
+/* send state k (0..31): 0..7 in struct seqsrc, 8..31 in J3_SEQX */
+static inline __attribute__((always_inline)) struct ss *send_ss(const struct seqsrc *q, unsigned k)
+{
+    return k < SS_SENDS ? (struct ss *)&q->s[SS_PADS + k]
+                        : (struct ss *)((uint8_t *)q - J3_SEQSRC + J3_SEQX) + (k - SS_SENDS);
+}
 
 static struct seqsrc *seqsrc_of(void)
 {
     uint8_t *j = j3_block_b2();
     return j ? (struct seqsrc *)(j + J3_SEQSRC) : 0;
+}
+
+/* ---- 2.7: EXP1 / EXP2 / PUMP / LINR triggered by pad 2..16 (duckpad.h) ----
+   Each (shape, pad) has its own envelope, worked out exactly as duck.c works out pad 1's (the same constants, stages
+   and float operations: test_duckpad.py compares them bit for bit), in master.c's block after LFO 2 / 3's state. An
+   envelope is worked out only if a slot was attached to it this boot, and then only in a block where its pad started a
+   voice since the last one or while it is not at rest. Its value is at + 4: what a parameter reads, like every source.
+   The trigger: duck_state.trigs (duck_thunk.S: a bit per pad, row * 4 + col, set at every voice start), read here
+   before lfo_tick clears it, in the same block as duck_block reads pad 1's flag. */
+#define DP_OFFSET (LFO_OFFSET + 0x600u)
+#define DP_MAGIC 0x44504144u       /* "DAPD" */
+#define DUCK_TRIGS (*(volatile const uint16_t *)(0x2405ff70u + 14))
+enum { DP_IDLE, DP_ATTACK, DP_HOLD, DP_RELEASE };
+#define DP_STEPS 32
+struct dp_env {
+    uint8_t stage, _r[3];
+    float value;                   /* + 4 */
+    float timer;
+};
+struct dp_state {
+    uint32_t magic;
+    uint16_t use[4], run[4];       /* per shape, bit pad: attached this boot / not at rest */
+    uint32_t _r;
+    struct dp_env e[4][16];
+};
+_Static_assert(sizeof(struct lfo_state) <= 0x600u && 0x600u + sizeof(struct dp_state) <= LFO_WL,
+               "the envelopes sit in master.c's LFO block between struct lfo_state and fxsend.c's list (WL_OFFSET)");
+/* duck.c's tables, the same numbers (test_duckpad.py compares them with bank 1's) */
+static const float dp_curve[3][DP_STEPS + 1] = {
+    { 1.00000f, 0.86474f, 0.74760f, 0.64614f, 0.55826f, 0.48216f, 0.41624f, 0.35915f,
+    0.30970f, 0.26687f, 0.22978f, 0.19765f, 0.16983f, 0.14573f, 0.12486f, 0.10678f,
+    0.09112f, 0.07756f, 0.06582f, 0.05565f, 0.04684f, 0.03920f, 0.03260f, 0.02687f,
+    0.02191f, 0.01762f, 0.01390f, 0.01068f, 0.00789f, 0.00547f, 0.00338f, 0.00157f,
+    0.00000f },
+    { 1.00000f, 0.78085f, 0.63500f, 0.52758f, 0.44390f, 0.37638f, 0.32060f, 0.27375f,
+    0.23391f, 0.19974f, 0.17025f, 0.14470f, 0.12250f, 0.10319f, 0.08639f, 0.07180f,
+    0.05916f, 0.04825f, 0.03889f, 0.03090f, 0.02415f, 0.01850f, 0.01384f, 0.01005f,
+    0.00704f, 0.00471f, 0.00296f, 0.00171f, 0.00088f, 0.00037f, 0.00011f, 0.00001f,
+    0.00000f },
+    { 1.00000f, 0.96875f, 0.93750f, 0.90625f, 0.87500f, 0.84375f, 0.81250f, 0.78125f,
+    0.75000f, 0.71875f, 0.68750f, 0.65625f, 0.62500f, 0.59375f, 0.56250f, 0.53125f,
+    0.50000f, 0.46875f, 0.43750f, 0.40625f, 0.37500f, 0.34375f, 0.31250f, 0.28125f,
+    0.25000f, 0.21875f, 0.18750f, 0.15625f, 0.12500f, 0.09375f, 0.06250f, 0.03125f,
+    0.00000f },
+};
+static const float dp_attack[4] = {1.0f, 1.0f, 5.0f, 4.0f};
+static const float dp_hold[4] = {0.0f, 0.0f, 100.0f, 25.0f};
+static const float dp_release[4] = {250.0f, 500.0f, 300.0f, 300.0f};
+static const uint8_t dp_shape[4] = {0, 0, 1, 2};
+
+uint8_t *master_block_b2(void);    /* padshape.c */
+
+/* duck_block's step for one envelope (src/duck.c), shape i */
+static void dp_step(volatile struct dp_env *e, unsigned i, float dt, int trig)
+{
+    float v = e->value, timer = e->timer;
+    int stage = trig ? DP_ATTACK : e->stage;
+    if (stage == DP_ATTACK) {
+        v += dt / dp_attack[i];
+        if (v >= 1.0f) {
+            v = 1.0f;
+            stage = DP_HOLD;
+            timer = 0.0f;
+        }
+    } else if (stage == DP_HOLD) {
+        timer += dt;
+        if (timer >= dp_hold[i]) {
+            stage = DP_RELEASE;
+            timer = 0.0f;
+        }
+    } else if (stage == DP_RELEASE) {
+        timer += dt;
+        float x = timer / dp_release[i] * (float)DP_STEPS;
+        int k = (int)x;
+        if (k >= DP_STEPS) {
+            v = 0.0f;
+            stage = DP_IDLE;
+        } else {
+            const float *c = dp_curve[dp_shape[i]];
+            v = c[k] + (c[k + 1] - c[k]) * (x - (float)k);
+        }
+    }
+    e->stage = (uint8_t)stage;
+    e->value = v;
+    e->timer = timer;
+}
+
+/* the envelopes due this block (seqsrc_tick, only while a used pad was hit or one moves): the new summary word */
+static __attribute__((noinline)) uint32_t dp_tick(uint32_t step, uint32_t dpm)
+{
+    uint8_t *m = master_block_b2();
+    dpm &= 0xffffu;
+    if (!m)
+        return dpm;
+    struct dp_state *d = (struct dp_state *)(m + DP_OFFSET);
+    if (d->magic != DP_MAGIC)
+        return dpm;
+    if (step > MAX_STEP)
+        step = 0;
+    float dt = (float)step / 48.0f;
+    unsigned trigs = DUCK_TRIGS, any = 0;
+    for (unsigned s = 0; s < 4; s++) {
+        unsigned go = d->use[s] & (trigs | d->run[s]), run = 0;
+        if (!go)
+            continue;                              /* (run[s], always within use[s], is 0 as well) */
+        for (; go; go &= go - 1u) {
+            unsigned p = (unsigned)__builtin_ctz(go);
+            volatile struct dp_env *e = &d->e[s][p];
+            dp_step(e, s, dt, (int)(trigs >> p & 1u));
+            if (e->stage != DP_IDLE)
+                run |= 1u << p;
+        }
+        d->run[s] = (uint16_t)run;
+        any |= run;
+    }
+    return any ? dpm | 0x80000000u : dpm;
+}
+
+/* the envelope of a per-pad code, marked in use (audio task: the slot setup); 0 without master.c's block. The first
+   attach of a boot starts every envelope at rest (SDRAM is not cleared at boot; the summary word is) */
+static void *dp_obj(struct seqsrc *q, unsigned code)
+{
+    uint8_t *m = master_block_b2();
+    if (!m || !q)
+        return 0;
+    struct dp_state *d = (struct dp_state *)(m + DP_OFFSET);
+    if (!(q->dp & 0xffffu) || d->magic != DP_MAGIC) {
+        for (unsigned i = 0; i < sizeof *d / 4; i++)
+            ((volatile uint32_t *)d)[i] = 0;
+        d->magic = DP_MAGIC;
+    }
+    unsigned s = DP_SHAPE(code), p = DP_PAD(code);
+    d->use[s] |= (uint16_t)(1u << p);
+    q->dp |= 1u << p;
+    return &d->e[s][p];
 }
 
 /* ---- the tick ---- */
@@ -121,29 +278,40 @@ static void follow(struct ss *t, float steps, int *cur, uint32_t *got)
 
 void mon_block(uint8_t *j);         /* monitor.c: the title bar readout's look at this block */
 
-/* duck_block, once per audio block (bank 2 live) */
-void seqsrc_tick(const uint8_t *engine)
+/* the states in use follow their sequences (seqsrc_tick, a leaf of its own: a block with none in use needs no frame) */
+static __attribute__((noinline)) void follow_all(struct seqsrc *q, uint32_t a, uint32_t b, uint32_t step)
 {
-    struct seqsrc *q = seqsrc_of();
-    if (!q)
-        return;
-    mon_block((uint8_t *)q - J3_SEQSRC);
-    if (*(const uint16_t *)((uint8_t *)q - J3_SEQSRC + J3_FXS + 14u))   /* LIVE REC's gate (fxsend.c struct fxs lr_gate,
-                                                   liverec_eng.c LR_GATE): 0 while no lane is in use, where lr_tick
-                                                   would return at once */
-        lr_tick(engine, (uint8_t *)q - J3_SEQSRC);   /* liverec_eng.c: REC, the takes, capture and playback */
-    uint32_t now = *(const uint32_t *)engine, step = now - q->last;
-    q->last = now;
-    uint32_t a = q->pads, b = q->sends;
-    if (!(a | b))
-        return;
     float steps = step > MAX_STEP ? 0.0f : (float)step;
     int cur[17];
     uint32_t got = 0;
     for (; a; a &= a - 1u)
         follow(&q->s[__builtin_ctz(a)], steps, cur, &got);
     for (; b; b &= b - 1u)
-        follow(&q->s[SS_PADS + (unsigned)__builtin_ctz(b)], steps, cur, &got);
+        follow(send_ss(q, (unsigned)__builtin_ctz(b)), steps, cur, &got);
+}
+
+/* duck_block, once per audio block (bank 2 live) */
+void seqsrc_tick(const uint8_t *engine)
+{
+    uint8_t *j = j3_block_b2();
+    if (!j)
+        return;
+    struct seqsrc *q = (struct seqsrc *)(j + J3_SEQSRC);
+    mon_block(j);
+    if (*(const uint16_t *)(j + J3_FXS + 14u))    /* LIVE REC's gate (fxsend.c struct fxs lr_gate, liverec_eng.c LR_GATE):
+                                                   0 while no lane is in use, where lr_tick would return at once */
+        lr_tick(engine, j);                       /* liverec_eng.c: REC, the takes, capture and playback */
+    uint8_t *sl = *(uint8_t *const *)(j + J3_SL);
+    if (sl && *(const volatile uint32_t *)(sl + SL_BARS))
+        cf_tick(engine, sl);                      /* 2.8, clipfile.c: a loaded .clip's note at the bar */
+    uint32_t now = *(const uint32_t *)engine, step = now - q->last;
+    q->last = now;
+    uint32_t dpm = q->dp;
+    if (dpm && (dpm & (DUCK_TRIGS | 0x80000000u)))
+        q->dp = dp_tick(step, dpm);               /* 2.7: the per-pad duck envelopes, only while one is hit or moving */
+    uint32_t a = q->pads, b = q->sends;
+    if (a | b)
+        follow_all(q, a, b, step);
 }
 
 /* ---- states ---- */
@@ -155,14 +323,13 @@ static float rate_of(unsigned code, float least)
     return g > 0.0f ? 1.0f / g : 0.0f;
 }
 
-/* the state of (owner, target, slot) among n from `first`, or a free one (add); -1 none */
-static int find(const struct seqsrc *q, uint32_t used, unsigned first, unsigned n, uint32_t owner, unsigned target,
-                unsigned slot, int add)
+/* the pads' and FX cells' state of (owner, target, slot), or a free one (add); -1 none */
+static int find(const struct seqsrc *q, uint32_t owner, unsigned target, unsigned slot, int add)
 {
     int free_ = -1;
-    for (unsigned i = 0; i < n; i++) {
-        const struct ss *t = &q->s[first + i];
-        if (!(used >> i & 1u)) {
+    for (unsigned i = 0; i < SS_PADS; i++) {
+        const struct ss *t = &q->s[i];
+        if (!(q->pads >> i & 1u)) {
             if (free_ < 0)
                 free_ = (int)i;
         } else if (t->owner == owner && t->target == target && t->slot == slot)
@@ -204,7 +371,7 @@ static struct ss *pad_slot(uint32_t owner, unsigned target, unsigned slot, unsig
     *had = 0;
     if (!q)
         return 0;
-    int seq = STEPMOD_IS_SRC(code), i = find(q, q->pads, 0, SS_PADS, owner, target, slot, seq);
+    int seq = STEPMOD_IS_SRC(code), i = find(q, owner, target, slot, seq);
     if (i < 0 && seq) {                           /* all taken: free the pads' slots that no longer say SEQ */
         for (uint32_t m = q->pads; m; m &= m - 1u) {
             unsigned k = (unsigned)__builtin_ctz(m);
@@ -214,7 +381,7 @@ static struct ss *pad_slot(uint32_t owner, unsigned target, unsigned slot, unsig
                 t->owner = 0;
             }
         }
-        i = find(q, q->pads, 0, SS_PADS, owner, target, slot, 1);
+        i = find(q, owner, target, slot, 1);
     }
     if (i < 0)
         return 0;
@@ -252,17 +419,26 @@ static void setup_a(uint8_t *pad, uint8_t *cmd);
 static void setup_b(uint8_t *pad, uint8_t *cmd);
 
 /* each pad slot setup, then LIVE REC's take put back if the setup took it off its parameter (liverec_eng.c: the block
-   the setup lands in plays the take, not the hand) */
+   the setup lands in plays the take, not the hand). 2.7: a MIDI Vol / MIDI Pan slot src/ccabs.c moves the knob for
+   (cca_ctl) is set up with no source (the knob is the controller's value), its source put back in the message after */
 void seqsrc_setup_b2(uint8_t *pad, uint8_t *cmd)
 {
+    uint16_t *source = (uint16_t *)(cmd + 0x14), code = *source;
+    if (cca_ctl(cmd))
+        *source = 0;
     setup_a(pad, cmd);
     lr_setup_end();
+    *source = code;
 }
 
 void seqsrc_setup_b_b2(uint8_t *pad, uint8_t *cmd)
 {
+    uint16_t *source = (uint16_t *)(cmd + 0x14), code = *source;
+    if (cca_ctl(cmd))
+        *source = 0;
     setup_b(pad, cmd);
     lr_setup_end();
+    *source = code;
 }
 
 static void setup_a(uint8_t *pad, uint8_t *cmd)
@@ -339,8 +515,24 @@ void seqsrc_fx_b2(uint8_t *engine, uint8_t *cmd)
     uint32_t cell = *(const uint32_t *)(cmd + 8);
     int had;
     struct ss *t = pad_slot(OWN_FX | (cell & 0x7fffu), target, slot, code, &had);
+    if (code == 1u || code - 5u < 2u)
+        lr_slot_env(engine, cmd);                  /* liverec_eng.c: a take's slot given ENV / LFO 2 / LFO 3 */
     if (lr_setup_fx(engine, cmd))                  /* liverec_eng.c: an LREC code, set up there */
         return;
+    if (DP_IS(code)) {                             /* 2.7: EXP / PUMP / LINR on pad 2..16 */
+        int amount = *(const int16_t *)(cmd + 0x16);
+        void *o = DP_PAD(code) && amount != 0x1000 ? dp_obj(seqsrc_of(), code) : 0;
+        *source = (uint16_t)DP_GLOBAL(DP_SHAPE(code));   /* left so: every module's own handler after this one (the
+                                                   broadcast FUN_0805f32c, same message) sees pad 1's stock code */
+        if (o)
+            fw_fx_attach(engine + FX_MGR, o, cell, target, slot, amount);   /* stock's path for its own code
+                                                   (FUN_080519e0 @0x08051a1e), with this pad's envelope */
+        else
+            fw_fx_setup(engine, cmd);              /* stock's own for pad 1's code: no master block, or the Amount
+                                                      0x1000 (row 0x55's "on"), for which stock attaches another
+                                                      object (engine + 0xd760 ...) that no pad feeds */
+        return;
+    }
     if (t) {
         fw_fx_attach(engine + FX_MGR, t, cell, target, slot, *(const int16_t *)(cmd + 0x16));
         return;
@@ -352,39 +544,93 @@ void seqsrc_fx_b2(uint8_t *engine, uint8_t *cmd)
 }
 
 /* ---- the FX sends (fxsend.c) ---- */
-/* GUI side: fxsend.c's send b (its s[] index), slot i (0..2) now has source `code`; 1 = it has a SEQ state */
-int seqsrc_send(unsigned b, unsigned i, unsigned code)
+/* GUI side: the SEQ states pad p's four sends have, one look at each state: at[s x 3 + i] = the state of send s
+   (FX 1 .. FX 4), slot i, + 1; 0 none (fxs: fxsend.c's block in the J3 block) */
+__attribute__((optimize("O2"))) void seqsrc_pad(const uint8_t *fxs, unsigned p, uint8_t *at)
 {
-    struct seqsrc *q = seqsrc_of();
-    if (!q || b >= 64u || i >= 3u)
-        return 0;
-    int seq = STEPMOD_IS_SRC(code), k = find(q, q->sends, SS_PADS, SS_SENDS, OWN_SEND + b, 0, i, seq);
-    if (k < 0)
-        return 0;
-    struct ss *t = &q->s[SS_PADS + (unsigned)k];
-    uint32_t bit = 1u << k;
-    if (!seq) {
-        q->sends &= ~bit;                         /* off for the audio side first */
-        t->owner = 0;
-        return 0;
+    const struct seqsrc *q = (const struct seqsrc *)(fxs - J3_FXS + J3_SEQSRC);
+    for (unsigned i = 0; i < 12u; i++)
+        at[i] = 0;
+    const struct ss *t = send_ss(q, 0);
+    for (unsigned k = 0; k < SS_SENDS_ALL; k++, t++) {
+        if (k == SS_SENDS)
+            t = send_ss(q, k);
+        unsigned b = t->owner - OWN_SEND;          /* its s[] index: p x 2 + send, 32 more for FX 3 / FX 4 (a free one: 0) */
+        if (__builtin_expect((b & ~0x21u) == p * 2u, 0) && t->slot < 3u && (q->sends >> k & 1u))
+            at[((b & 1u) | (b >> 5) << 1) * 3u + t->slot] = (uint8_t)(k + 1u);
     }
-    int fresh = !(q->sends & bit);
-    if (fresh)
-        t->owner = 0;                             /* not this slot's until it is filled in */
-    fill(t, OWN_SEND + b, 0, i, code, SEND_MIN_RAMP, fresh);
-    q->sends |= bit;
-    return 1;
 }
 
-/* audio side: send b's SEQ slots, the sum of Amount x value (fxs: fxsend.c's block in the J3 block) */
-float seqsrc_send_y(const uint8_t *fxs, unsigned b, const int16_t *amt)
+/* GUI side: fxsend.c's send b (its s[] index), its three slots now have sources code[0..2] (anything but a SEQ code:
+   none); at: seqsrc_pad's for it, kept right. 1 = one of them has a SEQ state */
+int seqsrc_send(const uint8_t *fxs, unsigned b, const uint16_t *code, uint8_t *at)
+{
+    struct seqsrc *q = (struct seqsrc *)((uint8_t *)(uintptr_t)fxs - J3_FXS + J3_SEQSRC);
+    int any = 0;
+    for (unsigned i = 0; i < 3u; i++) {
+        unsigned k = at[i];
+        int seq = STEPMOD_IS_SRC(code[i]), fresh = !k;
+        if (fresh) {
+            if (!seq || q->sends == 0xffffffffu)
+                continue;                          /* nothing to do, or no state free: the slot stays silent */
+            k = (unsigned)__builtin_ctz(~q->sends) + 1u;
+            at[i] = (uint8_t)k;
+        }
+        uint32_t bit = 1u << (k - 1u);
+        struct ss *t = send_ss(q, k - 1u);
+        if (!seq) {
+            q->sends &= ~bit;                      /* off for the audio side first */
+            t->owner = 0;
+            at[i] = 0;
+            continue;
+        }
+        if (fresh)
+            t->owner = 0;                          /* not this slot's until it is filled in */
+        fill(t, OWN_SEND + b, 0, i, code[i], SEND_MIN_RAMP, fresh);
+        q->sends |= bit;
+        any = 1;
+    }
+    return any;
+}
+_Static_assert(SS_SENDS_ALL == 32u, "a bit of `sends` each");
+
+/* send b's SEQ slots, the sum of Amount x value, state by state (fxs: fxsend.c's block in the J3 block) */
+static inline __attribute__((always_inline)) float send_y(const uint8_t *fxs, unsigned b, const int16_t *amt)
 {
     const struct seqsrc *q = (const struct seqsrc *)(fxs - J3_FXS + J3_SEQSRC);
     float y = 0.0f;
     for (uint32_t m = q->sends; m; m &= m - 1u) {
-        const struct ss *t = &q->s[SS_PADS + (unsigned)__builtin_ctz(m)];
+        const struct ss *t = send_ss(q, (unsigned)__builtin_ctz(m));
         if (t->owner == OWN_SEND + b && t->slot < 3u)
             y += (float)amt[t->slot] * t->value;
     }
     return y;
+}
+
+/* audio side: the send mixes' */
+float seqsrc_send_y(const uint8_t *fxs, unsigned b, const int16_t *amt)
+{
+    return send_y(fxs, b, amt);
+}
+
+/* 2.7, GUI side (fxsend.c fxs_heard: the grey marker on the FX grid's send bars): the same sum, the same operations in
+   the same order, from flash (the audio side's copy runs from ITCM, which GUI code does not call: src/itcm.list) */
+__attribute__((no_icf)) float seqsrc_send_yg(const uint8_t *fxs, unsigned b, const int16_t *amt)
+{
+    return send_y(fxs, b, amt);
+}
+
+/* GUI side (fxsend.c fxs_open_mask): the sends' SEQ states that follow a sequence, as seqsrc_send_y reads them: each its
+   send (s[] index), | slot << 6 | sequence (1..16) << 8 in l[]; how many */
+unsigned seqsrc_send_list(const uint8_t *fxs, uint16_t l[SS_SENDS_ALL])
+{
+    const struct seqsrc *q = (const struct seqsrc *)(fxs - J3_FXS + J3_SEQSRC);
+    unsigned n = 0;
+    for (uint32_t m = q->sends; m; m &= m - 1u) {
+        const struct ss *t = send_ss(q, (unsigned)__builtin_ctz(m));
+        unsigned b = t->owner - OWN_SEND;
+        if (b < 64u && t->slot < 3u && t->seq - 1u < STEPMOD_SEQS)
+            l[n++] = (uint16_t)(b | (unsigned)t->slot << 6 | (unsigned)t->seq << 8);
+    }
+    return n;
 }

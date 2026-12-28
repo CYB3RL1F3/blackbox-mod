@@ -39,7 +39,10 @@ stepper's count (stock's 2 until a turn sees the clipboard, then 3); COPY / CUT 
 (settings, colour, names, notes, the destination's play state, fresh note ids, the engine's traffic, UNDO, the seqmode
 tag, written with the backup domain opened by bkp_enable); the clipboard's lists on the clip / UNDO pool; all 9 mode
 pairs x both step modes; 4 x 511 notes; PSTE onto the cut source and onto a playing sequence; the hold-and-turn guard on
-all four buttons both ways, and a release with no press of its own; the taps; the refusals (empty clipboard, Wavetable
+all four buttons both ways, and a release with no press of its own; the taps; LOAD (2.8), the button stock leaves blank above UNDO: its text on page 0 from the first page turn on, its
+release there and only there (one of its own press, on the grid) asks saveload_ui.c's slu_seq_browser (observed and
+answered here; test_saveload_ui.py has the rest) for the selected cell, its id 0 still going where stock's blank sends
+it; the refusals (empty clipboard, Wavetable
 hold, room, a cell off the grid, another screen); the event pools; a J3 block re-taken over stale SDRAM. Against STOCK,
 step for step: without bank 2 and with bank 2 but no J3 block, everything (the knob's two positions and its clamp, every
 selection's reset, the buttons in any order); with the clipboard, pages 0 and 1 (all but the turns past A-D, which reach
@@ -171,6 +174,9 @@ class Rig:
             rcc, pwr = struct.unpack("<I", uc.mem_read(RCC_AHB4ENR, 4))[0], struct.unpack("<I", uc.mem_read(PWR_CR1, 4))[0]
             self.tag_writes.append((value, bool(rcc & BKPRAMEN), bool(pwr & DBP)))
         e.uc.hook_add(UC_HOOK_MEM_WRITE, tag_write, begin=SEQMODE_TAG, end=SEQMODE_TAG + 3)
+        self.loads = []               # LOAD's requests: slu_seq_browser(view, cell), answered here
+        if bank2 and not self.stock and "slu_seq_browser" in e.sym:
+            e.stubs[e.sym["slu_seq_browser"] & ~1] = lambda: (self.loads.append((e.arg(0), e.arg(1))), e.ret(0))
         self.b2_entries = []          # sc_child_b2 / sc_relabel_b2 entered (bank 2 live)
         if bank2 and not self.stock:
             for n in ("sc_child_b2", "sc_relabel_b2"):
@@ -493,6 +499,7 @@ check(f"ROOM_MIN ({ROOM_MIN}) is BUILD_BYTES ({BUILD_BYTES}) + the 64 KB margin 
 # =====================================================================================================================
 # 3. The pages (stock grid view, the real knob)
 PAGE0 = (("", 0, False), ("UNDO", 0x11E, False), ("CLR", 0x26, False), ("OFF", 0x11F, False))
+PAGE0_LOAD = (("LOAD", 0, False),) + PAGE0[1:]            # the same with the clipboard there, relabelled by a page turn
 PAGE2 = (("CUT", ID_CUT, False), ("COPY", ID_COPY, False), ("PSTE", ID_PSTE, False), ("CLR", 0x26, False))
 check("built: position 0, panel 0x3d5c, stock page 0 (blank / UNDO / CLR / OFF, ids 0 / 0x11e / 0x26 / 0x11f); the "
       "knob stepper's count stock's 2 (the ctor's)", r.col() == (0, 0, "0x3d5c", PAGE0) and e.r32(STEP + 0x10) == 2,
@@ -721,7 +728,35 @@ r.goto(2)
 check("clipboard full: page 2 with PSTE lit, the other three unlit",
       r.col() == (2, 2, "0x3d5c", PAGE2[:2] + (("PSTE", ID_PSTE, True),) + PAGE2[3:]), r.col())
 r.goto(0)
-check("back to page 0: stock labels and ids, light off", r.col() == (0, 0, "0x3d5c", PAGE0), r.col())
+check("back to page 0: stock labels and ids, the blank button's text LOAD, light off",
+      r.col() == (0, 0, "0x3d5c", PAGE0_LOAD), r.col())
+
+# ---- LOAD, on page 0
+r.sel(B)
+r.forget()
+r.loads.clear()
+snap0 = (r.cellstate(B), r.clipstate(), r.undo())
+r.press(P0 + B_BLANK)
+down = (list(r.loads), list(r.arrived))
+r.release(P0 + B_BLANK)
+check("LOAD: nothing on its press but stock's id 0 to the app, on its release the browser for the selected cell, once; no "
+      "engine traffic, the cell, the clipboard, UNDO unchanged",
+      down == ([], [(0, B)]) and r.loads == [(VIEW, B)] and r.arrived == [(0, B), (0, B)] and not r.log
+      and (r.cellstate(B), r.clipstate(), r.undo()) == snap0, (down, r.loads, r.arrived, r.log))
+r.loads.clear()
+r.release(P0 + B_BLANK)                                 # a second release, its press long done
+r.press(P0 + B_BLANK), r.press(P0 + B_UNDO), r.release(P0 + B_BLANK), r.release(P0 + B_UNDO)
+r.press(P0 + B_BLANK), r.goto(2), r.release(P0 + B_BLANK)
+r.goto(0)
+e.uc.mem_write(APP + 0x8CA4, bytes([2]))                # another screen by the time it is released
+r.click(B_BLANK)
+e.uc.mem_write(APP + 0x8CA4, bytes([0x2C]))
+off = list(r.loads)
+r.sel(cid(3, 4))                                        # the grid's fifth column: no sequence
+r.click(B_BLANK)
+check("...a release without its press, after another button's press, turned to page 2 meanwhile, on another screen, or for "
+      "no sequence: no browser", off == [] and r.loads == [], (off, r.loads))
+r.sel(B)
 
 # ---- taps
 r.goto(2)
@@ -844,8 +879,8 @@ check("bank 2 live but no J3 block (j3_block() 0): the knob's right-hand stop is
       "first turn, from the 3 the clipboard had), page 0's labels and ids untouched, a tap there is stock's 0xfa, back "
       "to page 0 stock; bank 2's halves never entered",
       crash is None and r.call(e.sym["b2_live"]) == 1 and r.call(e.sym["j3_block"]) == 0 and c_nj[:3] == (1, 1, "A-D")
-      and cnt == 2 and c_nj[3] == PAGE0 and arr[:1] == [(0xFA, 0x100 | (t & 0xFF))]
-      and r.col() == (0, 0, "0x3d5c", PAGE0) and b2_seen == ["sc_child_b2", "sc_relabel_b2"] and not r.b2_entries,
+      and cnt == 2 and c_nj[3] == PAGE0_LOAD and arr[:1] == [(0xFA, 0x100 | (t & 0xFF))]
+      and r.col() == (0, 0, "0x3d5c", PAGE0_LOAD) and b2_seen == ["sc_child_b2", "sc_relabel_b2"] and not r.b2_entries,
       crash or (c_nj, cnt, arr, b2_seen, r.b2_entries))
 e.w32(J3_PTR, j3_keep)
 # the J3 block gone while the clipboard page is shown (a state the unit never reaches: the J3 block is fixed for the
@@ -860,7 +895,7 @@ e.w32(J3_PTR, j3_keep)
 r.knob(-5000)
 check("J3 block gone while the clipboard page is shown: a selection runs stock's stepper reset (sc_reset falls back to "
       "it when the clipboard is not there)", p_nj == (2, 2, "0x3d5c") and s_nj == (200, 0, 2)
-      and r.col() == (0, 0, "0x3d5c", PAGE0), (p_nj, s_nj, r.col()))
+      and r.col() == (0, 0, "0x3d5c", PAGE0_LOAD), (p_nj, s_nj, r.col()))
 check("every app -> GUI post above (stock's and the paste's 0x66) went to the app's own queue app+0x30",
       r.queues == {APP + 0x30}, [hex(q) for q in r.queues])
 check("no stray memory access anywhere above", not r.unmapped, r.unmapped)
@@ -873,13 +908,15 @@ WATCH = (cid(1, 2), cid(0, 1), cid(3, 3))                 # cells with notes, so
 
 def snap(r, count=True):
     """all the view keeps that the knob, a selection or a button touches, the notes of the WATCH cells, and what reached
-    the app and the engine since the last step. count=False leaves the lower-right stepper's count out"""
+    the app and the engine since the last step. count=False (the clipboard is there) leaves the lower-right stepper's count
+    out, and there the button stock leaves blank may read LOAD (its text on page 0 is checked above)"""
     e = r.e
 
     def stp(o, n=True):
         return (e.r32(VIEW + o), e.r32(VIEW + o + 4), e.r32(VIEW + o + 0xC)) + ((e.r32(VIEW + o + 0x10),) if n else ())
     return (stp(0x1AE0, count), e.r8(SHOWN), e.r8(P0 + 0x30), e.r8(P1 + 0x30),
-            tuple((r.label(P0 + o), e.r32(P0 + o + 0x14), e.r8(P0 + o + 0x96)) for o in TOP2BOT),
+            tuple(("" if not count and o == B_BLANK and r.label(P0 + o) == "LOAD" else r.label(P0 + o), e.r32(P0 + o + 0x14),
+                   e.r8(P0 + o + 0x96)) for o in TOP2BOT),
             tuple((r.label(b), e.r32(b + 0x14), e.r8(b + 0x96)) for b in AD.values()),
             e.r16(SEL), e.r32(VIEW + 0x3D58), tuple(stp(o) for o in (0x1A98, 0x1AB0, 0x1AC8)),
             tuple(r.count(r.layer(c, l)) for c in WATCH for l in range(4)), tuple(r.arrived),

@@ -37,7 +37,9 @@
  */
 #include <stdint.h>
 #include "stepmod.h"
+#include "saveload.h"
 #include "ratchet.h"
+#include "ccabs.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*vfn)(void);
@@ -160,6 +162,11 @@ static struct stepmod *sm(void)
     return j ? (struct stepmod *)(j + J3_STEPMOD) : 0;
 }
 
+/* The block whose RAM vtable widget w (the piano view or its roll) carries: only stepmod_frame puts them there, from the
+   block sm() found, whose address is written at boot only (j3.c j3_alloc; wavetable_b2.c wt_poll_b2 relies on the
+   same). For the slots ours (reached only through that vtable): no sm() (about 36 instructions) a call. */
+#define SM_OF(w, field) ((struct stepmod *)((uint8_t *)*(void *const *)(w) - __builtin_offsetof(struct stepmod, field)))
+
 uint32_t stepmod_mask(void)
 {
     struct stepmod *m = sm();
@@ -177,9 +184,10 @@ void sm_mode_b2(const uint8_t *store, uint32_t mode)
     struct stepmod *m = sm();
     uint32_t off = (uint32_t)store - APP_CELLS, row = off / 0x370u, col = off % 0x370u / 0xb0u;
     if (m && row < 4 && col < 4) {
-        uint32_t bit = 1u << (row * 4 + col);
-        m->mask = mode == STEPMOD_MODE ? m->mask | bit : m->mask & ~bit;
+        stepmod_mark(&m->mask, row * 4 + col, mode);
         eu_mode_sent(row, col, mode);             /* a EUCLID flag left on a cell that is no longer PADS goes */
+        cca_seq(row * 4 + col);                   /* a load: its CC slots move their knobs, as the pads' */
+        sf_sent(row * 4 + col);                   /* a .seq that waits does not land in a new project */
     }
 }
 
@@ -765,7 +773,7 @@ __attribute__((noinline)) static int rt_knob(struct stepmod *m, uint8_t *view, i
 
 static void roll_draw(uint8_t *roll, const uint8_t *dc)
 {
-    struct stepmod *m = sm();
+    struct stepmod *m = SM_OF(roll, roll_vt);
     uint8_t *view = roll - V_ROLL;
     unsigned kind = m ? seq_kind(view, m) : 0;
     if (kind == K_EU) {
@@ -783,7 +791,7 @@ static void roll_draw(uint8_t *roll, const uint8_t *dc)
    last thing it draws). A EUCLID or MOD sequence shown since (its refresh is not ours): the cache goes, 2.5's slot. */
 static void roll_draw_rt(uint8_t *roll, const uint8_t *dc)
 {
-    struct stepmod *m = sm();
+    struct stepmod *m = SM_OF(roll, roll_vt);
     if (!m || seq_kind(roll - V_ROLL, m)) {
         if (m) {
             rtu(m)->n = 0;
@@ -797,18 +805,136 @@ static void roll_draw_rt(uint8_t *roll, const uint8_t *dc)
         rt_draw(rtu(m), roll, dc);
 }
 
+/* ---- G4 (2.7): the PADS / KEYS / MIDI roll's full pass only when what it shows changed ----
+   Stock's view tick FUN_080c17e0 stores 1 in roll + 0xa938 every frame (strb @0x080c183e) and the roll's tick ORs it
+   into the frame's full flag (@0x080bd1de): the whole screen is drawn again every frame, stopped or playing. Every
+   OTHER "redraw me" stays: the byte as the view's tick found it (view_tick, before stock's store: a request since the
+   roll's last tick: stepmod.c redraw, pianofold.c, stock's own), the note widgets' own flags (+ 0x4c, their tick),
+   every other widget's flags, the holder's (screen switch, theme). The full pass draws layer 0 (FUN_0808b2d0: FUN_0808f7e8(surface, 0)), which the
+   LTDC keeps showing until the next one (its two buffers flip only at a conversion, FUN_08041ba4), so a frame without
+   it shows exactly what a full pass would have drawn again as long as nothing it reads changed. The partial pass
+   (layer 1: the playhead and cursor columns, FUN_080bc974's dc[1] branch) runs exactly when stock runs it.
+   roll_sig: every input of the roll's full draw, read after stock's tick (a fling's scroll lands in the same frame):
+   the roll's box and hidden byte; its own state words from + 0xa038 to the view's ref (+ 0xb458: rows, steps, scroll,
+   row / step bounds, zoom, Step Mode, Pads, fold and its list, the selection), the playhead step + 0xa034 (the partial
+   pass's) and the touch / fling state + 0xadc8..0xae67 (a fling's speed decays every frame) left out; each child's vtable and hidden byte and, shown, its box, selected byte (+ 0x32) and children; the
+   ratchet marks' inputs (rt_draw: the cache and each cached event's id and hit word); the key strip's slice numbers'
+   inputs (pianoslice.c: the Play Pad, MIDI, the pad's mode and slice count); the view's words from its ref to its
+   header (+ 0xb490..0xb4a3: the shown sequence, the Play Pad). Theme changes come with the holder's own full redraw
+   (theme.c). Stock's full pass every frame, as before, while any of the view's own widgets but the roll and the
+   header is shown (the Event page, EDIT's menu, the mode list, the third menu, both pickers: they exist only on this
+   view, whose every-frame pass they may rely on; roll_sig returns 0), and on the first frame the roll is ticked after
+   a frame it was not (another screen: stepmod_frame hands g4_cur, 0 unless the roll's tick stored one, to g4_prev). */
+#define R_SIG_LO   0xa038u
+#define R_SIG_HI   0xb458u        /* view + 0xb490: the shown sequence's ref, the roll's end */
+#define R_TOUCH_LO 0xadc8u        /* left out: the touch and fling state (+ 0xadcc fling, + 0xae14 its speed, which */
+#define R_TOUCH_HI 0xae68u        /* decays every frame of a fling, + 0xae24 state, + 0xae30..0xae5c points): the draw
+                                     reads only the scroll it lands in (+ 0xa93c / + 0xa940, hashed) */
+#define V_PAD      0xb49cu        /* pianoslice.c: the Play Pad (u16) */
+#define V_HEAD     0xb4a4u        /* the header (vtable 0x080f1864), the view's first child */
+#define V_MIDI     0xf5e1u
+#define W_SEL      0x32u
+#define W_KIDS     0x1cu
+#define W_NEXT     0x24u
+#define P_MODE     0x8bu
+#define CELL_SLICES 0x2cu
+typedef uint8_t *(*pcell_fn)(uint8_t *app, const void *ref);
+#define fw_pad_cell ((pcell_fn)FN(0x08098d0c))
+
+#define SIG_K 0x01000193u
+
+static uint32_t mix(uint32_t h, uint32_t w)
+{
+    return h * SIG_K + w;                             /* one multiply-add: a different h or w, a different result */
+}
+
+/* mix over the words [p, end), four a turn (both spans are whole groups of four) */
+static uint32_t mix_span(uint32_t h, const uint32_t *p, const uint32_t *end)
+{
+    uint32_t k = SIG_K;
+    __asm__("1: ldmia %[p]!, {r4, r5, r6, r7}\n"
+            "   mla %[h], %[h], %[k], r4\n"
+            "   mla %[h], %[h], %[k], r5\n"
+            "   mla %[h], %[h], %[k], r6\n"
+            "   mla %[h], %[h], %[k], r7\n"
+            "   cmp %[p], %[e]\n"
+            "   bcc 1b\n"
+            : [h] "+r"(h), [p] "+r"(p)
+            : [e] "r"(end), [k] "r"(k), "m"(*(const uint32_t(*)[0x400])p)
+            : "r4", "r5", "r6", "r7", "cc");
+    return h;
+}
+
+__attribute__((noinline)) static uint32_t roll_sig(const struct stepmod *m, uint8_t *view, uint8_t *roll)
+{
+    for (const uint8_t *c = *(uint8_t *const *)(view + W_KIDS); c; c = *(uint8_t *const *)(c + W_NEXT))
+        if (!c[W_HIDDEN] && c != roll && c != view + V_HEAD)
+            return 0;                                 /* a panel, menu or picker shown: every frame, as stock */
+    uint32_t h = 0x811c9dc5u;
+    const uint32_t *b = (const uint32_t *)(roll + W_BOX);
+    h = mix(mix(mix(mix(mix(h, b[0]), b[1]), b[2]), b[3]), roll[W_HIDDEN]);
+    const uint32_t *v = (const uint32_t *)(view + V_REF);
+    h = mix(mix(mix(mix(mix(h, v[0]), v[1]), v[2]), v[3]), v[4]);
+    h = mix_span(h, (const uint32_t *)(roll + R_SIG_LO), (const uint32_t *)(roll + R_TOUCH_LO));
+    h = mix_span(h, (const uint32_t *)(roll + R_TOUCH_HI), (const uint32_t *)(roll + R_SIG_HI));
+    for (const uint8_t *c = *(uint8_t *const *)(roll + W_KIDS); c; c = *(uint8_t *const *)(c + W_NEXT)) {
+        h = mix(h, *(const uint32_t *)c ^ c[W_HIDDEN]);
+        if (!c[W_HIDDEN]) {
+            const uint32_t *cb = (const uint32_t *)(c + W_BOX);
+            h = mix(mix(mix(mix(mix(h, cb[0]), cb[1]), cb[2]), cb[3]), c[W_SEL] ^ *(const uint32_t *)(c + W_KIDS));
+        }
+    }
+    const struct rtui *t = rtu(m);                    /* rt_draw's own inputs */
+    h = mix(mix(h, t->n | (uint32_t)t->f64 << 16), (uint32_t)t->list);
+    if (t->n && t->list) {
+        const uint8_t *pool = *t->list->pool;
+        for (unsigned i = 0; i < t->n && i < RTU_MAX; i++) {
+            const uint8_t *ev = pool + t->e[i].h * EV_SIZE;
+            h = mix(mix(h, t->e[i].w | (uint32_t)t->e[i].h << 16), ev_word(ev, RT_FIELD) ^ ev_word(ev, EV_ID) * 0x9e3779b1u);
+        }
+    }
+    unsigned pad = *(const uint16_t *)(view + V_PAD);  /* pianoslice.c's own inputs */
+    h = mix(h, pad | (uint32_t)view[V_MIDI] << 16);
+    if (!roll[0xae74] && !view[V_MIDI] && (pad & 0xffu) >> 4 <= 3 && (pad & 0xfu) <= 3) {
+        struct ref r = {REF_TAG, (uint16_t)pad, 0};
+        const uint8_t *cell = fw_pad_cell(APP, &r);
+        if (cell)
+            h = mix(mix(h, fw_get(cell, P_MODE)), *(const uint32_t *)(cell + CELL_SLICES));
+    }
+    return h | 1u;                                    /* never 0: 0 = not drawn yet */
+}
+
+/* the piano view's tick (its slot 0, RAM vtable): a "redraw me" the roll got since its last tick, before stock's view
+   tick FUN_080c17e0 stores 1 there again (@0x080c183e) */
+static void view_tick(uint8_t *view, uint8_t *dirty)
+{
+    SM_OF(view, view_vt)->g4_req |= view[V_ROLL + R_REDRAW];
+    ((tick_fn)((const uint32_t *)VIEW_VT)[0])(view, dirty);
+}
+
 static void roll_tick(uint8_t *roll, uint8_t *dirty)
 {
-    struct stepmod *m = sm();
+    struct stepmod *m = SM_OF(roll, roll_vt);
     uint8_t *view = roll - V_ROLL;
     unsigned kind = m ? seq_kind(view, m) : 0;
     if (kind == K_EU) {
         roll[R_REDRAW] = 0;                           /* stock's view tick asks for the whole roll every frame */
         ((tick_fn)((const uint32_t *)ROLL_VT)[0])(roll, dirty);
-        eu_roll_tick(view, dirty);                    /* EUCLID: only when what it shows changed */
+        eu_roll_tick(view, dirty);                    /* EUCLID: only when what it shows changed (G4: g4_cur stays 0,
+                                                         so the first PADS / KEYS / MIDI frame after it is drawn whole) */
         return;
     }
-    ((tick_fn)((const uint32_t *)ROLL_VT)[0])(roll, dirty);
+    if (!kind && m && *(const void *const *)view == (const void *)m->view_vt) {
+        roll[R_REDRAW] = m->g4_req;                   /* G4: every request but the view tick's own */
+        m->g4_req = 0;
+        ((tick_fn)((const uint32_t *)ROLL_VT)[0])(roll, dirty);
+        uint32_t sig = roll_sig(m, view, roll);
+        if (!sig || sig != m->g4_prev)
+            dirty[0] = 1;
+        m->g4_cur = sig;                              /* what the layer shows after this frame: drawn now or still */
+    } else                                            /* MOD (its own lane), or a view not ours: as before (g4_cur
+                                                         stays 0) */
+        ((tick_fn)((const uint32_t *)ROLL_VT)[0])(roll, dirty);
     struct lane ln;
     if (kind == K_MOD && lane_of(view, &ln) && (play_step(m, &ln) != m->shown || m->drawn != m->ver))
         dirty[0] = dirty[1] = 1;                          /* the playhead moved, a value or the selection changed: both
@@ -980,7 +1106,14 @@ void roll_line_b2(const int32_t *p0, const int32_t *p1, int c, const uint8_t *sf
             if (hi > (int32_t)h - 1)
                 hi = (int32_t)h - 1;
             uint8_t *p = col + (h - 1 - (uint32_t)lo) * w;
-            for (int32_t y = lo; y <= hi; y++, p -= w)
+            int32_t n = hi - lo + 1, w1 = -(int32_t)w, w2 = 2 * w1, w3 = 3 * w1;
+            for (; n >= 4; n -= 4, p += 4 * w1) {     /* the same pixels from the lower end up, four a turn */
+                *(volatile uint8_t *)p = v;
+                *(volatile uint8_t *)(p + w1) = v;
+                *(volatile uint8_t *)(p + w2) = v;
+                *(volatile uint8_t *)(p + w3) = v;
+            }
+            for (; n > 0; n--, p += w1)
                 *(volatile uint8_t *)p = v;
         } else {
             for (int32_t y = lo; y <= hi; y++) {
@@ -1014,8 +1147,11 @@ void roll_line_b2(const int32_t *p0, const int32_t *p1, int c, const uint8_t *sf
 /* padcol_draw.c padcol_clut_b2: once a GUI frame, bank 2 live */
 void stepmod_frame(uint8_t *gui)
 {
-    struct stepmod *m = sm();
-    if (!m || !gui)
+    if ((uint32_t)gui >> 30 != 3u)
+        return;                                       /* none, or not in SDRAM, where stock builds it: no view to read */
+    uint8_t *view = gui + PIANO, *roll = view + V_ROLL;
+    struct stepmod *m = SM_OF(view, view_vt);          /* the view's vtable ours (put in on the first frame, below) */
+    if (m->view_vt[12] != (const void *)eu_notify && !(m = sm()))
         return;
     uint8_t *reg = REGISTRY;
     if (reg) {
@@ -1025,10 +1161,10 @@ void stepmod_frame(uint8_t *gui)
             *(uint32_t *)(e + REG_COUNT) = 4;
         }
     }
-    uint8_t *view = gui + PIANO, *roll = view + V_ROLL;
     if (*(const uint32_t *)view == VIEW_VT) {         /* once, at the first frame: both views are built at boot */
         for (int i = 0; i < 32; i++)
             m->view_vt[i] = (const void *)((const uint32_t *)VIEW_VT)[i];
+        m->view_vt[0] = (const void *)view_tick;        /* G4: the roll's own redraw requests */
         m->view_vt[12] = (const void *)eu_notify;      /* the mode list's five entries, EDIT's Circle On/Off */
         m->view_vt[13] = (const void *)view_msg;
         *(const void ***)view = m->view_vt;
@@ -1038,18 +1174,23 @@ void stepmod_frame(uint8_t *gui)
             same &= i == 12 || (uint32_t)tab_vt[i] == ((const uint32_t *)TAB_VT)[i];
         if (same)
             *(const void *const **)tab = tab_vt;       /* the Seq tab's mode row (EUCLID) */
+        if (*(const uint32_t *)roll == ROLL_VT) {      /* the roll is the view's member: the only store of ROLL_VT is
+                                                          its constructor (FUN_080ba0f8, literal @0x080ba3f0), called
+                                                          only from the view's (bl @0x080c04f2, FUN_080c04dc, which
+                                                          stores VIEW_VT), itself called once (bl @0x0808bee0) */
+            for (int i = 0; i < 16; i++)
+                m->roll_vt[i] = (const void *)((const uint32_t *)ROLL_VT)[i];
+            m->roll_vt[0] = (const void *)roll_tick;
+            rt_slot(m);
+            m->roll_vt[4] = (const void *)roll_down;
+            m->roll_vt[5] = (const void *)roll_move;
+            m->roll_vt[6] = (const void *)roll_up;
+            *(const void ***)roll = m->roll_vt;
+            m->last = -1;
+        }
     }
-    if (*(const uint32_t *)roll == ROLL_VT) {
-        for (int i = 0; i < 16; i++)
-            m->roll_vt[i] = (const void *)((const uint32_t *)ROLL_VT)[i];
-        m->roll_vt[0] = (const void *)roll_tick;
-        rt_slot(m);
-        m->roll_vt[4] = (const void *)roll_down;
-        m->roll_vt[5] = (const void *)roll_move;
-        m->roll_vt[6] = (const void *)roll_up;
-        *(const void ***)roll = m->roll_vt;
-        m->last = -1;
-    }
+    m->g4_prev = m->g4_cur;                            /* G4: what the roll showed after the last frame; 0 when it was */
+    m->g4_cur = 0;                                     /* not ticked (another screen) or showed an overlay */
     if (EU_PEND(m))
         eu_frame();                                    /* a EUCLID flag waiting for its cell to read PADS */
     uint32_t eum = EU_MASK(m);

@@ -1,0 +1,48 @@
+# Fast code (src/itcm.c): bank-2 functions linked for ITCM 0x00000400.. and copied there by b2_paired (cpu.c) once
+# the pairing scan has passed. One "object function" a line; build.sh compiles these objects with one section per
+# function. Picked on 2.6 by flash events (I-cache misses + flash data misses) per byte, the owner scene and the live
+# scene weighted equally (cycle model, 26 Dec). Rules (test_itcm.py, the suite):
+# - nothing bank 1 BLs (its veneer would land in the cave): such a function keeps its flash symbol and its body moves
+#   as <name>_fast (smash, clip, motion, prism, wt_voice);
+# - nothing a test pins to bank 2 by name, nothing a stock-visible table holds, nothing reached before the pairing;
+# - audio-task code only: nothing the GUI task also calls, and nothing whose flash caller sits on a path whose cost a
+#   suite pins to the instruction (a call between ITCM and flash costs one veneer instruction): the filter's
+#   kernels / run / pad_setting, stepmod.c, the Wavetable design's m_exp, the J3 / fxsend accessors and fx34.c stay in
+#   flash; so do LIVE REC's per-lane code (test_liverec.py's per-block and per-frame costs) and the title-bar readout
+#   (test_monitor.py pins it to bank 2). The Wavetable / Oscillator voice (wt_voice_read's body and what it calls) runs
+#   here: its path in test_wtlive.py allows the veneers' 3 instructions (owner, 26 Dec).
+
+# OFF since 28 Dec 2026: 2.7's extras did not come up on the unit, and the copy into ITCM is the one step its pairing check
+# had that 2.6's had not. An empty list copies nothing and every function runs from bank 2's flash, as in 2.6.
+#off filter_dsp filt_runs
+#off fx2_room rv_run
+#off wt_voice wt_voice_read_fast
+#off wt_voice guard_now
+#off fx2_room hicut_ret
+#off ratchet_play rt_fast
+#off osc_dsp edge
+#off seqsrc follow
+#off seqsrc seqsrc_send_y
+#off smash smash_soft
+#off osc_dsp osc_render
+#off fx2_room hicut_wet48
+#off osc_dsp osc_cost
+#off motion exp2_f
+#off flanger flanger_run
+#off stretch_dsp str_clip
+#off smash smash_block_fast
+#off osc_dsp run_lin
+#off clip clip_block_fast
+#off crusher crusher_run
+#off prism prism_block_fast
+#off motion motion_block_fast
+#off fx2_room hicut
+#off stretch_dsp kf_analyse_to
+#off stretch_dsp rd_load
+#off stretch_dsp head_read
+#off wt_dsp wt_render_set
+#off stretch_dsp kf_piece.constprop.0
+#off stretch_dsp str_render
+#off stretch_dsp dir_read
+#off osc_dsp one
+#off stretch_dsp kf_analyse

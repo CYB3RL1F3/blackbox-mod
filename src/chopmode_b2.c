@@ -285,7 +285,8 @@ void chop_dir_set(void *store, int value)
    the same xml names itself, as numbers labelled "---", so a project's values still load and save) */
 void fx34_register(void *table); /* fx34.c: FX3 / FX4's knobs and sends (registered only with bank 2 there) */
 void mon_register(void *table);  /* monitor.c: Tools' Monitoring (registered only with bank 2 there) */
-void mon_rows(void *list);        /* monitor.c: ... and its row, last on Tools Main */
+void gord_register(void *table); /* gridorder.c: Tools' Clips Order (registered only with bank 2 there) */
+void mon_rows(void *list);        /* monitor.c: ... and both rows, last on Tools Main */
 
 void chop_rows_register(void *table)
 {
@@ -308,6 +309,9 @@ void chop_rows_register(void *table)
     hicut_register(table);       /* the reverb's High Cut (fx2_room.c): its names are in bank 2 too, and the registry is
                                     one table for every cell; fx2.c adds it to the reverb's store on the same verdict */
     mon_register(table);
+    gord_register(table);
+    wt_fr1_boot();               /* 2.7: the Wavetable's frame-pair copies' DTCM zeroed (wt_dsp.c FR1): the app is built
+                                    once a boot, in main, before the scheduler */
 }
 
 /* chopmode.c chop_pages, POS page, bank 2 live: an Oscillator or a Wavetable pad gets its own rows instead of a

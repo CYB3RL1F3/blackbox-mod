@@ -971,6 +971,7 @@ setup(u, RC7, KEYS)
 for _ in range(3):
     assert u.s.gui_frame(), u.s.b.crashes
 o7, sid7, box7, ln7 = selected(u)
+uc.mem_write(u.roll + 0xA938, b"\1")   # stock's redraw request: G4 (redraw-on-change) skips idle passes (owner-approved 26 Dec)
 n0, res0 = one_frame(u, RC7)
 check(f"a KEYS roll just opened, no ratchet: no separator ({res0})", n0 == 0 and res0 and all(ok for _, _, ok in res0),
       (n0, res0))

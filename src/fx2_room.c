@@ -11,6 +11,8 @@
 #include "hicut_coef.inc"
 #include "live.h"
 #include "fxedit.h"
+#include "fx34.h"
+#include "wt.h"
 
 #pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")   /* bank 2: built for speed (3.3.y: -5.9 % instructions measured) */
 
@@ -343,10 +345,109 @@ _Static_assert(LIVE_STATE + sizeof(struct live_state) <= 0x38800af4u, "live.h's 
 _Static_assert(0x56800u + 0x2d000u + sizeof(struct clip_state) <= HICUT_DLY_OFFSET && HICUT_DLY_OFFSET + 20u <= 0x56800u + 0x2d100u,
                "the delay's High Cut state is in the clipper area's unused tail (comp.c CLIP_OFFSET, 0x100 bytes)");
 
-/* chopmode_b2.c chop_rows_register (bank 2 present, while the app is built): the registry is one table for every cell */
+/*
+ * 2.7: the plate's lines in fast RAM (bank 2 live only). Stock's constructor (FUN_08074d1c) takes the six 32 KB lines
+ * (buffers 6-11) from its DTCM pool, which hands anything over 0x42cc B to the SDRAM allocator (@0x080443b0): the plate
+ * and Room read and write them there at every sample. Five of them move, bit for bit (no value changes, only where it
+ * is kept):
+ *   buffer 6 (state word 0x1e)                 DTCM 0x20014800..0x2001c7ff: above stock's pool (0xea30 used once the
+ *                                              GUI task's init is over; every caller of FUN_080443a8 is in main's
+ *                                              construction or the app's init, which fills two empty buffers once),
+ *                                              below fx34.h's buses at 0x2001c800
+ *   buffers 7-10 (words 0x21, 0x25, 0x27, 0x29) SRAM1-3 0x30027c00..0x30047bff, after wt_voice.c's D2 copy (0x30000000
+ *                                              + WT_TABLE_BYTES); stock's MPU region 9 (@0x0804414a): write-back, no
+ *                                              write-allocate, as SDRAM's region 8
+ * Buffer 11, the least used, stays in SDRAM. Both RAMs are CPU-only here: only the core, Room and the clears use the
+ * lines, and none of them is a DMA.
+ *  - The boot (rvf_boot, from hicut_register: the app is built in main, before the scheduler starts, so no task and no
+ *    audio block runs; MPU and D-cache are set at main's start, @0x08044194 / @0x080441fe): the SRAMs' clocks on (as
+ *    wt_voice.c; stock's SystemInit has set them @0x08077862), a 64-bit word every 256 bytes of the targets written
+ *    with its address and read back (the RAM is there, no two places alias), then every word written whole (64 bits:
+ *    each ECC word set before anything reads it) with zeros and read back. Then RVF_READY, else RVF_BAD: nothing
+ *    moves this boot. Once a boot (the J3 block is zeroed at every boot, before this).
+ *  - The move (rvf_move, the first reverb core call of the boot, before anything runs): only while every line still
+ *    holds the zeros of construction: no rv_core_b2 call yet this boot (rvf_core 0: it also marks this one), and
+ *    stock's plate core never ran on the state (its first LFO phase, word 0x17, still the constructor's 0: each call
+ *    adds n x 0x232fe, which comes back to 0 only after 2^31 samples, 20 hours) - it runs without bank 2's
+ *    dispatch while b2_live() has no verdict yet. Then the five pointers point at the zeroed targets. Every reader
+ *    takes them from the state at each call (stock's core loads them at its entry @0x08074fba..; Room, fx2.c clear()
+ *    and clear_bufs through BUF()), so the old SDRAM lines are never touched again. Otherwise nothing moves this boot.
+ *  - Then one compare a block (rv_core_b2: the first pointer is the DTCM one).
+ * Without bank 2 none of this runs: the lines stay where stock put them.
+ */
+#define RVF_DTCM    0x20014800u
+#define RVF_D2      0x30027c00u
+#define RVF_LINE    0x8000u                             /* one line: 8192 floats */
+#define RVF_READY   1u                                  /* rvf_boot */
+#define RVF_BAD     2u
+#define RVF_MOVED   1u                                  /* rvf_core */
+#define RVF_STAYED  2u
+#define RVF_PHASE   0x17                                /* the plate's first LFO phase: the constructor's 0 until it runs */
+#define RCC_AHB2ENR (*(volatile uint32_t *)0x580244dcu)
+#define SRAM123EN   0xe0000000u
+_Static_assert(RVF_DTCM >= 0x20000000u + 0xea30u && RVF_DTCM + RVF_LINE <= FX34_BUS,
+               "the DTCM line sits between stock's pool and FX3 / FX4's buses");
+_Static_assert(RVF_D2 >= 0x30000000u + WT_TABLE_BYTES && RVF_D2 + 4u * RVF_LINE <= 0x30048000u,
+               "the D2 lines sit after the Wavetable's copy, inside SRAM1-3");
+_Static_assert(RVF_LINE == 8192u * 4u, "a moved line is one of the plate's 8192-float buffers");
+
+/* [at, at + bytes): a 64-bit word every `step` bytes written (pattern: its address, its complement above; else
+   zeros), then read back: 1 if each reads what was written */
+static int __attribute__((noinline)) rvf_fill(uint32_t at, uint32_t bytes, uint32_t step, int pattern)
+{
+    uint32_t end = at + bytes, diff = 0;
+    for (uint32_t a = at; a < end; a += step) {
+        uint32_t lo = pattern ? a : 0u, hi = pattern ? ~a : 0u;
+        __asm__ volatile("strd %1, %2, [%0]" ::"r"(a), "r"(lo), "r"(hi) : "memory");
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    for (uint32_t a = at; a < end; a += step) {
+        uint32_t lo, hi;
+        __asm__ volatile("ldrd %0, %1, [%2]" : "=r"(lo), "=r"(hi) : "r"(a) : "memory");
+        diff |= (lo ^ (pattern ? a : 0u)) | (hi ^ (pattern ? ~a : 0u));
+    }
+    return !diff;
+}
+
+/* hicut_register, the app being built (main): the targets ready, once a boot */
+void rvf_boot(void)
+{
+    struct fxedit *fe = fxedit_b2();
+    if (!fe || fe->rvf_boot)
+        return;
+    fe->rvf_boot = RVF_BAD;
+    RCC_AHB2ENR |= SRAM123EN;
+    (void)RCC_AHB2ENR;
+    __asm__ volatile("dsb" ::: "memory");
+    if ((RCC_AHB2ENR & SRAM123EN) != SRAM123EN)
+        return;
+    if (!rvf_fill(RVF_DTCM, RVF_LINE, 256u, 1) || !rvf_fill(RVF_D2, 4u * RVF_LINE, 256u, 1) ||
+        !rvf_fill(RVF_DTCM, RVF_LINE, 8u, 0) || !rvf_fill(RVF_D2, 4u * RVF_LINE, 8u, 0))
+        return;
+    fe->rvf_boot = RVF_READY;
+}
+
+/* rv_core_b2 while the first line is not the DTCM one: the first core call of the boot moves them if it may */
+static void __attribute__((noinline)) rvf_move(volatile uint32_t *w)
+{
+    struct fxedit *fe = fxedit_b2();
+    if (!fe || fe->rvf_core)
+        return;
+    fe->rvf_core = RVF_STAYED;
+    if (fe->rvf_boot != RVF_READY || w[RVF_PHASE])
+        return;
+    w[bufs[6].word] = RVF_DTCM;
+    for (int i = 7; i <= 10; i++)
+        w[bufs[i].word] = RVF_D2 + (uint32_t)(i - 7) * RVF_LINE;
+    fe->rvf_core = RVF_MOVED;
+}
+
+/* chopmode_b2.c chop_rows_register (bank 2 present, while the app is built): the registry is one table for every cell.
+   And the reverb's lines' fast RAM made ready (above): the app is built once a boot, in main */
 void hicut_register(void *table)
 {
     fw_register_list(table, P_HICUT, "Hi Cut:", hicut_names, HICUT_OFF + 1, "fxouthicut");
+    rvf_boot();
 }
 
 /* the store's value, or Off where it has none (a store made without bank 2: stock's lookup would say 0 = 500 Hz) */
@@ -538,6 +639,8 @@ static void rv_run(float *state, const float *in, float *outl, float *outr, int 
    Cut; a switch as above */
 void rv_core_b2(float *state, const float *in, float *outl, float *outr, int n)
 {
+    if (!(((volatile uint32_t *)state)[bufs[6].word] & 1u << 29))   /* buffer 6 not at RVF_DTCM yet: still in SDRAM */
+        rvf_move((volatile uint32_t *)state);           /* 2.7: the lines in fast RAM, at the first call (above) */
     const uint8_t *store = 0;
     uint8_t *obj = FX2_OBJ;
     if (obj) {

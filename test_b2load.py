@@ -213,6 +213,54 @@ uc.hook_add(UC_HOOK_MEM_READ, lambda _uc, _a, addr, _s, _v, _u: reads.append(str
 uc.hook_add(UC_HOOK_MEM_WRITE, lambda _uc, _a, _addr, _s, value, _u: cleaned.append(value & 0xFFFFFFFF), begin=DCCMVAC, end=DCCMVAC + 3)
 uc.hook_add(UC_HOOK_MEM_WRITE, bank_write, begin=0x08000000, end=0x081FFFFF)
 
+# THE WRITE SHIELD (2.7): MPU region 10 over bank 2 from before the first erase to after the last word, so the core never
+# reaches bank 2 speculatively while its controller is busy. Watched through every scenario of this suite: what is
+# written to the MPU, whether each erase / payload word found region 10 up, and whether it is down again at the rescan
+# and whenever a poll returns or restarts the unit. (The claim, one flash word in sector 6 written once in a unit's life, is
+# programmed by owned() before the shield goes up: not covered.)
+MPU_RNR, MPU_RBAR, MPU_RASR = 0xE000ED98, 0xE000ED9C, 0xE000EDA0
+SHIELD = (1 << 28) | (3 << 24) | (1 << 18) | (1 << 16) | (19 << 1) | 1   # XN, full access, shareable Device, 1 MB, on
+mpu = {"rnr": None, "rbar": None, "rasr": 0}
+shield = {"ops": 0, "rescans": 0, "bad": []}
+
+
+def shield_up():
+    return mpu["rasr"] == SHIELD and mpu["rbar"] == B2
+
+
+def mpu_write(_uc, _access, addr, _size, value, _user):
+    value &= 0xFFFFFFFF
+    if addr == MPU_RNR:
+        mpu["rnr"] = value
+    elif mpu["rnr"] != 10 or addr not in (MPU_RBAR, MPU_RASR):
+        shield["bad"].append(f"MPU register {addr:#x} = {value:#x} with region {mpu['rnr']} selected")
+    elif addr == MPU_RBAR:
+        if mpu["rasr"] & 1 and value != mpu["rbar"]:
+            shield["bad"].append("region 10 moved while it is on")
+        mpu["rbar"] = value
+    else:
+        if value not in (0, SHIELD):
+            shield["bad"].append(f"region 10's attributes {value:#x}")
+        mpu["rasr"] = value
+
+
+def shield_erase(_uc, _access, _addr, _size, value, _user):
+    if value & SER and value & START and not flash.locked:
+        shield["ops"] += 1
+        if not shield_up():
+            shield["bad"].append(f"sector {(value >> 8) & 7} erased without the shield")
+
+
+def shield_word(_uc, _access, addr, _size, _value, _user):
+    shield["ops"] += 1
+    if not shield_up():
+        shield["bad"].append(f"{addr:#x} programmed without the shield")
+
+
+uc.hook_add(UC_HOOK_MEM_WRITE, mpu_write, begin=0xE000ED90, end=0xE000EDB8 - 1)
+uc.hook_add(UC_HOOK_MEM_WRITE, shield_erase, begin=CR2, end=CR2 + 3)
+uc.hook_add(UC_HOOK_MEM_WRITE, shield_word, begin=B2, end=B2 + PAY_LIMIT - 1)   # (uc.mem_write from here is not seen)
+
 
 def bank2(n=None):
     return bytes(uc.mem_read(B2, len(payload) if n is None else n))
@@ -264,6 +312,8 @@ def poll():
     uc.reg_write(UC_ARM_REG_LR, 0x0807FFF0 | 1)
     uc.emu_start(e.sym["b2_load_poll"] | 1, 0x0807FFF0, count=2_000_000_000)
     assert restarts or uc.reg_read(UC_ARM_REG_PC) == 0x0807FFF0, "the loader neither returned nor restarted"
+    if mpu["rasr"] & 1:
+        shield["bad"].append("the shield still up when the poll ended")
     return restarts == [0x05FA0004]
 
 
@@ -281,18 +331,28 @@ def reboot():
     sync()
 
 
-# a marginal flash: while ecc["on"], every read of the payload's sectors raises the corrected-ECC flag (SNECCERR, SR2
-# bit 25) - except in the loader's own rescan after its write (b2_rescan switches it off: observed, the real code runs)
-ecc = {"on": False}
+# a marginal flash: while ecc["on"], every read of the payload's sectors raises ecc["flag"] (SNECCERR, SR2 bit 25: a
+# corrected error; or DBECCERR, bit 26: an uncorrectable one) - except in the loader's own rescan after its write (b2_rescan switches it off: observed, the real code runs)
+ECC_CORRECTED, ECC_UNCORRECTABLE = 1 << 25, 1 << 26
+ecc = {"on": False, "flag": ECC_CORRECTED}
 
 
 def ecc_read(_uc, _a, _addr, _s, _v, _u):
     if ecc["on"]:
-        uc.mem_write(SR2, struct.pack("<I", struct.unpack("<I", uc.mem_read(SR2, 4))[0] | (1 << 25)))
+        uc.mem_write(SR2, struct.pack("<I", struct.unpack("<I", uc.mem_read(SR2, 4))[0] | ecc["flag"]))
 
 
 uc.hook_add(UC_HOOK_MEM_READ, ecc_read, begin=B2, end=B2 + PAY_LIMIT - 1)
-e.stubs[e.sym["b2_rescan"] & ~1] = lambda: ecc.__setitem__("on", False)
+
+
+def at_rescan():
+    ecc["on"] = False
+    shield["rescans"] += 1
+    if mpu["rasr"] & 1:
+        shield["bad"].append("the shield still up at the rescan")
+
+
+e.stubs[e.sym["b2_rescan"] & ~1] = at_rescan
 
 
 def crafted(length):
@@ -833,16 +893,16 @@ if WRITES:
           state() & 3 == PAIRED and TRIES_N not in cleaned and TRIES_ID not in cleaned, [hex(c) for c in cleaned])
 
     # MANY BOOTS IN A ROW (bank 2, sector 6 and backup SRAM kept from one to the next; RAM is not, so b2chk starts at 0)
-    def boots(n, ecc_at_boot=False, **kw):
+    def boots(n, ecc_at_boot=0, **kw):
         """Power on with fresh(**kw), then follow the unit through n boots, restarts included -> per boot (restarted,
-        sectors erased, paired, try count). ecc_at_boot: the pairing scan of every BOOT sees a corrected-ECC flag (a
-        marginal cell, 3.2.t's kind), the loader's own rescan right after its write does not."""
+        sectors erased, paired, try count). ecc_at_boot: the pairing scan of every BOOT sees this ECC flag (a marginal
+        cell, 3.2.t's kind), the loader's own rescan right after its write does not."""
         fresh(**kw)
         out = []
         for k in range(n):
             if k:
                 reboot()
-            ecc["on"] = ecc_at_boot
+            ecc["on"], ecc["flag"] = bool(ecc_at_boot), ecc_at_boot
             again = poll()
             out.append((again, list(flash.erased), state() & 3, word(TRIES_N)))
         ecc["on"] = False
@@ -853,8 +913,12 @@ if WRITES:
           "paired boots that write nothing and leave the count at 0",
           seq == [(True, PSECT, PAIRED, 1), (False, [], PAIRED, 0), (False, [], PAIRED, 0), (False, [], PAIRED, 0)]
           and bank2() == payload and not flash.bad, seq)
-    seq = boots(6, ecc_at_boot=True, bank=bytes(stale), claim=True)
-    check(f"WRITE BUILD - A MARGINAL FLASH (clean in the rescan right after the write, flagged by the scan at every boot): "
+    seq = boots(6, ecc_at_boot=ECC_CORRECTED, bank=bytes(stale), claim=True)
+    check("WRITE BUILD - A WEAK FLASH WORD THE CHIP CORRECTS (flagged by the scan at every boot, its bits right): one write, "
+          "ONE restart, then paired boots that write nothing and leave the count at 0, as on a sound flash (2.7)",
+          seq == [(True, PSECT, PAIRED, 1)] + [(False, [], PAIRED, 0)] * 5 and bank2() == payload and not flash.bad, seq)
+    seq = boots(6, ecc_at_boot=ECC_UNCORRECTABLE, bank=bytes(stale), claim=True)
+    check(f"WRITE BUILD - A MARGINAL FLASH (clean in the rescan right after the write, uncorrectable in the scan at every boot): "
           f"B2_MAX_TRIES = 2 writes and restarts, then it is left alone - effects off, no erase, no restart",
           seq == [(True, PSECT, PAIRED, 1), (True, PSECT, PAIRED, 2)] + [(False, [], UNPAIRED, 2)] * 4 and not flash.bad, seq)
     ecc["on"] = False
@@ -1310,6 +1374,11 @@ if WRITES:
           and bytes(fu.mem_read(B2, len(payload))) == payload, (hex(at_scan_chk), hex(at_scan_mark), during, live,
                                                                  after, ok3, live2, sim.b.crashes[:2]))
 
+
+check(f"THE WRITE SHIELD, over the whole suite ({shield['ops']:,} erases and payload word writes, {shield['rescans']} rescans): MPU "
+      "region 10 (bank 2 as Device, execute-never) is up for every one of them, no other region is touched, and it is down at "
+      "every rescan and whenever a poll ends, a failed write included", (shield["ops"] > len(payload) // 4 and shield["rescans"] > 0)
+      == bool(WRITES) and not shield["bad"], (shield["ops"], shield["rescans"], shield["bad"][:4]))
 
 print(f"\n{'writes enabled' if WRITES else 'read-only build'}: {fails} failed")
 sys.exit(1 if fails else 0)

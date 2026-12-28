@@ -645,7 +645,7 @@ cnt = {"n": 0, "hk": None}
 
 def mid_frame(_uc, addr, _s, _u):
     cnt["n"] += 1
-    if cnt["n"] == 4_000 and sc.hit is None:
+    if cnt["n"] == 2_000 and sc.hit is None:
         sc.hit = addr
         s.uc.hook_del(cnt["hk"])
         enter(s, VEC_WWDG, 0xFFFFFFFD)
@@ -654,7 +654,7 @@ def mid_frame(_uc, addr, _s, _u):
 cnt["hk"] = s.uc.hook_add(UC_HOOK_CODE, mid_frame, begin=0x08040000, end=0x081BFFFF)
 s._resume("gui", 60_000_000)
 rec = struct.unpack("<10I", s.uc.mem_read(WDG, 40))
-check(f"FIRMWARE - the window watchdog's early wakeup forced 4,000 instructions into a screen task frame (8,700 long) "
+check(f"FIRMWARE - the window watchdog's early wakeup forced 2,000 instructions into a screen task frame (3,700 long) "
       f"({sc.hit:#x}): WDG1 with that PC, CR | SR, drawn on both layers, held - the dog fed, no reset"
       if sc.hit else "FIRMWARE - the watchdog's early wakeup", sc.hit is not None and rec[0] == WDG1
       and rec[1] == sc.hit and sc.screen() == [list(rec)] * 2 and not sc.aircr

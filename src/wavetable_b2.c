@@ -30,6 +30,8 @@
 #include "padshape.h"
 #include "wt_voice.h"
 #include "liverec.h"
+#include "saveload.h"
+#include "gridorder.h"      /* gord_frame: the 4 x 4 grids in the order TOOLS asks for */
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*lookup_fn)(void *pool, uint32_t pad_id, int note, int vel, void **out);
@@ -106,15 +108,19 @@ void fx34_frame(void);  /* fx34.c: the FX grid's FX 3 / FX 4 page, rows 3 / 4's 
 void sqp_frame(uint8_t *j); /* seqpage.c: the MOD page's Seq / Glide rows (j: the J3 block, as below) */
 void padcol_frame(void); /* padcol_draw.c: a coloured pad's playing shade on the Mixer and the FX grid */
 void mon_frame(uint8_t *j); /* monitor.c: the title bar's CPU / RAM readout */
+void cca_frame(void);   /* ccabs.c: a CC slot moves its knob */
 
 /* The J3 block is looked up once, first: backup SRAM's clock and write access are on from the boot hook (master.c
-   master_alloc -> od.c bkp_enable) and nothing turns them off, so j3()'s switches never act here, and the block's
+   master_alloc -> od.c bkp_enable) and nothing turns them off (master.c MB_CACHE: every store to either register is an
+   orr), so j3()'s switches are asked only if the block is not found (2.8: this runs every frame), and the block's
    address is written at boot only (j3.c j3_alloc): the frame's callees get the same block they looked up themselves.
    LIVE REC: lr_frame returns at once while there is no pool (LREC not used since the start), so it is asked only once
    there is one; liverec_ui.c's per-frame work runs from sqp_frame (lrui_marks), its lrui_frame has nothing to do. */
 void wt_poll_b2(void)
 {
-    uint8_t *j = j3();
+    uint8_t *j = j3_block_b2();
+    if (!j)
+        j = j3();       /* (its clock off: switched on, as ever: test_imagesize.py) */
     if (j && ((const struct lr_state *)(j + J3_LREC))->pool)
         lr_frame();     /* liverec_eng.c: the LIVE REC lanes' life, before anything reads them this frame */
     fxs_frame();
@@ -123,9 +129,15 @@ void wt_poll_b2(void)
     sqp_frame(j);       /* after fxs_frame: a MOD page it opened gets its SEQ rows in the same frame; LREC's Source
                            row, Take row and knob labels with them (liverec_ui.c) */
     padcol_frame();
-    if (j)
+    gord_frame();
+    if (j) {
         wt_gui_step(j + J3_WT);
-    mon_frame(j);
+        mon_frame(j);
+        uint8_t *sl = *(uint8_t *const *)(j + J3_SL);
+        if (sl)
+            sl_frame(sl);   /* saveload.c: a .clip / .seq under way (none ever: no block) */
+    }
+    cca_frame();        /* before ccv_frame: it reads what this has set (ccabs.h cca_gen) */
     ccv_frame();
 }
 
@@ -135,8 +147,16 @@ void file_cmd_b2(void *mgr)
 {
     lr_fileop((const uint8_t *)mgr);   /* liverec_eng.c: a project load next cancels a take and frees the lanes */
     uint8_t *j = j3();
+    uint8_t *sl = j ? *(uint8_t *const *)(j + J3_SL) : 0;
+    if (sl)
+        ++*(volatile uint32_t *)(sl + SL_PASS);   /* clipfile.c: a pass of the disk task's loop */
+    if (sl_fileop((uint8_t *)mgr)) {   /* saveload.c: a .clip / .seq still lets go of what this command replaces */
+        wt_fileop_idle(j + J3_WT);     /* (its state is found through the J3 block: there is one) */
+        return;
+    }
     if (!j || !wt_fileop(j + J3_WT, (uint8_t *)mgr))
-        fw_file_step(mgr);
+        if (!sl_cmd((uint8_t *)mgr))   /* ours (SL_CMD), else stock's */
+            fw_file_step(mgr);
 }
 
 /* the pad editing view's draw: stock's (its children), then the header's wave (wtshape.c) */

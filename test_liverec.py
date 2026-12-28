@@ -8,19 +8,22 @@ attach and sum (FUN_0806fcd4, FUN_0806fb30), a sequence's step (FUN_0805cac0), t
 recorded), the class B stock setup, stock's send mix (its gain recorded). The sequencer is modelled: each playing
 sequence's "now" in seqfix.c's clock slots and its pattern's loop start, moved once a block after the tick, as the
 engine's control tick does. FPSCR has FZ + DN set as on the unit (0x080403e4).
-Checked: REC (arm playing / stopped / busy, disarm, +0x144 disarming an armed take, stock's REC press while playing not
-arming through its held flag), the loop-aligned take (longest loop, lowest cell on a tie, bar clock from a bar start),
-1 / 2 loops, the 2-loop auto-stop through stock's REC press (stubbed as its code acts: +0x128d4 written, +0x143 toggled)
-in the block that reaches 2 loops, the held byte put back, STOP, touch-latch re-record, Clear, a slot setup while the
-take plays (its own: Amount re-sent or turned; another slot's: the block it lands in plays the take, 2.6), manual
-override and its
-resume at the next loop start (a 2-loop take's 2nd loop), the take's clock stepping back mid-take (events still rise, its
-src= decodes to them, exact replay), a loaded lane's playback anchor reset, a pasted pad's copy of the code (the owner
-keeps its take; the copy's own lane is test_liverec_xml.py's), the Take state asked for another slot (no lane), CC +
-LREC, an LFO on top, tempo / Step Count changes, LR_CAP and the byte budget, exact replay on every class A (17) and
-class B (9) target and FX 1-4 in every slot order with knob and knob + CC, the empty slot's source (H5), C2 (no SEQ
-state), a load (cancel, lanes freed, claim), stale generations, the pool (lazy, refused under the margin), the cost per
-block, and bank 2 off.
+Checked: REC (2.7, free takes: the take starts in the very block REC is seen pressed while playing, ends in the block it
+is pressed again, + 0x144 rises or STOP is seen, and loops over exactly that span on the block clock; armed while
+stopped, it starts in the PLAY block; +0x144 set: no take; stock's REC press while playing not starting one through its
+held flag), the place a take began in its longest loop (lowest cell on a tie, the bar with none playing: the data of a
+start aligned to the sequence), STOP, touch-latch re-record, Clear, a slot setup while the take plays (its own: Amount
+re-sent or turned; another slot's: the block it lands in plays the take, 2.6), manual override and its resume at the
+take's next start, the clock stepping back mid-take (events still rise, its src= decodes to them, exact replay), a
+loaded lane's playback anchor reset, a pasted pad's copy of the code (the owner keeps its take; the copy's own lane is
+test_liverec_xml.py's), the Take state asked for another slot (no lane), CC + LREC, an LFO on top, tempo / Step Count
+changes (real time), no byte budget and no 384-event stop (the arena's chunks), exact replay on every class A (17) and
+class B (9) target and FX 1-4 in every slot order with knob and knob + CC (a send's last block too), a CC slot whose
+knob src/ccabs.c moves (2.7: its entry reads 0, the controller moves the knob; every such class A / B target and slot
+order: the take records the knob alone, replays it exactly, a move while it plays mutes it), the empty slot's
+source (H5), C2 (no SEQ state), a load (cancel, lanes freed, claim), stale generations, the pool (lazy, refused under
+the margin), the cost per block, and bank 2 off. 2.6's loop-locked takes (format 0x10: loading, their replay, their
+cost, their save): test_lrfree.py.
 NOT checked here: the screens (test_liverec_ui.py), preset.xml (test_liverec_xml.py), how it sounds on the unit.
 """
 import random
@@ -180,13 +183,27 @@ def flags(play=None, rec=None, rec2=None, held=None):
 renders = []                                         # callables run after the control tick (the render)
 
 
+HAND_SEEN = []                                        # the source objects (OBJ) as the last block left them
+
+
 def block(dt=10, n=1):
     """one audio block: duck_block's seqsrc_tick (LIVE REC's tick inside), then the control tick (the sequencer moves
-    "now" and wraps the loops), then the render"""
+    "now" and wraps the loops), then the render. While a take is armed or recording, a source value written since the
+    last block (a knob turn, a CC, an LFO: obj(i) + 4) lands after LIVE REC's tick, as on the unit, where a turn or a
+    CC reaches the pad in its event drain and an LFO in its render, both after seqsrc_tick (test_liverec_snd.py's
+    whole-firmware C:ui pins a take's replay against the hand's turns there); otherwise this rig keeps its own order
+    (the tick sees the write; on the unit a manual change mutes the take one block later: test_liverec_snd.py C:X)"""
     for _ in range(n):
         samples[0] += 128
         e.w32(ENGINE, samples[0])
+        cur = bytes(uc.mem_read(OBJ, 0x400))
+        moved = HAND_SEEN and HAND_SEEN[0] != cur and e.r8(ST + 8) in (1, 2, 3)   # (lr_state.phase: armed, recording)
+        if moved:
+            uc.mem_write(OBJ, HAND_SEEN[0])            # the tick sees the sources as they were ...
         e.call("seqsrc_tick", ENGINE)
+        if moved:
+            uc.mem_write(OBJ, cur)                     # ... and the block renders with the new ones
+        HAND_SEEN[:] = [cur]
         if uc.mem_read(ENGINE + 0x38, 1)[0]:
             tick_now[0] += dt
         uc.mem_write(ENGINE + 0x30, struct.pack("<q", tick_now[0]))
@@ -310,6 +327,7 @@ TARGETS_B = {2: 0x2B8, 4: 0x2B8, 0x11: 0x484, 0x3C: 0x514, 0x3E: 0x548, 0x40: 0x
 def pad_reset(pad=PAD, pid=0x0201):
     uc.mem_write(pad, bytes(0x1000))
     e.w32(pad + 0x18, pid)
+    uc.mem_write(pad + 0x29, b"\x01")   # the cell's sounding object (stock's cellmode message sets + 0x29; note start skips 0)
 
 
 def eng_range():
@@ -381,41 +399,48 @@ check("the slot set up (env_mod_setup -> seqsrc.c -> lr_setup_pad): listed with 
       (0x5C, code, 1) in ent and active(FP) == n_before and b32(FP + 16) == 0, (ent, active(FP), n_before))
 check("C2: an LREC code gets no SEQ state", b32(J3 + J3_SEQSRC) == 0)
 
-# ---- REC: arm while playing, the take at the next loop start
-block()
-flags(rec=1)
-block()
-check("REC pressed while playing (+0x143 rising): armed", st("phase") == 1, st("phase"))
-base0 = seqs[0]["base"]
-k = 0
-while st("phase") == 1 and k < 200:
-    block()
-    k += 1
-check(f"...the take starts at the next loop start ({k} blocks later): clock = cell 0, L = 960, start = that pass's loop start",
-      st("phase") == 2 and st("bind") == 0 and g_len() == 960 and g_tstart() == base0 + 960, (st("phase"), st("bind"), g_len(), g_tstart(), base0))
-
-rec = {}                                             # take position -> what the parameter summed to
+# ---- REC (2.7, free takes): the take starts in the block REC is seen pressed while playing, ends in the block it is
+# pressed again, and loops over exactly that span (its clock the audio block)
+def blk():
+    return samples[0] >> 7                           # the engine's sample clock >> 7: the block of the last tick
 
 
 def take_pos():
-    return (tick_now[0] - 10 - g_tstart())             # the tick read the previous block's now
+    return blk() - g_tstart()                        # a free take's position: blocks since its first
 
 
+def anchor_of(k):
+    return struct.unpack("<q", uc.mem_read(lane_addr(k) + 40, 8))[0]
+
+
+def lpos(k):
+    """lane k's free take: the position the last block's tick played (blocks since its anchor, mod T)"""
+    return (blk() - anchor_of(k)) % lane(k)["len"]
+
+
+block()
+flags(rec=1)
+block()
+check("REC pressed while playing (+0x143 rising): the take starts in that very block (2.7: no arming, no loop wait)",
+      st("phase") == 2 and g_tstart() == blk(), (st("phase"), g_tstart(), blk()))
+rec = {}                                             # take position -> what the parameter summed to
+rec[take_pos()] = heard(FP)
 shape = [0.25, 0.25, 0.3, 0.35, 0.5, 0.5, 0.42, -0.1, -0.3, -0.3, 0.0, 0.7]
-for i in range(96):
+for i in range(41):
     if i % 8 == 0:
         wf(obj(0) + 4, shape[(i // 8) % len(shape)])
-    block()
-    if st("phase") in (2, 3):
-        rec[take_pos()] = heard(FP)
     if i == 40:
-        flags(rec=0)                                 # REC again in the first pass: ends at its end
-check("REC again during pass 1: the take ends at the end of that pass -> 1 loop", lane(0)["take"] == 1 and lane(0)["loops"] == 1
-      and st("phase") == 0, (lane(0), st("phase")))
+        flags(rec=0)                                 # REC again: the take ends in this block
+    block()
+    if st("phase") == 2:
+        rec[take_pos()] = heard(FP)
+check("REC again: the take ends in that block -> a free take of the blocks between the presses (LR_LOOPS_FREE, LR_SECS)",
+      lane(0)["take"] == 1 and lane(0)["loops"] == 3 and lane(0)["bind"] == 17 and lane(0)["len"] == 41 and
+      st("phase") == 0, (lane(0), st("phase")))
 ev = events(0)
-check(f"...{len(ev)} events, the first at 0 with the hand at the start, positions rising and inside the loop, every change once",
+check(f"...{len(ev)} events, the first at 0 with the hand at the start, positions rising and inside the take, every change once",
       ev[0] == (0, struct.unpack("<f", struct.pack("<f", 0.25))[0]) and all(a[0] < b[0] for a, b in zip(ev, ev[1:]))
-      and ev[-1][0] < 960 and len(ev) == len(set(x[1] for x in ev)) + sum(1 for a, b in zip(ev, ev[2:]) if a[1] == b[1]), ev)
+      and ev[-1][0] < 41 and len(ev) == len(set(x[1] for x in ev)) + sum(1 for a, b in zip(ev, ev[2:]) if a[1] == b[1]), ev)
 check("...the parameter now has the lane as its slot-1 source (attached at commit), the pad's voices too",
       has_source(FP, lane_addr(0)) and 2 in active(FP), (active(FP), [hex(b32(FP + 8 * j)) for j in range(4)]))
 
@@ -427,13 +452,14 @@ def expect(recd, pos):
     return recd[max(keys) if keys else min(recd)]
 
 
-def replay(p, recd, loops_len, blocks, dt=10, every=None):
+def replay(p, recd, k, blocks, dt=10, every=None):
+    """lane k's free take, `blocks` blocks: every block's parameter sum the recorded one at its position"""
     bad = []
     for i in range(blocks):
         block(dt)
         if every:
             every(i)
-        pos = (tick_now[0] - dt - g_tstart()) % loops_len
+        pos = lpos(k)
         want = expect(recd, pos)
         got = heard(p)
         if got != want:
@@ -441,8 +467,8 @@ def replay(p, recd, loops_len, blocks, dt=10, every=None):
     return bad
 
 
-bad = replay(FP, rec, 960, 200)
-check(f"replay, the knob left at {f32(obj(0) + 4)}: every block's parameter sum equals the recorded one bit for bit (2 loops)",
+bad = replay(FP, rec, 0, 200)
+check(f"replay, the knob left at {f32(obj(0) + 4)}: every block's parameter sum equals the recorded one bit for bit (4 wraps)",
       bad == [], bad[:5])
 
 # ---- manual override: the hand wins until the next loop start
@@ -457,10 +483,10 @@ k = 0
 while lane(0)["ui"] & 2 and k < 120:
     block()
     k += 1
-pos = (tick_now[0] - 10 - g_tstart()) % 960
-check(f"...the take resumes at the next loop start ({k} blocks later, position {pos}), against the knob where it is now",
-      not lane(0)["ui"] & 2 and pos < 10 and heard(FP) == expect(rec, pos), (lane(0)["ui"], pos))
-bad = replay(FP, rec, 960, 100)
+pos = lpos(0)
+check(f"...the take resumes at its next start ({k} blocks later, position {pos}), against the knob where it is now",
+      not lane(0)["ui"] & 2 and pos == 0 and heard(FP) == expect(rec, pos), (lane(0)["ui"], pos))
+bad = replay(FP, rec, 0, 100)
 check("...and plays the recorded values exactly with the knob at 0.9", bad == [], bad[:5])
 # ---- a pasted pad (stock's pad paste copies the slot records, so its slot holds the same LREC code): its setup never
 # takes the lane from the pad that owns it
@@ -470,7 +496,7 @@ FP2 = PAD2 + 0x288 + 4
 wf(obj(2) + 4, 0.5)
 param_at(FP2, obj(2))
 slot_cmd(0x5C, 1, code, 1000, pad=PAD2)
-bad = replay(FP, rec, 960, 100)
+bad = replay(FP, rec, 0, 100)
 check("a pasted pad's slot set up with the same LREC code: the owner's take plays on exactly, still attached to its "
       "Filter; the copy gets no source on its Filter (it plays nothing, as a send's copy, until a save and load gives it "
       "a lane of its own)", bad == [] and has_source(FP, lane_addr(0)) and not has_source(FP2, lane_addr(0))
@@ -481,12 +507,12 @@ check("a pasted pad's slot set up with the same LREC code: the owner's take play
 # The take plays on in it (before: one block of the hand, then the take again)
 for _ in range(60):                                  # a block where the take and the knob differ
     block()
-    if abs(f32(obj(0) + 4) - fbits_f(expect(rec, (tick_now[0] - 10 - g_tstart()) % 960))) > 0.2:
+    if abs(f32(obj(0) + 4) - fbits_f(expect(rec, lpos(0)))) > 0.2:
         break
 
 
 def setup_block(*a):
-    want = expect(rec, (tick_now[0] - 10 - g_tstart()) % 960)
+    want = expect(rec, lpos(0))
     before = heard(FP)
     slot_cmd(*a)
     return want, before, heard(FP)
@@ -507,11 +533,13 @@ w2, b2, h2 = setup_block(0x5C, 0, 0x8000 | 75, 600)  # another slot of the Filte
 check("a setup of another slot of the playing Filter (CC on slot 0): the block it lands in plays the take, the knob "
       "entry back on the zero source with what stock's setup left (the take had it there before)",
       k_ent != obj(0) and b2 == w2 and h2 == w2 and b32(FP) == k_ent, (hex(k_ent), hex(b32(FP)), hex(h2), hex(w2)))
-bad = replay(FP, rec, 960, 100)
+bad = replay(FP, rec, 0, 100)
 check("...and the take plays on exactly", bad == [] and b32(FP) != obj(0), bad[:5])
 slot_cmd(0x5C, 0, 0, 0)
 
 # ---- CC + LREC (a second destination: Pan 0x5d on slot 0, CC on slot 2), an LFO on top of the Filter
+# (a CC slot the engine adds: 2.6's law, and in 2.7 a CC slot src/ccabs.c does not move - Start / Length / Loop's, one
+# past its key table, one before its first bind. A CC slot whose knob ccabs.c moves: after the exact replays below)
 FPAN = PAD + 0x2BC + 4
 wf(obj(1) + 4, 0.0)
 param_at(FPAN, obj(1))
@@ -523,32 +551,26 @@ attach(FPAN, 0.5, obj(16), 2)                        # stock's CC slot: amount 0
 frames()
 block()
 check(f"CC + LREC on Pan: lane 1 bound, its CC mask has slot 2 (from the slot records)", lane(1)["bound"] == 2 and lane(1)["ccmask"] == 4, lane(1))
+ev_f = events(0)
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
-rec_p = {}
+rec_p = {take_pos(): heard(FPAN)}
 ccs = [0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 0.6, 0.3]
 for i in range(300):
     if i % 6 == 0:
         wf(obj(16) + 4, ccs[(i // 6) % len(ccs)])    # the controller moves; the knob stays
     block()
-    if st("phase") in (2, 3):
-        rec_p[take_pos()] = heard(FPAN)
-    if st("phase") == 0:
-        break
-check(f"...2 loops later the take ends by itself: Pan's take is 2 loops, recorded from the CC alone ({len(events(1))} events)",
-      lane(1)["take"] == 1 and lane(1)["loops"] == 2 and len(events(1)) > 10, (lane(1), len(events(1))))
-check("...and stock's note recording is turned off by stock's own REC press (FUN_080524cc(engine, 1)), the held byte put back",
-      len(presses) == 1 and presses[0][:2] == (ENGINE, 1), presses)
-check("...the press comes in the block whose clock first reaches the end of the 2nd loop (now - start = 2 x 960), with "
-      "REC on; after it REC is off (+0x143 0) and the held byte (+0x128d4, which the press writes) is back to what it was",
-      len(presses) == 1 and presses[0][3] - presses[0][4] == 2 * 960 and presses[0][5] == 1 and e.r8(ENGINE + 0x143) == 0
-      and e.r8(ENGINE + 0x128D4) == presses[0][2], (presses, e.r8(ENGINE + 0x143), e.r8(ENGINE + 0x128D4)))
-check("touch-latch: the Filter, not moved in this take, keeps its 1-loop take", lane(0)["loops"] == 1 and lane(0)["take"] == 1, lane(0))
-flags(rec=0)
+    rec_p[take_pos()] = heard(FPAN)
+flags(rec=0)                                         # REC again, 300 blocks later
 block()
-bad = replay(FPAN, rec_p, 1920, 200)
+check(f"...REC again 300 blocks later: Pan's take a free take of 301 blocks, recorded from the CC alone ({len(events(1))} "
+      f"events)", lane(1)["take"] == 1 and lane(1)["loops"] == 3 and lane(1)["len"] == 301 and len(events(1)) > 10,
+      (lane(1), len(events(1))))
+check("...no REC press of the engine's own (the press that ended it turned stock's note recording off, as any press)",
+      presses == [] and e.r8(ENGINE + 0x143) == 0, (presses, e.r8(ENGINE + 0x143)))
+check("touch-latch: the Filter, not moved in this take, keeps its take event for event", lane(0)["take"] == 1 and
+      events(0) == ev_f, lane(0))
+bad = replay(FPAN, rec_p, 1, 200)
 check("Pan replays the CC's shape exactly with the CC left where it was", bad == [], bad[:5])
 wf(obj(32) + 4, 0.0)
 attach(FP, 0.25, obj(32), 2)                          # an LFO-like source on the Filter's slot 3, after LREC
@@ -557,7 +579,7 @@ bad = []
 for i in range(150):
     wf(obj(32) + 4, lfo.uniform(-1, 1))
     block()
-    pos = (tick_now[0] - 10 - g_tstart()) % 960
+    pos = lpos(0)
     hrec = struct.unpack("<f", struct.pack("<I", expect(rec, pos)))[0]
     want = hrec + 0.25 * f32(obj(32) + 4)               # the take, then the LFO's slot added (one rounding)
     got = struct.unpack("<f", struct.pack("<I", heard(FP)))[0]
@@ -567,13 +589,12 @@ check("an LFO on top of the Filter's take: the sum is the take plus the LFO, liv
 attach(FP, 0.0, 0, 2)
 mods(9, [(300, 0xD, 0x5C, 2), (1000, code, 0x5C, 1), (1000, codep, 0x5D, 0), (500, 0x8000 | 74, 0x5D, 2)])
 
-# CC moved while not recording: manual override (in the take's first loop: the resume comes at its 2nd loop's start,
-# not at the wrap)
+# CC moved while not recording: manual override (the resume comes at the take's next start)
 def ppos():
-    return (tick_now[0] - 10 - lane(1)["start"]) % 1920   # the take position the last block's tick played
+    return lpos(1)                                   # the take position the last block's tick played
 
 
-while not 100 <= ppos() < 800:
+while not 100 <= ppos() < 200:
     block()
 wf(obj(16) + 4, 0.95)
 block()
@@ -583,9 +604,9 @@ k = 0
 while lane(1)["ui"] & 2 and k < 300:
     block()
     k += 1
-check(f"...resumes at its next loop start ({k} blocks)", not lane(1)["ui"] & 2 and k < 200, k)
-check(f"...exactly at its 2nd loop's start (take position {ppos()} = 960 of 1920): a 2-loop take resumes at each loop start",
-      ppos() == 960, ppos())
+check(f"...resumes at its next start ({k} blocks)", not lane(1)["ui"] & 2 and k <= 301, k)
+check(f"...exactly at its start (take position {ppos()}): a free take resumes where it begins (2.6's 2-loop takes at each "
+      f"loop start: test_lrfree.py)", ppos() == 0, ppos())
 # a hand change (the CC) and a setup of another slot of Pan in the same control tick while the take plays: the block the
 # setup lands in plays the hand, as before 2.6 (the setup gives the take back only when the hand has not moved)
 block()
@@ -603,31 +624,29 @@ k = 0
 while lane(1)["ui"] & 2 and k < 2100:
     block()
     k += 1
-check(f"...resumes at a loop start ({k} blocks)", not lane(1)["ui"] & 2 and ppos() in (0, 960), (k, ppos()))
+check(f"...resumes at its start ({k} blocks)", not lane(1)["ui"] & 2 and ppos() == 0, (k, ppos()))
 
-# ---- re-record: touch-latch replaces only what moved; STOP ends the take at once
+# ---- re-record: touch-latch replaces only what moved; STOP ends the take in its block
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
 old_p = events(1)
-rec2 = {}
+rec2 = {take_pos(): heard(FP)}
 for i in range(140):
     if i % 10 == 5:
         wf(obj(0) + 4, 0.1 * (i // 10))
-    block()
-    if st("phase") in (2, 3):
-        rec2[take_pos()] = heard(FP)
     if i == 120:
-        flags(play=0)                                # STOP in the second pass
-check("STOP in the second pass: the take ends at once with the passes begun (2 loops); the Filter replaced",
-      lane(0)["loops"] == 2 and lane(0)["take"] == 1 and st("phase") == 0, (lane(0), st("phase")))
+        flags(play=0)                                # STOP
+    block()
+    if st("phase") == 2:
+        rec2[take_pos()] = heard(FP)
+check("STOP: the take ends in that block (its 121 blocks before it); the Filter replaced",
+      lane(0)["loops"] == 3 and lane(0)["len"] == 121 and lane(0)["take"] == 1 and st("phase") == 0, (lane(0), st("phase")))
 check("...Pan, not moved, keeps its take event for event", events(1) == old_p)
 check("...transport stopped: the knobs alone (the lanes give 0)", lane(0)["value"] == 0.0 and lane(1)["value"] == 0.0)
 flags(play=1, rec=0)
 block()
 
-# ---- REC armed while stopped: the take starts at the first loop start after PLAY
+# ---- REC armed while stopped: the take starts in the PLAY block
 flags(play=0)
 block(n=2)
 flags(held=1)
@@ -649,10 +668,11 @@ clk_write(0)
 uc.mem_write(seq_obj(0) + 0xD00 + 0x38, struct.pack("<q", 0))
 flags(play=1)
 block(n=3)
-check("...armed again, then PLAY: the take starts at position 0", st("phase") == 2 and g_tstart() == 0, (st("phase"), g_tstart()))
+check("...armed again, then PLAY: the take starts in the PLAY block", st("phase") == 2 and g_tstart() == blk() - 2,
+      (st("phase"), g_tstart(), blk()))
 flags(rec2=1)
 block()
-check("+0x144 rising during a take: treated as REC off (the take ends at the pass end)", st("phase") == 3, st("phase"))
+check("+0x144 rising during a take: treated as REC off (the take ends in that block)", st("phase") == 0, st("phase"))
 flags(rec2=0)
 block(n=100)
 check("...ended", st("phase") == 0)
@@ -666,9 +686,26 @@ block()
 armed = st("phase")
 flags(rec2=1)
 block()
-check("armed, then +0x144 rising: disarmed (no take)", armed == 1 and st("phase") == 0, (armed, st("phase")))
+check("REC pressed while playing: a take started; then +0x144 rising: it ends (no take: nothing moved)", armed == 2 and
+      st("phase") == 0, (armed, st("phase")))
 flags(rec2=0, rec=0)
 block(n=2)
+flags(play=0)
+block()
+flags(held=1)                                        # REC pressed while stopped, then + 0x144 instead of PLAY
+block()
+flags(held=0)
+block()
+armed = st("phase")
+flags(rec2=1)
+block()
+off = st("phase")
+flags(rec2=0)
+block()
+flags(play=1)
+block(n=2)
+check("REC pressed while stopped: armed; then +0x144 rising: disarmed in that block, and PLAY after it starts no take",
+      armed == 1 and off == 0 and st("phase") == 0, (armed, off, st("phase")))
 flags(play=0)
 block()
 flags(rec=1)                                         # REC left on from before (stock's flag), transport stopped
@@ -685,23 +722,22 @@ check("playing with REC on, stock's REC press (+0x143 falls, the held flag rises
       "while stopped)", p0 == 0 and p1 == 0 and st("phase") == 0 and e.r8(ENGINE + 0x143) == 0, (p0, p1, st("phase")))
 block()
 
-# ---- the longest loop; the bar clock
+# ---- the longest loop; the bar clock: where a take begins, the data a start aligned to its sequence needs (lre.sync 1)
+def mbind():
+    return e.r8(G + 22)
+
+
 make_seq(5, 8)                                       # 1920 ticks: the longest
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
-check("two sequences playing (960 and 1920 ticks): the take follows the longest (cell 5)", st("bind") == 5 and g_len() == 1920,
-      (st("bind"), g_len()))
+check("two sequences playing (960 and 1920 ticks): the take notes the longest (cell 5) as its sequence", mbind() == 5,
+      mbind())
 flags(rec=0)
 block(n=200)
 make_seq(3, 8)                                       # 1920 ticks as well: a tie between cells 3 and 5
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
-check("a tie of the longest loops (cells 3 and 5, 1920 ticks): the take follows the lowest cell (3)",
-      st("bind") == 3 and g_len() == 1920, (st("bind"), g_len()))
+check("a tie of the longest loops (cells 3 and 5, 1920 ticks): the take notes the lowest cell (3)", mbind() == 3, mbind())
 flags(rec=0)
 block(n=250)
 set_playing(3, 0)
@@ -711,10 +747,9 @@ while not 150 <= tick_now[0] % 3840 < 1800:          # armed with the next half 
     block()
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
-check("no sequence playing, the clock running: a 1-bar take on the clock (3840 ticks, a bar start)",
-      st("bind") == 16 and g_len() == 3840 and g_tstart() % 3840 == 0, (st("bind"), g_len(), g_tstart()))
+mf = e.r16(G + 20)
+check("no sequence playing, the clock running: the take notes the bar (16) and its place in it, x 65536",
+      mbind() == 16 and mf == ((tick_now[0] - 10) % 3840 << 16) // 3840, (mbind(), mf, (tick_now[0] - 10) % 3840))
 flags(rec=0)
 block(n=400)
 set_playing(0, 1)
@@ -725,8 +760,8 @@ block()
 check("Clear: the take empties at the next block, the parameter has no source on that slot again (H5)",
       lane(0)["take"] == 0 and lane(0)["count"] == 0 and not has_source(FP, lane_addr(0)) and active(FP) == n_before,
       (lane(0), active(FP)))
-check("...the Take state: empty (LR_UI_EMPTY 0); Pan: 2 loops (LR_UI_LOOP2 4)",
-      call("lr_ui_state", code, 0x109, 0x5C, 1) == 0 and call("lr_ui_state", codep, 0x109, 0x5D, 0) == 4)
+check("...the Take state: empty (LR_UI_EMPTY 0); Pan: a free take (LR_UI_SECS 6, its length in seconds)",
+      call("lr_ui_state", code, 0x109, 0x5C, 1) == 0 and call("lr_ui_state", codep, 0x109, 0x5D, 0) == 6)
 check("...the same code asked for another slot (another pad, another slot, another target: a pasted copy's view): no lane "
       "(LR_UI_NOLANE 5)", call("lr_ui_state", codep, 0x10E, 0x5D, 0) == 5 and call("lr_ui_state", codep, 0x109, 0x5D, 1) == 5
       and call("lr_ui_state", codep, 0x109, 0x5C, 0) == 5)
@@ -736,26 +771,23 @@ seqs[0]["steps"] = 4
 e.w32(seq_obj(0) + 0xD00 + 4, 4)
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
-rec3 = {}
-for i in range(400):
+rec3 = {take_pos(): heard(FP)}
+for i in range(11):
     if i % 7 == 3:
         wf(obj(0) + 4, (i % 5) * 0.2 - 0.4)
-    block()
-    if st("phase") in (2, 3):
-        rec3[take_pos()] = heard(FP)
     if i == 10:
         flags(rec=0)
-    if st("phase") == 0:
-        break
-check("a new 1-loop Filter take", lane(0)["loops"] == 1 and lane(0)["take"] == 1, lane(0))
-bad = replay(FP, rec3, 960, 140, dt=7)
-check("tempo change (7 ticks a block instead of 10): the take follows the clock's ticks exactly", bad == [], bad[:5])
+    block()
+    if st("phase") == 2:
+        rec3[take_pos()] = heard(FP)
+check("a new free Filter take (11 blocks)", lane(0)["loops"] == 3 and lane(0)["take"] == 1 and lane(0)["len"] == 11, lane(0))
+bad = replay(FP, rec3, 0, 140, dt=7)
+check("tempo change (7 ticks a block instead of 10): the take plays the same blocks (real time)", bad == [], bad[:5])
 seqs[0]["steps"] = 6
 e.w32(seq_obj(0) + 0xD00 + 4, 6)
-bad = replay(FP, rec3, 960, 140, dt=10)
-check("Step Count changed after the take: its loop stays the one it was recorded on (960)", bad == [] and lane(0)["len"] == 960, bad[:5])
+bad = replay(FP, rec3, 0, 140, dt=10)
+check("Step Count changed after the take: its length stays the one it was recorded with (11 blocks)", bad == [] and
+      lane(0)["len"] == 11, bad[:5])
 seqs[0]["steps"] = 4
 e.w32(seq_obj(0) + 0xD00 + 4, 4)
 
@@ -782,20 +814,20 @@ def xml_take(name):
             sh += 7
             if not b & 0x80:
                 return x
-    ln, start, n = v(), v(), v()
+    ln, start, n = v(), v(), v()                     # 0x20 (2.7, a free take): mfrac, T, count after mbind
     evs, pp, pb = [], 0, 0
     for _ in range(n):
         pp += v()
         z = v()
         pb = (pb + ((z >> 1) ^ -(z & 1))) & 0xFFFFFFFF
         evs.append((pp, struct.unpack("<f", struct.pack("<I", pb))[0]))
-    return (raw[0] & 15, raw[1], ln, start, evs) if i[0] == len(raw) - 2 else None
+    if i[0] != len(raw) - 2:
+        return None
+    return ("free", raw[1], ln, start, evs) if raw[0] == 0x20 else (raw[0] & 15, raw[1], ln, start, evs)
 
 
 flags(rec=1)
 block()
-while st("phase") == 1:
-    block()
 t_back = g_tstart()
 for v_ in (0.25, 0.40, 0.45):
     wf(obj(0) + 4, v_)
@@ -818,16 +850,18 @@ ev = events(0)
 ptr = call("lr_xml_name", code)
 sx = bytes(uc.mem_read(ptr, 4096)).split(b"\0")[0] if ptr else b""
 back = xml_take(sx)
-check(f"the take's clock stepped back 60 ticks mid-take: a 1-loop take of {len(ev)} events, positions rising from 0 inside "
-      "the loop, the last value 0.6", lane(0)["take"] == 1 and lane(0)["loops"] == 1 and len(ev) >= 3 and ev[0][0] == 0
-      and all(a[0] < b[0] for a, b in zip(ev, ev[1:])) and ev[-1][0] < 960 and abs(ev[-1][1] - 0.6) < 1e-7, ev)
-check("...its src= (lr_xml_name) holds the take event for event (decoded here), not a bare \"lv\"",
-      back is not None and back[4] == ev and back[:4] == (1, 0, 960, lane(0)["start"]), (sx[:40], back and back[:4]))
+check(f"the clock stepped back 60 ticks mid-take: a free take of {len(ev)} events (its clock the block), positions rising "
+      "from 0 inside the take, the last value 0.6", lane(0)["take"] == 1 and lane(0)["loops"] == 3 and len(ev) >= 3 and
+      ev[0][0] == 0 and all(a[0] < b[0] for a, b in zip(ev, ev[1:])) and ev[-1][0] < lane(0)["len"] and
+      abs(ev[-1][1] - 0.6) < 1e-7, ev)
+check("...its src= (lr_xml_name, format 0x20) holds the take event for event (decoded here), not a bare \"lv\"",
+      back is not None and back[4] == ev and back[:4] == ("free", e.r8(lane_addr(0) + 37), e.r16(lane_addr(0) + 38),
+                                                          lane(0)["len"]), (sx[:40], back and back[:4]))
 recb = {pos: fbits(h) for pos, h in ev}
 bad = []
 for i in range(120):
     block()
-    pos = (tick_now[0] - 10 - lane(0)["start"]) % 960
+    pos = lpos(0)
     want = expect(recb, pos)
     if heard(FP) != want:
         bad.append((pos, hex(heard(FP)), hex(want)))
@@ -925,11 +959,9 @@ def one_target(cls, target, lslot, ccslot, pid=0x0201):
     flags(rec=1)
     block()
     recd = [{} for _ in pars]
-    while st("phase") == 1:
-        block()
     for j, q in enumerate(pars):
         recd[j][take_pos()] = heard(q)               # the take's first block
-    for i in range(200):
+    for i in range(31):
         if i % 3 == 0:
             if ccslot is not None and i % 2:
                 wf(obj(17) + 4, rnd.uniform(0, 1))
@@ -937,19 +969,17 @@ def one_target(cls, target, lslot, ccslot, pid=0x0201):
                 v = rnd.uniform(-1, 1)
                 for j in range(len(pars)):
                     wf(obj(2 + j) + 4, v)
+        if i == 30:
+            flags(rec=0)                             # REC again: the take ends in this block
         block()
-        if st("phase") in (2, 3):
+        if st("phase") == 2:
             for j, q in enumerate(pars):
                 recd[j][take_pos()] = heard(q)
-        if i == 30:
-            flags(rec=0)
-        if st("phase") == 0 and i > 30:
-            break
     k = c & 0x3F
     ok = lane(k)["take"] == 1
     bads = []
     for j, q in enumerate(pars):
-        b = replay(q, recd[j], 960, 100)
+        b = replay(q, recd[j], k, 100)
         bads += b
     playing = lane(k)["ui"] & 1
     if cls == "B" and ccslot is not None and playing:
@@ -997,6 +1027,96 @@ for target in TARGETS_B:
 check(f"exact replay, Clip / Slicer pads: all 9 targets x 3 slots, both layers ({len(TARGETS_B) * 3} takes; the setup "
       f"block too)", fail_t == [], fail_t[:4])
 check("...stock's class B setup never called for an LREC slot", stock_b == [], stock_b)
+
+# =====================================================================================================================
+# 2.7: a CC slot on a knob src/ccabs.c moves. Its engine entry reads 0 (ccabs.c's zero source, which the binder's lookup
+# gives it) and each controller move is a KNOB move (stock's set path: the knob's source float). Every class A / B target
+# with a knob entry that ccabs.c moves, LREC on each slot, the CC slot on another: while the take records, the sum (the
+# hand) is the knob alone, Amount x 0 added for the CC (no knob + CC); the take replays it bit for bit; a move while it
+# plays mutes it, the knob heard (as any knob turn). The whole firmware with ccabs.c running: test_liverec_cc.py
+ZOBJ = obj(18)                                       # ccabs.c's zero source (struct cca zero[]: 0 at + 4)
+CCA_A = [4, 9, 10, 11, 0x11, 0x3C, 0x3E, 0x40, 0x5D, 0x62, 200]   # Level, LFO Rate (free, synced), LFO Depth, Res, Attack,
+CCA_B = [4, 0x11, 0x3C, 0x3E, 0x40, 0x62, 200]       # Decay, Release, Grain Speed, Pan, Filter (src/ccabs.c cca_tgts)
+rcc = random.Random(2027)
+
+
+def knob_cc(cls, target, lslot, ccslot, pid=0x0201):
+    pad = PAD if cls == "A" else PADB
+    pad_reset(pad, pid)
+    p = (pid >> 8 & 3) * 4 + (pid & 3)
+    par0 = pad + (TARGETS_A[target] + 4 if cls == "A" else TARGETS_B[target])
+    pars = [par0] if cls == "A" else [par0, par0 + 0x410]
+    amt0 = rcc.choice([1.0, 0.5, 1000.0, 12000.0])
+    v0 = rcc.uniform(-1, 1)
+    for j, q in enumerate(pars):
+        wf(obj(2 + j) + 4, v0)
+        param_at(q, obj(2 + j), amt0)
+    c = pick(p, target, lslot)
+    a = rcc.choice([0.7, -0.7])                      # (its size is not used: the knob takes the full range)
+    mods(p, [(1000, c, target, lslot), (round(a * 1000), 0x8000 | (1 << 7) | 10, target, ccslot)])
+    fn = "env_mod_setup" if cls == "A" else "env_mod_setup_b"
+    slot_cmd(target, lslot, c, 1000, fn, pad)
+    wf(ZOBJ + 4, 0.0)
+    for q in pars:
+        attach(q, a, ZOBJ, ccslot)
+    frames()
+    bads = []
+    k = c & 0x3F
+    if lane(k)["ccmask"] != 1 << ccslot:
+        bads.append(("ccmask", lane(k)["ccmask"]))
+    flags(rec=0)
+    block()
+    flags(rec=1)
+    block()
+    recd = [{} for _ in pars]
+    for j, q in enumerate(pars):
+        recd[j][take_pos()] = heard(q)
+    knob = v0
+    for i in range(31):
+        if i % 3 == 0:                               # the controller moved: ccabs.c set the knob, its entry still 0
+            knob = rcc.uniform(-1, 1)
+            for j in range(len(pars)):
+                wf(obj(2 + j) + 4, knob)
+        if i == 30:
+            flags(rec=0)                             # REC again: the take ends in this block
+        block()
+        if st("phase") == 2:
+            for j, q in enumerate(pars):
+                h = heard(q)
+                recd[j][take_pos()] = h
+                if h != fbits(struct.unpack("<f", struct.pack("<f", amt0 * struct.unpack("<f", struct.pack("<f", knob))[0]))[0]):
+                    bads.append(("the hand is not the knob alone", i, hex(h)))
+    if lane(k)["take"] != 1 or lane(k)["count"] < 5:
+        bads.append(("take", lane(k)["take"], lane(k)["count"]))
+    for j, q in enumerate(pars):
+        bads += replay(q, recd[j], k, 60)
+    knob = rcc.uniform(-1, 1)                        # a controller move while the take plays: a knob turn
+    for j in range(len(pars)):
+        wf(obj(2 + j) + 4, knob)
+    block()
+    want = fbits(struct.unpack("<f", struct.pack("<f", amt0 * struct.unpack("<f", struct.pack("<f", knob))[0]))[0])
+    if not lane(k)["ui"] & 2 or any(heard(q) != want for q in pars):
+        bads.append(("a move while it plays", lane(k)["ui"], [hex(heard(q)) for q in pars], hex(want)))
+    call("lr_clear", c)
+    block()
+    mods(p, [])
+    frames(16)
+    block()
+    return not bads, bads[:3]
+
+
+fail_t = []
+for cls, tl, pid in (("A", CCA_A, 0x0201), ("B", CCA_B, 0x0302)):
+    for target in tl:
+        for lslot in range(3):
+            ok, why = knob_cc(cls, target, lslot, rcc.choice([s for s in range(3) if s != lslot]), pid)
+            if not ok:
+                fail_t.append((cls, hex(target), lslot, why))
+check(f"2.7, a CC slot whose knob src/ccabs.c moves (its entry 0, the controller moving the knob): {len(CCA_A)} class A "
+      f"and {len(CCA_B)} class B targets x LREC on slot 1 / 2 / 3 - the CC slot in the lane's CC mask, the hand recorded = "
+      f"the knob alone in every block (no knob + CC), the take replayed bit for bit, a move while it plays mutes it with "
+      f"the knob heard", fail_t == [], fail_t[:4])
+check("...stock's class B setup never called for an LREC slot there either", stock_b == [], stock_b)
 
 # =====================================================================================================================
 # the sends: FX 1 / FX 2 (fxs_mix) and FX 3 / FX 4 (fxs_mod34)
@@ -1054,26 +1174,24 @@ def send_take(dest, run, sb_seq34=None, lfo=False):
     block()
     flags(rec=1)
     block()
-    while st("phase") == 1:
-        block()
-    recd = {tick_now[0] - g_tstart(): fader["out"]}     # a send's mix runs after the sequencer: this block's now
+    recd = {take_pos(): fader["out"]}                # a send's mix runs after the tick: this block's position
     gs = [0.5, 0.25, 0.0, 0.0, 0.8, 1.0, 0.33, 0.6]
-    for i in range(200):
+    for i in range(31):
         if i % 9 == 0:
             fader["g"] = gs[(i // 9) % len(gs)]
-        block()
-        if st("phase") in (2, 3):
-            recd[tick_now[0] - g_tstart()] = fader["out"]
+        if i == 29:
+            fader["g"] = 0.42                        # a change in the take's last block: recorded too
         if i == 30:
-            flags(rec=0)
-        if st("phase") == 0 and i > 30:
-            break
+            flags(rec=0)                             # REC again: the take ends in this block
+        block()
+        if i < 30:
+            recd[take_pos()] = fader["out"]
     k = c & 0x3F
     fader["g"] = 0.6                                 # the fader left up
     bad = []
     for i in range(110):
         block()
-        pos = (tick_now[0] - g_tstart()) % 960
+        pos = lpos(k)
         want = expect(recd, pos)
         if fader["out"] != want:
             bad.append((pos, fader["out"], want))
@@ -1100,7 +1218,22 @@ check("the LREC slots taken off: no LREC send flag, seq34 back to 0", b32(ST + 2
       (hex(b32(ST + 208)), hex(b32(ST + 212)), hex(b32(fx + 0x5C))))
 
 # =====================================================================================================================
-# capture limits: LR_CAP events, then the byte budget
+# capture limits (2.7): no byte budget and no LR_CAP stop: past one buffer a take goes on in the arena's chunks (taken
+# by the GUI's frame when the take starts)
+def events_all(k):
+    l = lane(k)
+    a = b32(st("pool") + 24)
+    out = []
+    for i in range(l["count"]):
+        if i < 384:
+            ad = st("pool") + 2080 + (l["buf"] * 384 + i) * 8
+        else:
+            c_ = e.r8(a + 36 + l["buf"] * 48 + ((i - 384) >> 9))
+            ad = a + 1024 + (c_ * 512 + ((i - 384) & 511)) * 8
+        out.append(struct.unpack("<If", uc.mem_read(ad, 8)))
+    return out
+
+
 pad_reset()
 wf(obj(0) + 4, 0.0)
 param_at(FP, obj(0))
@@ -1113,29 +1246,24 @@ flags(rec=0)
 block()
 flags(rec=1)
 block(16384)
-while st("phase") == 1:
-    block(16384)
+frames(1)                                            # the GUI's frame: the arena
 r = random.Random(3)
+big = []
 for i in range(420):                                 # any exponent, any mantissa: 5-byte value deltas
-    wf(obj(0) + 4, struct.unpack("<f", struct.pack("<I", r.getrandbits(1) << 31 | r.randint(1, 254) << 23 | r.getrandbits(23)))[0])
+    big.append(struct.unpack("<f", struct.pack("<I", r.getrandbits(1) << 31 | r.randint(1, 254) << 23 | r.getrandbits(23)))[0])
+    wf(obj(0) + 4, big[-1])
     block(16384)
+block(16384)                                         # (the last turn lands in its block and is read at the next tick)
 k = c & 0x3F
-check("byte budget: a take of large jumps stops capturing (FULL) where its encoding would pass 3000 - 19 bytes",
-      lane(k)["ui"] & 8 and st("phase") == 2, lane(k))
+check("large jumps (5-byte value deltas): no byte budget, the take still recording past 384 events, nothing dropped (no "
+      "FULL)", not lane(k)["ui"] & 8 and st("phase") == 2 and e.r16(lane_addr(k) + 40 + 68) == 421, (lane(k),
+      e.r16(lane_addr(k) + 40 + 68)))
 flags(play=0)
 block()
-ev = events(k)
-enc = 0
-pp, pb = 0, 0
-for p_, v in ev:
-    vb = fbits(v)
-    d = (vb - pb) & 0xFFFFFFFF
-    d = d - (1 << 32) if d & 0x80000000 else d
-    z = ((d << 1) ^ (d >> 31)) & 0xFFFFFFFF
-    enc += max(1, (p_ - pp).bit_length() + 6) // 7 + max(1, z.bit_length() + 6) // 7
-    pp, pb = p_, vb
-check(f"...{len(ev)} events kept, {enc} bytes of events (<= 2981): every committed take fits the save buffer",
-      lane(k)["take"] == 1 and enc <= 2981 and len(ev) < 384 and enc > 2981 - 12, (len(ev), enc))
+ev = events_all(k)
+check(f"...STOP: the take keeps all {len(ev)} events, the 37 past its buffer in an arena chunk, every value bit for bit",
+      lane(k)["take"] == 1 and lane(k)["count"] == 421 and [x[1] for x in ev[1:]] == big and ev[0][1] == 0.0,
+      (lane(k)["count"], len(ev)))
 flags(play=1)
 seqs[0].update(base=tick_now[0] - tick_now[0] % 960)
 make_seq(0, 512, 6)                                  # 512 x 960 = 491,520 ticks
@@ -1143,15 +1271,16 @@ flags(rec=0)
 block(8)
 flags(rec=1)
 block(8)
-while st("phase") == 1:
-    block(960)
+frames(1)
 for i in range(400):
     wf(obj(0) + 4, (i % 7) * 0.125)
     block(960)
-check("LR_CAP: small changes every block stop capturing (FULL) at 384 events", lane(k)["ui"] & 8, lane(k))
+block(960)                                           # (the last change lands in its block and is read at the next tick)
+check("small changes every block: all kept past 384 events (no FULL)", not lane(k)["ui"] & 8 and
+      e.r16(lane_addr(k) + 40 + 68) == 401, (lane(k), e.r16(lane_addr(k) + 40 + 68)))
 flags(play=0)
 block()
-check(f"...the take keeps exactly 384 events", lane(k)["count"] == 384, lane(k)["count"])
+check(f"...the take keeps exactly 401 events", lane(k)["count"] == 401, lane(k)["count"])
 flags(play=1, rec=0)
 call("lr_clear", c)
 block()
@@ -1170,6 +1299,7 @@ for i in range(16):
     pd = PADS16 + i * 0x800
     uc.mem_write(pd, bytes(0x800))
     e.w32(pd + 0x18, (i // 4) << 8 | (i % 4))
+    uc.mem_write(pd + 0x29, b"\x01")                 # (the cell's sounding object, as pad_reset)
     wf(obj(i) + 4, 0.1 * i)
     param_at(pd + 0x288 + 4, obj(i))
     c = pick(i, 0x5C, 0)
@@ -1212,8 +1342,8 @@ def gui_cost(n=16):
 # the GUI side, 16 lanes on 16 pads (one LREC slot each): idle, one cell a frame looked at for a pasted copy, as 2.5;
 # while a take is armed or recording, every cell every frame (2.6, below)
 gui_idle = gui_cost()
-check(f"the GUI side: lr_frame with 16 lanes on 16 pads, no take armed: {gui_idle:.0f} instructions a frame (<= 190, "
-      f"2.5: 177)", gui_idle <= 190, gui_idle)
+check(f"the GUI side: lr_frame with 16 lanes on 16 pads, no take armed: {gui_idle:.0f} instructions a frame (<= 182, "
+      f"2.6's)", gui_idle <= 182, gui_idle)
 flags(rec=0)
 block()
 flags(rec=1)

@@ -24,6 +24,8 @@
  *    own finger count, GUI + 0x214, is 0 at the next down), so one tap cannot open two levels.
  * The list has no "up one level" row (stock's list skips names starting with '.'); going up is the "^" button (id
  * 0x55), a button as before. Knob, Load, Play, BACK, File: stock's. Preset lists, save and rename are other views.
+ * Its notify and its messages go through saveload_ui.c (2.8), which shows the same browser on .clip and .seq files; for
+ * the WAV files and the MIDI files both are stock's.
  * State: 12 bytes in the CYBERBOX block's rename slot (rename.c uses its first 8 of 0x40), zero at boot.
  */
 #include <stdint.h>
@@ -156,16 +158,24 @@ static void tl_up(uint8_t *v, const int32_t *pt, int fid)
     fw_release(v + V_LOAD);    /* Load */
 }
 
-/* stock's 0x080f0e10 (its fourteen slots and the two words after them), with find, down, move and up ours */
+int slb_notify(uint8_t *v, const uint16_t *msg);  /* saveload_ui.c */
+int slb_message(uint8_t *v, const uint16_t *msg);
+void slu_install(uint8_t *gui);
+
+/* stock's 0x080f0e10 (its fourteen slots and the two words after them), with find, down, move, up, the notify and the
+   messages ours */
 static const vfn touchload_vt[16] = {
     (vfn)0x080b3d7d, (vfn)0x080b3e3d, (vfn)0x080aeb1d, (vfn)0x080aebab, (vfn)tl_down, (vfn)tl_move,
     (vfn)tl_up, (vfn)0x080a3711, (vfn)0x080a3715, (vfn)0x080a3317, (vfn)tl_find, (vfn)0x080a331b,
-    (vfn)0x080b3195, (vfn)0x080b2e29, 0, 0};
+    (vfn)slb_notify, (vfn)slb_message, 0, 0};
 
 /* padcol_draw.c padcol_clut_b2 (theme.c's compose hook, once a GUI frame, bank 2 live): the browser gets the vtable
-   above while it still has stock's. One compare a frame from then on. */
+   above while it still has stock's, and the other views what saveload_ui.c puts in them once. One compare a frame from
+   then on. */
 void touchload_install(uint8_t *gui)
 {
-    if (gui && *(const uint32_t *)(gui + BROWSER) == BROWSER_VT)
+    if (gui && *(const uint32_t *)(gui + BROWSER) == BROWSER_VT) {
         *(const vfn **)(gui + BROWSER) = touchload_vt;
+        slu_install(gui);
+    }
 }

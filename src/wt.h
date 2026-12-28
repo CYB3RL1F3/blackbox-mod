@@ -99,5 +99,15 @@ int wt_render_set(struct wt_voice *v, const int16_t *table, float *out_l, float 
    one-block crossfade (wt_voice.c: a sounding note's live change). Mono (out_r 0): wt_render. */
 int wt_render_xf(struct wt_voice *v, const int16_t *table, float *out_l, float *out_r, int n, float cycles,
                  unsigned detune_cents, int in);
+/* 2.7: a Wavetable note's start (wt_voice.c, the audio task): the levels kept by wt_render_set (wt_dsp.c THE LEVELS
+   KEPT) found from here on at `memo` (the J3 block's J3_WTMEMO; its entries stay) */
+void wt_levels_start(void *memo);
+/* 2.7 FR1 (wt_dsp.c, the unit's build only): Sweep 0 frame pairs read from copies in DTCM. wt_fr1_touch: table memory
+   (a heap block of the cache, or wt_voice.c's D2 copy) is about to be written (GUI / disk task): the copies made before
+   are not read again. wt_fr1_boot: the app being built (main, before the scheduler): their RAM zeroed, once a boot */
+void wt_fr1_touch(void);
+void wt_fr1_boot(void);
+/* ... wt_fr1_step: the disk task, once an audio block (wt_voice.c live_scan): the copy the audio task asked for */
+void wt_fr1_step(void);
 
 #endif

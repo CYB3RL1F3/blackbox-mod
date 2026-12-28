@@ -314,6 +314,7 @@ int cpu_wait(void *queue, void *item, uint32_t ticks, int peek)
  */
 const char *master_title(void);  /* master.c: the header for a Compressor / Master FX knob page, or 0 */
 int b2_ok(void);                 /* b2head.c: is flash bank 2 the payload this image was built with */
+int itcm_load(void);             /* itcm.c (bank 2): its fast code copied into ITCM. Not called in 2.7: src/itcm.list is off */
 
 /*
  * The same answer, cached, for the audio path - b2_ok() sums the whole payload and the engine asks every block.
@@ -341,9 +342,12 @@ __attribute__((used)) const volatile uint32_t b2_expect_sum = 0xffffffffu;
  * bytes are right - and then kills an instruction fetch once in a while. That was the "random crash while it was
  * playing" on 3.2.s (2026-10-11): the payload written on 2026-10-10 misread about once in 700 word reads.
  * So before trusting bank 2: clear the two ECC flags, read every flash word of the payload B2_SCANS times with
- * the data cache invalidated first (a cached read never touches the flash), and refuse the lot if either flag is
- * set. At that error rate sixteen passes miss it about once in five thousand boots; one pass missed it more often
- * than not. A healthy payload costs ~0.2 ms, once.
+ * the data cache invalidated first (a cached read never touches the flash), and refuse the lot if the uncorrectable
+ * flag is set. A healthy payload costs ~0.2 ms, once; the window watchdog is fed before each pass, so the scan's
+ * length never counts against it.
+ * Up to 2.6 a CORRECTED error refused the lot too (at the error rate above, sixteen passes miss one about once in five
+ * thousand boots). Since 2.7 it does not: the chip handed over the right bits, and one such word left the unit without
+ * its extras after two writes (B2_MAX_TRIES). Tools still shows "e" for one when bank 2 is off (why_off).
  * Not handled, and it matters for the public loader: a word that is PERMANENTLY uncorrectable faults inside this
  * scan on every boot. NOTES has the design (a scan-in-progress mark in backup SRAM that the next boot honours).
  */
@@ -405,6 +409,7 @@ static int b2_paired(void)
             uint32_t end = B2_BASE + len;
             volatile uint32_t *dc = &DCIMVAC;
             for (int pass = 0; pass < B2_SCANS; pass++) {
+                *(volatile uint32_t *)0x50003000u = 0xffu;   /* the window watchdog, fed once a pass */
                 uint32_t a = B2_BASE, x;
                 __asm__ volatile("lsls %1, %3, #26\n\t"
                                  "bmi 2f\n"
@@ -418,7 +423,7 @@ static int b2_paired(void)
                                  "bcc 1b"
                                  : "+l"(a), "=&l"(x) : "l"(dc), "r"(end) : "cc", "memory");
             }
-            ok = !(FLASH_SR2 & FLASH_ECC);
+            ok = !(FLASH_SR2 & (1u << 26));   /* DBECCERR only: a corrected error was read right (see above) */
         }
         bkp_put(B2_MARK, 0);
     }

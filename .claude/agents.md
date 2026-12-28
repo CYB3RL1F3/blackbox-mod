@@ -54,7 +54,7 @@ blackbox-mod is a firmware mod for the original 1010music Blackbox, built on sto
    - The dev build must link too, because `./check.sh` uses it.
    - **Safety margins (owner, 23 Dec 2026; bank-1 floor lowered on 24 Dec 2026):** aim for at least **30 B** free in bank 1 (every build: shipped RELEASE and dev); anything from **20 B** up is accepted ("if it's less than 30B but more than 20B it's ok"). Keep at least **100 B** free in bank 2 (B2_LIMIT minus BBEXTRA.BIN). Check them before packaging. If no solution keeps 20 B in bank 1 without changing the sound or removing a feature, the floor is **10 B** (say so in the report).
 7. **Package only on a prover PASS.** In the owner's words: "don't package if the verdict is not good!"
-8. **Releases follow the skill `cyberbox-release`:** apply, diff against the prover's tree, build, size-check, package.
+8. **Releases follow the skill `cyberbox-release`:** checks and unit tests green, the owner's OK on the unit, build, size-check, package.
 9. **Never place code or data in flash bank-2 sector 6** (0x081C0000, the loader's claim word), **and never write sector 7** (0x081E0000, the factory calibration).
 10. **Never commit** 1010music firmware, patched images or disassembly listings (see the README and `.gitignore`).
 11. **Code comments use neutral wording.** No personal names.
@@ -134,6 +134,10 @@ It cannot see:
 - SDRAM latency;
 - SD card latency, because reads are instant (see the skill `cyberbox-profile`).
 
+**RAM is noise at power-on, and nothing clears it for you.** Stock's allocators (FUN_0804436c, FUN_08044404) hand memory out as it is. `fwrig.py` fills all RAM with noise before the reset handler (`FW_NOISE=<seed>`; 0 = zeros, only to look for a difference); `emu.py`'s module rigs still start at zeros. Code that takes a block clears it (`saveload.c` `sl_perm`). Lesson of 2.8: CYB28-T1 passed 197 tests on zeroed memory and crashed on the unit at every .clip / .seq button. `test_poweron.py` opens each such door first thing after a boot: add a new feature's doors to it.
+
+**An integer division by zero crashes the unit** (stock's main sets DIV_0_TRP at 0x08044306); Unicorn returns 0. Unaligned LDRD / LDM / VLDR, and any unaligned access in the Device regions (0x24060000-0x2407FFFF: the disk buffer, the shared FIL), fault on the unit only.
+
 **Floats differ unless the rig fixes it.** The unit runs with flush-to-zero and default-NaN (FZ+DN): stock's reset handler sets FPSCR |= 0x03000000 at 0x080403e4, and FPDSCR (every task's default) at 0x080403fe. The emulator does NOT: Unicorn starts with FPSCR = 0, and fwrig's boot starts after that set-up. Any rig that checks floats (denormals, NaN, decaying tails) must set `uc.reg_write(UC_ARM_REG_FPSCR, uc.reg_read(UC_ARM_REG_FPSCR) | 0x3000000)` on both base and new, as `test_fxdr.py` does.
 
 `emu.py`'s `call()` defaults to 4 M instructions, because `b2_present()` sums the whole bank-2 payload.
@@ -146,9 +150,9 @@ When a risk exists only on hardware (MPU and cache attributes, DMA2D register st
 |---|---|---|
 | Orchestrator | The main session | Talks to the owner, writes briefs, launches rounds, reads the results, releases, keeps memory up to date |
 | `cyberbox-researcher` | `.claude/agents/` | Profiles and designs; proposes options with measured gains. Read-only on the repo |
-| `cyberbox-builder` | `.claude/agents/` | Builds ONE approved part directly in the repo and tests it there |
-| `cyberbox-prover` | `.claude/agents/` | Independent and adversarial: re-measures, runs mutation tests, returns PASS/FAIL with evidence. Never edits the tree it is proving |
-| `cyberbox-integrator` | `.claude/agents/` | Runs the whole suite on the repo, fixes what breaks (or fixes prover issues), size-checks |
+| `cyberbox-builder` | `.claude/agents/` | Writes ONE approved part directly in the repo, with its new test files; builds, runs its new tests once, stops. The proof is the prover's job |
+| `cyberbox-prover` | `.claude/agents/` | Independent and adversarial, one per feature, once all the code is in: re-measures, runs the concerned tests and a few mutations, returns PASS/FAIL with evidence. Never edits the tree it is proving |
+| `cyberbox-integrator` | `.claude/agents/` | Fixes in the repo what a check or the final unit-test run found, size-checks. Not a stage of its own |
 
 ## A release round
 
@@ -156,19 +160,17 @@ The skill `cyberbox-round` has the workflow templates.
 
 1. **Research.** Researchers profile and propose. Present the options to the owner; the owner approves.
 2. **Brief.** Write a shared `BRIEF.md` in the session scratchpad. It holds the rules, the base tree, paths, the parts, each part's bank-1 budget (the budgets together stay under the free space) and the orchestrator's decisions.
-3. **Build.** Builders work in parallel, one per part, directly in the repo (see "One codebase").
-4. **Merge and prove.**
-   1. One integrator runs the whole suite on the repo and fixes what breaks.
-   2. One prover per area runs in parallel: audio, sequencer, screens, memory and install, integration.
-   3. A fix loop follows, at most 2 rounds. A part that can't be made safe is reverted to the release's behaviour.
-   4. A final full suite runs.
-
-   **Owner's process since 25 Dec 2026 (it replaces steps 4.1-4.4):** "write ONE code / do indie checks, all in parallel. Fail = fix, retry. / once all done, all unit tests. Fail = stop + fix, then restart all unit tests. If something important is updated, restart the indie check of CONCERNED feature. / release package when all green", and "if you write code, stop all tests, and restart ones concerned for indie + all tests at the end if all's good".
-   1. All code is written in the repo first.
-   2. One independent check (prover) per feature, all in parallel, each on its own copy. A FAIL gets a fixer in the repo, then the check runs again. Code written for one feature re-runs the checks of the features it touches.
-   3. When every check is green: all unit tests (`FAILFAST=1 FIRST="<changed tests>" pcheck.sh <repo> 8`). Any failure: stop, fix, run all unit tests again. A code fix re-runs that feature's check.
-   4. Release when everything is green. Keep it fast: the owner sets the deadline ("8pm max"), checks are time-boxed and reuse existing rigs.
-   5. Only CONCERNED checks re-run (owner: "relaunch only indie checks when it specifically concerns (even very few) the feature. Otherwise, skip and keep for final check, and check only concerned features"). A late change does not re-run every check: the features it does not touch are checked on a snapshot meanwhile, and the final all-unit-tests run covers the rest.
+3. **The owner's process (28 Dec 2026).** "Be EFFICIENT"; never test a part, merge, then test it again.
+   1. **Implement.** All the code goes in the one codebase first. Builders work in parallel, each on its own files. A builder writes the code and its new test files, checks that it builds (dev and RELEASE, sizes), runs each of its new tests once, and stops: no neighbouring suites, no mutation runs, no merge or integration stage.
+   2. **Check and test, at the same time**, on copies of the finished code:
+      - **one independent check per feature concerned** (`cyberbox-prover`), all in parallel, about 45 minutes each, reusing the rigs that exist;
+      - **all the unit tests**, in parallel with the checks. A test file a check already runs is not run a second time.
+   3. **When something fails:**
+      - **a unit test:** stop that test, find out why, fix, re-run it. The code is wrong: fix the code. The test is confirmed to be the problem (it describes something the owner asked to change, or its harness is broken): update the test, as strict as before, and name it in the report. No other reason allows a test change;
+      - **a feature check:** stop that check and the unit tests, fix in the repo, then start again what the fix concerns: that feature's check, the tests it touches, and the tests that had not run yet. Results the fix cannot change stay valid.
+   4. **Everything green: it's OK.** Rare cases become known limits: only a crash, a wrong sound, a wrong value on screen, lost data or a regression holds a round. A missing test is simply added and run: no new check.
+4. **Build, and verify the build:** dev and RELEASE, the sizes and the free bytes, the pair's checksum, the install limits (skill `cyberbox-build-check`). A failure is fixed. If the fix changes the firmware, run again the checks and tests of the features it concerns, then build and verify again.
+   - **The unit first.** That build goes to the owner under a test name (`RELEASE_NAME="CYB28-T1"`, both files) with a short list of what to try. The release is packaged only after they say it works (lesson of 2.7: two builds passed every test and failed on the unit).
 5. **Release.** Use the skill `cyberbox-release`.
 6. **Tell the owner:**
    - what changed;
@@ -189,7 +191,7 @@ The skill `cyberbox-round` has the workflow templates.
   - Hold the lock only while building or testing, never while thinking or editing.
 - Several agents may edit at once, on separate files. Re-read a shared file (README.md, j3.h, build.sh, patches/*.py, src/cave.ld.in) just before you edit it, and keep the edit small.
 - A build that fails in a file you didn't touch is someone else's edit in progress: wait and retry, don't fix it.
-- The whole suite runs on the repo before every prover round. Provers still never edit: for mutation runs they copy the repo to their own scratch folder (`rsync -a --exclude .git --exclude out --exclude .venv <repo>/ <copy>/`, then `ln -sfn <repo>/.venv <copy>/.venv`).
+- The unit tests run at the same time as the checks, on a copy of the same code; no test file runs twice on the same code. Provers still never edit: for mutation runs they copy the repo to their own scratch folder (`rsync -a --exclude .git --exclude out --exclude .venv <repo>/ <copy>/`, then `ln -sfn <repo>/.venv <copy>/.venv`).
 - Back up the repo before a round starts (`~/CYBERBOX-backups/`). Git: the owner still commits.
 - Use full paths: agents don't always start in the repo root.
 
@@ -205,7 +207,7 @@ The skill `cyberbox-round` has the workflow templates.
 
 **Tests**
 - New behaviour gets a new or extended `test_*.py`. It must fail on the base and pass on the new tree.
-- **A failing test means the code is wrong: fix the code, never loosen the test to fit it.** A test may change only for a behaviour the owner deliberately changed (name it in the report), or when its harness is broken (the check must stay as strong). The size limits and their tests are never touched. Every report lists each test hunk it changed and why.
+- **A failing test means the code is wrong: fix the code, never loosen the test to fit it.** A test may change only when it is confirmed to be the problem: it describes a behaviour the owner deliberately changed, or its harness is broken (the check must stay as strong). That is allowed without asking first since 28 Dec 2026; name it in the report. The size limits and their tests are never touched. Every report lists each test hunk it changed and why.
 
 **Shared machine**
 - Run at most 4 parallel jobs per agent.

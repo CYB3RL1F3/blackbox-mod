@@ -20,6 +20,9 @@
  *   ENV      each layer's own amp envelope: object at layer +0x258, so the source pointer is layer +0x27c
  *   LFO2/3   the pad's LFO in lfo.c
  * Targets and amounts as FUN_08067018 has them for the LFO (Pitch counts double there).
+ *   2.7, with bank 2 live: also the Slicer's Slice knob (0x4e), one object (pad + 0xa90, not a layer's), set up as
+ *   stock's own 0x4e case does (0x080672a0: the slot of pad + 0xac4 emptied, then the source on pad + 0xa90): ENV is
+ *   the first layer's envelope, LFO 2 / 3 the pad's. Without bank 2 nothing is attached there, as in 2.6.
  * Every call of stock's two setups goes through rename_thunk.S (seq_setup / seq_setup_b): with bank 2 live, seqsrc.c
  * gives a SEQ slot (V2.3) its source there and passes every other slot on to stock unchanged.
  */
@@ -50,13 +53,14 @@ struct entry {
     uint8_t slot, pad[3];
 };
 
-/* target code -> the voice's parameter object, as FUN_0805623c maps them */
-static const struct {
-    uint16_t target, param;
-} targets[] = {
-    {2, 0x150}, {4, 0x150}, {9, 0x47c}, {10, 0x4b0}, {11, 0x448}, {0x11, 0x334}, {0x3c, 0x388}, {0x3e, 0x3bc},
-    {0x40, 0x3f0}, {0x5c, 0x288}, {0x5d, 0x2bc}, {0x62, 0x184}, {0x8f, 0x1b8}, {0x90, 0x1ec}, {0x91, 0x220},
-    {0x92, 0x254}, {200, 0x2f8},
+/* target code -> the voice's parameter object, as FUN_0805623c maps them: {target, (param - A_BASE) / 4} (one byte
+   each: every target and offset fits, for room in DEAD1) */
+#define A_BASE 0x150u
+#define A(t, p) {t, ((p) - A_BASE) / 4u}
+static const uint8_t targets[][2] = {
+    A(2, 0x150), A(4, 0x150), A(9, 0x47c), A(10, 0x4b0), A(11, 0x448), A(0x11, 0x334), A(0x3c, 0x388), A(0x3e, 0x3bc),
+    A(0x40, 0x3f0), A(0x5c, 0x288), A(0x5d, 0x2bc), A(0x62, 0x184), A(0x8f, 0x1b8), A(0x90, 0x1ec), A(0x91, 0x220),
+    A(0x92, 0x254), A(200, 0x2f8),
 };
 
 void env_mod_setup(uint8_t *pad, uint8_t *cmd)
@@ -95,8 +99,8 @@ void env_mod_attach(uint8_t *pad, uint8_t *voice)
         if (!from)
             continue;
         for (unsigned k = 0; k < sizeof targets / sizeof *targets; k++)
-            if (targets[k].target == e[i].target) {
-                fw_attach(e[i].target == 10 ? e[i].amount * 14.0f : e[i].amount, voice + targets[k].param,
+            if (targets[k][0] == e[i].target) {
+                fw_attach(e[i].target == 10 ? e[i].amount * 14.0f : e[i].amount, voice + A_BASE + 4u * targets[k][1],
                           from, e[i].slot);
                 break;
             }
@@ -110,12 +114,18 @@ void seq_setup_b(uint8_t *pad, uint8_t *cmd);   /* rename_thunk.S: FUN_08067018,
 #define LAYER_STEP 0x410
 #define LAYER_ENV_SOURCE (0x260 + 0x258 + 0x24)  /* first layer's envelope object, read at +4 = its level at +0x28 */
 #define PAD_B_NOTHING 0xb70                      /* the source stock attaches for "none" */
+#define SLICE 0x4e                               /* the Slicer's Slice knob: one object, not a layer's (stock's 0x4e
+                                                    case, 0x080672a0: pad + 0xa90, after emptying the slot of 0xac4) */
+#define PAD_SLICE 0xa90
+#define PAD_SLICE_OTHER 0xac4
+int b2_live(void);                               /* cpu.c */
 
-static const struct {
-    uint16_t target, param;                      /* the first layer's parameter object */
-} targets_b[] = {
-    {2, 0x2b8}, {4, 0x2b8}, {0x11, 0x484}, {0x3c, 0x514}, {0x3e, 0x548}, {0x40, 0x57c}, {0x5c, 0x2f4}, {0x62, 0x26c},
-    {200, 0x448},
+/* the first layer's parameter object: {target, (param - B_BASE) / 4} */
+#define B_BASE 0x26cu
+#define B(t, p) {t, ((p) - B_BASE) / 4u}
+static const uint8_t targets_b[][2] = {
+    B(2, 0x2b8), B(4, 0x2b8), B(0x11, 0x484), B(0x3c, 0x514), B(0x3e, 0x548), B(0x40, 0x57c), B(0x5c, 0x2f4),
+    B(0x62, 0x26c), B(200, 0x448),
 };
 
 void env_mod_setup_b(uint8_t *pad, uint8_t *cmd)
@@ -128,16 +138,23 @@ void env_mod_setup_b(uint8_t *pad, uint8_t *cmd)
     }
     int slot = (int)(*(uint32_t *)(cmd + 0x10) & 0xffff);
     float amount = (float)*(int16_t *)(cmd + 0x16) * 0.001f;
-    for (unsigned k = 0; k < sizeof targets_b / sizeof *targets_b; k++) {
-        if (targets_b[k].target != target)
-            continue;
-        if (target == 0x62)
-            amount += amount;
-        for (unsigned layer = 0; layer < 2; layer++) {
-            uint8_t *from = source == SRC_ENV ? pad + LAYER_ENV_SOURCE + layer * LAYER_STEP
-                                              : (uint8_t *)lfo_source(pad, source - SRC_LFO2);
-            fw_attach(from ? amount : 0.0f, pad + targets_b[k].param + layer * LAYER_STEP, from ? from : pad + PAD_B_NOTHING, slot);
-        }
+    unsigned param = 0, last = LAYER_STEP;       /* the second layer at + LAYER_STEP */
+    if (target == SLICE) {                       /* 2.7, with bank 2 only (2.6 had no row: nothing attached) */
+        if (!b2_live())
+            return;
+        fw_attach(0.0f, pad + PAD_SLICE_OTHER, 0, slot);
+        param = PAD_SLICE;
+        last = 0;
+    }
+    for (unsigned k = 0; k < sizeof targets_b / sizeof *targets_b && !param; k++)
+        if (targets_b[k][0] == target)
+            param = B_BASE + 4u * targets_b[k][1];
+    if (!param)
         return;
+    if (target == 0x62)
+        amount += amount;
+    for (unsigned layer = 0; layer <= last; layer += LAYER_STEP) {
+        uint8_t *from = source == SRC_ENV ? pad + LAYER_ENV_SOURCE + layer : (uint8_t *)lfo_source(pad, source - SRC_LFO2);
+        fw_attach(from ? amount : 0.0f, pad + param + layer, from ? from : pad + PAD_B_NOTHING, slot);
     }
 }

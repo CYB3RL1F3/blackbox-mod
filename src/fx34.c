@@ -19,9 +19,9 @@
  *
  * AUDIO. Each pad's post-fader mix on its way into its output bus (stock FUN_0804da6c @0x0805aa12 / 0x08068c0e, through
  * meter.c's thunk, which hands on the pad in r2) also goes, at each send's gain, into FX3's or FX4's own bus (stock's
- * send mix FUN_0804db4c, as for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), a send at 0 not mixed). Once a block, at the
- * reverb's return into Out 1 (@0x08053516, fxout.c fxret_mix), each effect with input or a tail still sounding runs
- * on its bus in place and the wet is added into Out 1 (stock FUN_0804da6c), before the master EQ, the Master FX, the
+ * send mix FUN_0804db4c, as for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), a send at 0 not mixed unless an LFO / SEQ slot
+ * opens it, 2.7). Once a block, at the reverb's return into Out 1 (@0x08053516, fxout.c fxret_mix), each effect with
+ * input or a tail still sounding runs on its bus in place and the wet is added into Out 1 (stock FUN_0804da6c), before the master EQ, the Master FX, the
  * compressor and the clipper; FX3 and FX4 feed neither each other nor the delay or the reverb. With every send at 0 and
  * the tails ended nothing is mixed and nothing runs: the output is the one without this code, bit for bit.
  * A pad renders into a mix buffer of its own only when stock or the inserts / the Mixer's meters ask for one (else its
@@ -258,7 +258,11 @@ struct fx34 {
     uint8_t has[2];                                      /* a pad has sent to it this block */
     uint8_t run[2], tail[2];                             /* the effect is running; blocks of tail left to run */
     uint8_t page2, page_shown;                           /* GUI: the grid shows FX 3 / FX 4; as it was last set up */
-    uint8_t _r[2];
+    uint32_t open12;                                     /* 2.7 (the two spare bytes and the padding after them): bit
+                                                            pad x 2 + send: an FX 1 / FX 2 send its LFO / SEQ slots (or
+                                                            its LIVE REC take) can open at fader 0 (fxsend.c
+                                                            fxs_open_mask); its pad has mask's
+                                                            bit q too. GUI writes */
     msg_fn next[2];                                      /* the grid's notify and message slots before ours */
     uint32_t vt[VT_SLOTS];                               /* the grid's vtable, ours */
     struct bus *to;                                      /* where the wet in `wet` goes (Out 1, 2 or 3's bus) */
@@ -269,15 +273,20 @@ struct fx34 {
     struct crush_state cs;
     struct flange_state fs;
     uint8_t at[2][7];                                    /* 2.5: where each knob read by effect() sits in its store */
+    uint32_t open34;                                     /* 2.7: the same for FX 3 / FX 4 (bit pad x 2 + send); its mask
+                                                            bit too. GUI writes */
 };                                                       /* (the rest of J3_FX34_BYTES: 4 KB spare since the buses left) */
 /* 2.5: each effect's bus, L and R, in DTCM (fx34.h); up to 2.4 here in the J3 block (SDRAM): the same code and floats */
 #define BUS(e, c) ((float *)FX34_BUS + ((e) * 2 + (c)) * FX34_MAXN)
+_Static_assert(__builtin_offsetof(struct fx34, g) == J3_FX34_G - J3_FX34, "liverec_eng.c reads the sends' gains there");
 _Static_assert(FX34_BUS + FX34_BUS_BYTES == EQX_BASE, "the buses end where eqx.h's block starts");
 _Static_assert(FX34_BUS == 0x20000000u + FX34_POOL_END, "the buses start where stock's DTCM pool now ends");
+_Static_assert(__builtin_offsetof(struct fx34, run) == 166 && __builtin_offsetof(struct fx34, open12) == 172
+               && __builtin_offsetof(struct fx34, next) == 176, "2.7's open12 takes the spare bytes only");
 #define FX34_MAGIC 0x34335846u                           /* "FX34" */
 _Static_assert(sizeof(struct fx34) <= J3_FX34_BYTES - J3_EUCLID_BYTES - J3_RTUI_BYTES,
                "j3.h gives FX3 / FX4 J3_FX34_BYTES, euclid.c its last J3_EUCLID_BYTES, stepmod.c the J3_RTUI_BYTES below them");
-_Static_assert(sizeof(struct fx34) <= J3_FXEDIT - J3_FX34, "FX3 / FX4 end before the FX edit steps' state, the Wavetable rows' live state, LIVE REC's and the ratchets' pending hits (j3.h)");
+_Static_assert(sizeof(struct fx34) <= J3_WTMEMO - J3_FX34, "FX3 / FX4 end before the Wavetable levels kept, the sends' extra SEQ states, the FX edit steps' state, the Wavetable rows' live state, LIVE REC's and the ratchets' pending hits (j3.h)");
 
 static struct fx34 *state(void)
 {
@@ -289,6 +298,7 @@ static struct fx34 *state(void)
         for (int e = 0; e < 2; e++)
             f->run[e] = f->tail[e] = f->has[e] = 0;
         f->mask = 0;
+        f->open12 = f->open34 = 0;
         f->magic = FX34_MAGIC;
     }
     return f;
@@ -311,12 +321,16 @@ static float exp2_(float t)
     return v.f;
 }
 
-/* the sends' gains, stock's law for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), 0 at x <= 0 */
-static float send_gain(int x)
+/* the sends' gains, stock's law for FX 1 / FX 2: 10^(2 (x / 1000 - 1)), 0 at x <= 0 (inline: sends() and
+   fx34_send_gain each their own copy, the same operations) */
+static inline __attribute__((always_inline)) float send_gain(int x)
 {
     if (x <= 0)
         return 0.0f;
-    return exp2_((float)(x > 1000 ? 1000 : x) * 0.006643856f - 6.643856f);   /* log2(10^(2 (x / 1000 - 1))) */
+    if (x > 1000)
+        x = 1000;
+    __asm__("" : "+r"(x));   /* (above 1000 the fused operation of every other x, never a constant folded without it) */
+    return exp2_((float)x * 0.006643856f - 6.643856f);   /* log2(10^(2 (x / 1000 - 1))) */
 }
 
 #define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
@@ -328,7 +342,7 @@ static float send_gain(int x)
 
 /* insert.c insert_on: a pad that sends to FX3 / FX4 gets a mix buffer of its own, as one with an insert does (else its
    voices go straight into the output bus, and there is no mix to send). GUI task. */
-static void own_buffers(uint32_t pads)
+__attribute__((optimize("O2"))) static void own_buffers(uint32_t pads)
 {
     if (!(RCC_AHB4ENR & (1u << 28)))
         return;
@@ -336,6 +350,7 @@ static void own_buffers(uint32_t pads)
     if (m < 0xc0000000u || m >= 0xc4000000u - MASTER_BYTES || (m ^ PRISM_KEY) != PRISM_CHECK)
         return;
     if (*(volatile uint32_t *)(m + INS_OFFSET) == INS_MAGIC)
+#pragma GCC unroll 16
         for (unsigned q = 0; q < 16; q++)
             *(volatile uint8_t *)(m + INS_OFFSET + INS_FX34_AT(q)) = (uint8_t)(pads >> q & 1u);
 }
@@ -524,38 +539,108 @@ static void block(struct fx34 *f, void *bufs)
 
 /* the sends' gains and which pads send, from the two stores: GUI task, once a frame (the audio side only reads them;
    a word each) */
-static void sends(struct fx34 *f)
+uint64_t fxs_open_mask(const uint8_t *j3);   /* fxsend.c: FX 1 / FX 2's | FX 3 / FX 4's << 32 */
+/* one effect's row (st: its store) into its 16 gains g (each written once: the audio task reads them meanwhile), and the
+   pads that send to it: ONE walk of the store, each id's first entry as get() gives it, an id the store does not hold 0.
+   The sixteen sends sit together, as defaults() lays them out: from the store's first send entry on they are taken four
+   at a time (row4: the four ids checked, four settings of 0 told at once), and whatever comes out of that order goes on
+   in the walk. 2.7: no 16-word list cleared, filled and walked again (about 870 instructions a frame less) */
+static inline __attribute__((always_inline)) float one_send(int x, uint32_t *on, uint32_t bit)
 {
-    uint32_t mask = 0;
-    for (int e = 0; e < 2; e++) {
-        const uint8_t *st = (const uint8_t *)(e ? APP_FX4 : APP_FX3);
-        int v[16];
-        uint32_t seen = 0;
-        for (int q = 0; q < 16; q++)
-            v[q] = 0;
-        unsigned n = *(const volatile uint16_t *)(st + ST_COUNT), cap = *(const volatile uint16_t *)(st + ST_CAP);
-        const uint8_t *en = *(const uint8_t *const volatile *)(st + ST_ENTRIES);
-        if (en && n <= cap)
-            for (unsigned i = 0; i < n && seen != 0xffffu; i++, en += 8) {   /* one walk: each id's first entry, as get() */
-                unsigned id = *(const uint16_t *)en, q;
-                if (id - 0x150u < 12u)                   /* send_id[0..11] */
-                    q = id - 0x150u;
-                else if (id - 0x177u < 4u)               /* send_id[12..15] */
-                    q = id - 0x177u + 12u;
-                else
+    if (x <= 0)
+        return 0.0f;
+    float v = send_gain(x);
+    if (v > 0.0f)
+        *on |= bit;
+    return v;
+}
+/* entries e[0..3] if they are ids id .. id + 3, sends q .. q + 3 (none seen yet): taken; else 0 */
+static inline __attribute__((always_inline)) int row4(volatile float *g, const uint32_t *e, unsigned id, unsigned q,
+                                                      uint32_t *on)
+{
+    if ((uint16_t)((e[0] - id) | (e[2] - id - 1u) | (e[4] - id - 2u) | (e[6] - id - 3u)))
+        return 0;
+    if (!(e[1] | e[3] | e[5] | e[7])) {
+        g[q] = 0.0f;
+        g[q + 1u] = 0.0f;
+        g[q + 2u] = 0.0f;
+        g[q + 3u] = 0.0f;
+        return 1;
+    }
+#pragma GCC unroll 1
+    for (unsigned k = 0; k < 4u; k++)
+        g[q + k] = one_send((int)e[2u * k + 1u], on, 1u << (q + k));
+    return 1;
+}
+static inline __attribute__((always_inline)) uint32_t sends_row(volatile float *g, const uint8_t *st)
+{
+    uint32_t seen = 0, on = 0;
+    unsigned n = *(const volatile uint16_t *)(st + ST_COUNT), cap = *(const volatile uint16_t *)(st + ST_CAP);
+    const uint8_t *en = *(const uint8_t *const volatile *)(st + ST_ENTRIES);
+    if (en && n <= cap)
+        for (const uint8_t *end = en + 8u * n; en != end; en += 8) {
+            unsigned q = *(const uint16_t *)en - 0x150u;   /* send_id[0..11] */
+            if (q >= 12u) {
+                q -= 0x177u - 0x150u - 12u;              /* send_id[12..15]: 0x177.. */
+                if (q - 12u >= 4u)
                     continue;
-                if (!(seen >> q & 1u)) {
-                    seen |= 1u << q;
-                    v[q] = *(const volatile int32_t *)(en + 4);
+            }
+            if (q == 0 && !seen && (unsigned)(end - en) >= 16u * 8u) {
+                const uint32_t *e = (const uint32_t *)en;
+                unsigned k = !row4(g, e, 0x150u, 0, &on) ? 0u : !row4(g, e + 8, 0x154u, 4, &on) ? 4u
+                             : !row4(g, e + 16, 0x158u, 8, &on) ? 8u : !row4(g, e + 24, 0x177u, 12, &on) ? 12u : 16u;
+                if (k == 16u)
+                    return on;
+                if (k) {
+                    seen = (1u << k) - 1u;
+                    en += 8u * k - 8u;
+                    continue;
                 }
             }
-        for (int q = 0; q < 16; q++) {
-            float g = send_gain(v[q]);
-            f->g[e][q] = g;
-            if (g > 0.0f)
-                mask |= 1u << (16 * e + q);
+            uint32_t bit = 1u << q;
+            if (seen & bit)
+                continue;
+            seen |= bit;
+            g[q] = one_send(*(const volatile int32_t *)(en + 4), &on, bit);
+            if (seen == 0xffffu)
+                return on;
         }
+    for (uint32_t m = ~seen & 0xffffu; m; m &= m - 1u)
+        g[__builtin_ctz(m)] = 0.0f;
+    return on;
+}
+/* bits 0, 2, 4 .. 30 of x -> bits 0 .. 15 */
+static inline __attribute__((always_inline)) uint32_t even_bits(uint32_t x)
+{
+    x &= 0x55555555u;
+    x = (x | x >> 1) & 0x33333333u;
+    x = (x | x >> 2) & 0x0f0f0f0fu;
+    x = (x | x >> 4) & 0x00ff00ffu;
+    return (x | x >> 8) & 0xffffu;
+}
+static inline __attribute__((always_inline)) void sends(struct fx34 *f)   /* (in fx34_frame's own code: test_sendabs.py) */
+{
+    uint32_t mask = 0;
+    for (unsigned e = 0; e < 2; e++)
+        mask |= sends_row(f->g[e], (const uint8_t *)APP_FX3 + e * REC_BYTES) << (16u * e);
+    /* 2.7: a send at fader 0 that its LFO / SEQ slots can open (fxsend.c fxs_open_mask: no LIVE REC slot, and a slot
+       that can push it above 0), or whose LIVE REC take can play, is mixed too: FX 3 / FX 4 here (fxs_mod34, open34), FX 1 / FX 2 by fxsend.c fxs_open12
+       from the pad's output mix (open12); both need the pad's own mix buffer. Any other pad keeps 2.6's path. */
+    const uint8_t *j3 = (const uint8_t *)f - J3_FX34;
+    const uint32_t *fm = (const uint32_t *)(j3 + J3_FXS);   /* (written by read_pad, in this task too) */
+    __asm__("" : "+r"(fm));                              /* one base register for the four words */
+    uint32_t o12 = 0, o34 = 0;
+    if (fm[J3_FXS_LFO / 4] | fm[J3_FXS_SEQ / 4] | fm[J3_FXS_LFO34 / 4] | fm[J3_FXS_SEQ34 / 4]) {
+        uint64_t o = fxs_open_mask(j3);
+        o12 = (uint32_t)o;
+        o34 = (uint32_t)(o >> 32);
+        if (o34)                                     /* bit pad x 2 + send -> bit send x 16 + pad */
+            mask |= even_bits(o34) | even_bits(o34 >> 1) << 16;
+        if (o12)                                     /* (its FX 3 gain stays as it is: 0 unless the fader is up) */
+            mask |= even_bits(o12 | o12 >> 1);
     }
+    f->open12 = o12;
+    f->open34 = o34;
     f->mask = mask;
     own_buffers((mask | mask >> 16) & 0xffffu);
 }
@@ -593,6 +678,7 @@ __attribute__((optimize("O2"))) static void send_mix(const float *sl, const floa
 }
 
 float fxs_mod34(const uint8_t *pad, unsigned b, float g, int class_b);   /* fxsend.c */
+void fxs_open12(void *src, const uint8_t *pad, int class_b, unsigned z);   /* fxsend.c: sends z at fader 0 */
 
 /* Stock's "bus += bus" (FUN_0804da6c) at three kinds of site, through the dispatcher (rename_thunk.S fx34_mix):
    a pad's mix into its output bus (meter.c's thunk: tag = the pad), and the delay's / reverb's return into Out 1
@@ -667,23 +753,38 @@ void fx34_mix_b2(void *dst, void *src, uint32_t tag, void *bufs)
         int q = pad_index((const uint8_t *)tag);
         if (q < 0 || !(f->mask & (0x10001u << q)))
             return;
+        unsigned q2 = (unsigned)q * 2u, o12 = f->open12 >> q2 & 3u;
+        if (o12) {                                       /* 2.7: an FX 1 / FX 2 send its slots can open, */
+            int cb = (uint32_t)__builtin_return_address(0) > 0x08060000u;
+            const float *gp = (const float *)(tag + (cb ? 0xb84u : 0x558u));   /* (the pad's FX 1 / FX 2 gains) */
+            unsigned z = (o12 & 1u) && gp[0] == 0.0f ? 1u : 0u;
+            if ((o12 & 2u) && gp[1] == 0.0f)
+                z |= 2u;
+            if (z)                                       /* ... its fader at 0 this block (up: stock's own call) */
+                fxs_open12(src, (const uint8_t *)tag, cb, z);
+            if (!(f->g[0][q] > 0.0f) && !(f->g[1][q] > 0.0f) && !(f->open34 >> q2 & 3u))
+                return;                                  /* nothing for FX 3 / FX 4 (what follows would end so) */
+        }
         const struct bus *b = (const struct bus *)src;
         int n = (int)(b->len ? b->len : b->cap);
         if (b->silent || n <= 0 || n > FX34_MAXN)
             return;
         const float *sl = b->l, *sr = b->stereo ? b->r : b->l;
         float g0 = f->g[0][q], g1 = f->g[1][q];
-        /* their LFO slots (fxsend.c); the call site tells a Clip / Slicer pad (@0x08068c0e) from a Sample / Multi one */
-        int cls = (uint32_t)__builtin_return_address(0) > 0x08060000u;
-        /* 2.5: only a send with an LFO / SEQ slot goes there (fxs_mod34 hands any other's gain back as it is): its
-           two masks read here, from the same J3 block, instead of a call for every send of every pad */
+        /* 2.5: only a send with an LFO / SEQ slot goes to fxsend.c (fxs_mod34 hands any other's gain back as it is):
+           its two masks read here, from the same J3 block, instead of a call for every send of every pad */
         const uint8_t *fxs = (const uint8_t *)f - J3_FX34 + J3_FXS;
         uint32_t mm = (*(const volatile uint32_t *)(fxs + J3_FXS_LFO34) | *(const volatile uint32_t *)(fxs + J3_FXS_SEQ34))
-                      >> (q * 2);
-        if (g0 > 0.0f && (mm & 1u))
-            g0 = fxs_mod34((const uint8_t *)tag, (unsigned)q * 2u, g0, cls);
-        if (g1 > 0.0f && (mm & 2u))
-            g1 = fxs_mod34((const uint8_t *)tag, (unsigned)q * 2u + 1u, g1, cls);
+                      >> q2;
+        if (mm & 3u) {
+            /* the call site tells a Clip / Slicer pad (@0x08068c0e) from a Sample / Multi one (its LFO 1) */
+            int cls = (uint32_t)__builtin_return_address(0) > 0x08060000u;
+            uint32_t o34 = f->open34 >> q2;              /* 2.7: a send at fader 0 too, when its slots can open it */
+            if ((mm & 1u) && (g0 > 0.0f || (o34 & 1u)))
+                g0 = fxs_mod34((const uint8_t *)tag, q2, g0, cls);
+            if ((mm & 2u) && (g1 > 0.0f || (o34 & 2u)))
+                g1 = fxs_mod34((const uint8_t *)tag, q2 + 1u, g1, cls);
+        }
         if (!(g0 > 0.0f) && !(g1 > 0.0f))
             return;
         for (int e = 0; e < 2; e++)                      /* a bus nothing went into yet this block starts at 0 */
@@ -805,6 +906,18 @@ void fx34_send_set(unsigned q, unsigned fx4, int v)
         cell_show(g, (q >> 2 & 3u) << 4 | (q & 3u));
 }
 
+/* 2.7, GUI task (ccvis.c's grey markers on the grid's send bars, fxsend.c fxs_heard): the id of pad q's (row x 4 +
+   col) FX 3 / FX 4 send in rows 3 / 4, and the gain the send mix takes for a setting (sends()) */
+unsigned fx34_send_id(unsigned q)
+{
+    return send_id[q & 15u];
+}
+
+float fx34_send_gain(int x)
+{
+    return send_gain(x);
+}
+
 /* The FX button's next screen (for its hook): FX 1 / FX 2 -> FX 3 / FX 4 -> XY -> EQ -> FX 1 / FX 2; from any other
    screen FX 1 / FX 2. GUI task. */
 int fx34_next(int now)
@@ -858,7 +971,7 @@ static void knob_header(uint8_t *view)
 }
 
 /* once a GUI frame (wavetable_b2.c wt_poll_b2) */
-void fx34_frame(void)
+__attribute__((optimize("O2"))) void fx34_frame(void)
 {
     struct fx34 *f = state();
     uint8_t *v = grid();

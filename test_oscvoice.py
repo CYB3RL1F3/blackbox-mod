@@ -976,7 +976,7 @@ check("...the row at 1: the note plays 5 oscillators (its voice's count), not Un
       oscs_of(five_vs[0]) == 5 and not np.array_equal(five_o[3][five_vs[0]][0], ref_o[3][ref_vs[0]][0]))
 # ---- 4b''. the reader's own work on a Wavetable voice (wt_voice_read): the engine writes the buffers (wt_render_set)
 # instead of adding into ones cleared first, and a Hold note's 20 ms fade loop runs only in a block that reaches it ----
-WVR = e.sym["wt_voice_read"] & ~1
+WVR = e.sym.get("wt_voice_read_fast", e.sym["wt_voice_read"]) & ~1   # 2.7: its body (src/itcm.list), in ITCM
 WVR_END = min(a & ~1 for a in e.sym.values() if (a & ~1) > WVR)
 wvr_n = [0]
 
@@ -1156,7 +1156,7 @@ check("...and run again from the same state with every read walking the store (a
       len(warm) == len(cold_) == 12 and all(a == b for a, b in zip(warm, cold_)) and
       [(k, n_, v) for k, n_, v, _ in notes_w] == [(k, n_, v) for k, n_, v, _ in notes_c],
       [i for i, (a, b) in enumerate(zip(warm, cold_)) if a != b][:4])
-GN, VR = e.sym.get("guard_now", 0), e.sym["wt_voice_read"]
+GN, VR = e.sym.get("guard_now", 0), e.sym.get("wt_voice_read_fast", e.sym["wt_voice_read"])   # 2.7: the body, in ITCM
 VR_END = min(a for a in e.sym.values() if a > VR)
 GN_END = min(a for a in e.sym.values() if a > GN) if GN else 0
 OSCW = OSCW or 0

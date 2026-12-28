@@ -8,6 +8,9 @@ and the MIDI UART init return at once; HAL_GetTick counts calls; the ADCs' calib
 registers are plain memory, mapped on first touch (Boot.watch_periph records the writes there); `msr` / `mrs basepri` and
 `mrs ipsr` run against stand-ins (the A-profile core has neither).
 Bank 2: the payload this build links (emu.py), or erased to 0xFF (b2live=False: BBEXTRA.BIN never written).
+Memory: noise at power-on, as on the unit, not zeros (Boot.power_on): the SDRAM and all RAM but the backup SRAM, which has a
+battery. The firmware's allocators clear nothing, so code that takes a block and expects zeros in it fails here as it does
+on the unit. FW_NOISE=0 gives zeros, another number another noise.
 
 Then (Sim): the audio block (FUN_0804caa4 + FUN_0804cb1c, a fresh call each block on the audio task's own stack), the
 disk / streamer task's loop FUN_080743b0 (resumed at its loop head 0x080743da) and the GUI task's frame loop (resumed at
@@ -16,6 +19,8 @@ task goes on. Files: an in-memory card (FatFs's f_open / f_read / f_write / f_ls
 written is kept). Notes: the engine's own pad message (0x42 on / 0x43 off) posted through FUN_080518dc.
 """
 import collections
+import os
+import random
 import struct
 
 from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_UNMAPPED, UC_HOOK_MEM_WRITE, UcError
@@ -76,10 +81,12 @@ class Boot:
     def __init__(self, image, b2live=True):
         e = self.e = Emu(image, ELF)
         uc = self.uc = e.uc
-        for a, n in ((0x00000000, 0x10000), (0x20000000, 0x20000), (0x30000000, 0x48000), (0x38000000, 0x10000),
+        for a, n in ((0x20000000, 0x20000), (0x30000000, 0x48000), (0x38000000, 0x10000),   # (ITCM: emu.py maps it)
                      (0x38800000, 0x1000), (POOL_LO, POOL_HI - POOL_LO), (SCRATCH, 0x1000), (0x40022000, 0x1000),
                      (0x58026000, 0x1000), (AUD_OUT, 0x10000)):
             uc.mem_map(a, n)
+        self.power_on(int(os.environ.get("FW_NOISE", "1")))
+        uc.mem_write(0x00000000, bytes(0x10000))   # ITCM empty, as at power-on: the boot's pairing copies bank 2's fast code in
         if not b2live:
             uc.mem_write(B2_LO, b"\xff" * (B2_HI - B2_LO))
         e.w32(0x2405FFD0, 0)                    # the load meter's state is not up at reset (Emu sets it up)
@@ -119,6 +126,17 @@ class Boot:
             self.crashes.append((self.stage, "Error_Handler", f"called from {uc.reg_read(UC_ARM_REG_LR) - 5:#x}"))
             uc.emu_stop()
         e.stubs[ERROR_HANDLER] = error_handler
+
+    def power_on(self, seed):
+        """What RAM holds before the reset handler runs: noise, the same every run (seed 0: zeros)."""
+        if not seed:
+            return
+        block = random.Random(seed).randbytes(0x100000)
+        for a, n in ((0x20000000, 0x20000), (0x24000000, 0x80000), (0x30000000, 0x48000), (0x38000000, 0x10000),
+                     (POOL_LO, POOL_HI - POOL_LO)):
+            for at in range(0, n, 0x100000):
+                k = 4 * (at >> 20)                  # no two megabytes alike
+                self.uc.mem_write(a + at, (block[k:] + block[:k])[:min(n - at, 0x100000)])
 
     def watch_periph(self, lo=0x40000000, hi=0x60000000):
         """Record every write the firmware makes in [lo, hi) from now on: (stage, address, pc)."""

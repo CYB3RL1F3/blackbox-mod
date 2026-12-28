@@ -59,6 +59,7 @@
 #include <stdint.h>
 #include "j3.h"
 #include "monitor.h"
+#include "gridorder.h"
 #include "padshape.h"
 
 #define FN(addr) ((addr) | 1u)
@@ -128,6 +129,8 @@ struct mon {
     char text[10];               /* what the box shows ("C999% R99%" at most, else 0-ended); "" = not worked out yet */
 };
 _Static_assert(sizeof(struct mon) <= J3_MON_BYTES, "j3.h gives the readout J3_MON_BYTES");
+_Static_assert(!(__builtin_offsetof(struct mon, text) & 1u), "mon_look: .text by halfwords");
+typedef uint16_t __attribute__((may_alias)) text2;
 
 /* once an audio block, from seqsrc_tick (bank 2 live; j: the J3 block). The block before this one's load, if the
    meter's count grew by exactly one since the last call, and the room between the allocators now, into the span */
@@ -255,25 +258,30 @@ static inline __attribute__((always_inline)) int mon_on(void)
 }
 
 /* chopmode_b2.c chop_rows_page, a page other than 1 (bank 2 live): Tools Main's rows (Headphone first, Theme last) get
-   Monitoring after them; any other page is left as it is. The row shows the state the readout uses (mon_on: 1 for any
-   value but 0), so a hand-edited value (-1, 2, 7) reads On on both; a turn writes 0 or 1 as before */
+   Monitoring and Clips Order (gridorder.c) after them; any other page is left as it is. Monitoring's row shows the state
+   the readout uses (mon_on: 1 for any value but 0), so a hand-edited value (-1, 2, 7) reads On on both; a turn writes 0
+   or 1 as before */
 void mon_rows(void *list)
 {
     const uint32_t *l = (const uint32_t *)list;
     unsigned n = l[0];
-    if (n && *(const uint16_t *)(l + 1) == ROW_HEADPHONE && *(const uint16_t *)(l + 1 + 3u * (n - 1u)) == ROW_THEME)
+    if (n && *(const uint16_t *)(l + 1) == ROW_HEADPHONE && *(const uint16_t *)(l + 1 + 3u * (n - 1u)) == ROW_THEME) {
         fw_row_add(list, P_MON, mon_on());
+        gord_row(list);
+    }
 }
 
-/* once a GUI frame, from wt_poll_b2 (j: the J3 block, or 0) */
-void mon_frame(uint8_t *j)
+/* what mon_frame leaves to do: a span has ended, a turn on Tools, the first look, a store the defaults did not build (on:
+   Monitoring's state, or -1: not looked up yet) */
+static __attribute__((noinline)) void mon_look(struct mon *m, int on)
 {
-    uint8_t *gui = GUI_PTR;
-    if (!gui || !j)
+    uint8_t *bar = GUI_PTR;
+    if (!bar)
         return;
-    uint8_t *bar = gui + GUI_BAR;
-    struct mon *m = (struct mon *)(j + J3_MON);
-    if (!mon_on()) {                 /* Off: stock's box, redrawn once; the audio side stops looking */
+    bar += GUI_BAR;
+    if (on < 0)
+        on = mon_on();
+    if (!on) {                       /* Off: stock's box, redrawn once; the audio side stops looking */
         m->hot = MON_OFF;
         m->text[0] = 0;              /* On again: worked out on that frame */
         if (*(const vfn *const *)bar == mon_vt) {
@@ -291,19 +299,39 @@ void mon_frame(uint8_t *j)
     if (m->text[0] && span == m->seen)
         return;                      /* no span has ended since the last update */
     m->seen = (uint8_t)span;
-    char t[11];
-    unsigned hot = work_out(m, t);   /* a function of the text: a new colour comes with a new text */
-    int same = 1;
-    for (int i = 0; i < 10; i++) {
-        if (m->text[i] != t[i])
-            same = 0;
-        m->text[i] = t[i];
-        if (!t[i])
-            break;
+    text2 __attribute__((aligned(4))) t[6] = {0};   /* 0 behind the text, in .text too: two characters at a time */
+    __asm__("" : "+m"(t));           /* three aligned words written, not the unaligned rest of them */
+    unsigned hot = work_out(m, (char *)t);   /* a function of the text: a new colour comes with a new text */
+    text2 *o = (text2 *)m->text;
+    unsigned diff = 0;
+    for (int i = 0; i < 5; i++) {
+        diff |= o[i] ^ t[i];
+        o[i] = t[i];
     }
     m->hot = (uint8_t)hot;
-    if (!same)
+    if (diff)
         bar[BAR_DIRTY] = 1;
+}
+
+/* once a GUI frame, from wt_poll_b2 (j: the J3 block, never 0). Nothing to do is told first and without a stack frame
+   (2.8): On, a text worked out and no span ended since; or Off, and that done (only mon_look writes MON_OFF). A text says
+   the box is ours too: mon_look puts mon_vt on it before it works the first one out and clears the text when it takes
+   mon_vt off, and nothing else writes the box's vtable once stock's constructor has */
+void mon_frame(uint8_t *j)
+{
+    const uint8_t *s = SETTINGS;
+    __asm__("" : "+r"(s));           /* one base for the entries and the count */
+    const uint8_t *e = *(const uint8_t *const *)(s + 4);
+    struct mon *m = (struct mon *)(j + J3_MON);
+    unsigned n = *(const uint16_t *)(s + 0xa);
+    int on = 1;                      /* no entry at all: On */
+    if (n > MON_IDX && *(const uint16_t *)(e + 8u * MON_IDX) == P_MON)
+        on = *(const int32_t *)(e + 8u * MON_IDX + 4u) != 0;
+    else if (n)
+        on = -1;
+    if (on > 0 ? m->text[0] && m->span == m->seen : on == 0 && m->hot == MON_OFF)
+        return;
+    mon_look(m, on);
 }
 
 /* stock's draw, then on the overlay pass the readout, centred in the box: white, black over the fill; a figure above
@@ -347,9 +375,11 @@ static void mon_draw(uint8_t *bar, const uint8_t *dc)
                 if (yy >= lh)
                     continue;                /* set-pixel skips the row */
                 uint8_t *p = buf + (lh - 1u - yy) * lw + (unsigned)x;
-                for (int col = 0; col < CH_W; col++)
-                    if (g[row] & (0x80u >> col))
-                        p[col] = (uint8_t)(x + col < fill ? under : on);
+                for (uint32_t b = (uint32_t)(g[row] & (0xff00u >> CH_W)) << 24; b;) {   /* its set pixels only */
+                    int col = __builtin_clz(b);
+                    b &= ~(0x80000000u >> col);
+                    p[col] = (uint8_t)(x + col < fill ? under : on);
+                }
                 continue;
             }
             for (int col = 0; col < CH_W; col++)

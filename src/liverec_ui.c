@@ -2,14 +2,20 @@
  * LIVE REC's screens (liverec.h). Original 1010music Blackbox, firmware 3.1.9. Flash bank 2: it runs only with bank 2
  * live (theme.c's frame hook through wavetable_b2.c, seqpage.c's MOD view); without bank 2 every list is stock's.
  *
- * THE SOURCE LIST (the pad MOD page, registry list 0x53). Bank 1's table stays stock's 17 names (duck.c); here the
- * registry entry is pointed at an 18-name copy in the J3 block (lr_state.ui): the 17 names it held, then "LREC"
- * (LR_ROW). Only the MOD view reads list 0x53 (stock's two list calls 0x080b78fc / 0x080b790e, seqpage.c's build). Its
- * count is 18 on a pad's page (its parameters and its FX 1-4 sends) and 17 on any other page (a sequence's), where LREC
- * could not play; seqpage.c sets it before each build of the page's rows (stock's list widget copies it then). seqpage.c catches the pick of row 17 before stock's notify: stock's index -> code table (0x0809a69c)
- * has 17 entries and never sees index 17.
+ * THE SOURCE LIST (the pad MOD page, registry list 0x53). Bank 1's table stays the 17 names (duck.c); here a copy
+ * of 18 names in the J3 block (lr_state.ui): bank 1's 17 with "LIVE REC" inserted at LR_ROW, right after MOD SEQ
+ * (2.7, by request), bank 1's rows from LR_ROW on one lower. Only the MOD view reads list 0x53 (stock's two list calls
+ * 0x080b78fc / 0x080b790e, seqpage.c's build). On a pad's page (its parameters and its FX 1-4 sends) the registry
+ * entry points at the copy and counts 18; on any other page (a sequence's), where LIVE REC could not play, at bank 1's
+ * own table and 17. seqpage.c sets both before each build of the page's rows (stock's list widget copies them then),
+ * points the registry at bank 1's names while stock's refresh builds a pad page's rows, maps the rows of bank 1's index
+ * space to the copy's (seqpage.c src_find / src_fix; the copy at LR_UI_NAMES in lr_state.ui), and catches the pick of
+ * LR_ROW before stock's notify (handing stock a row of bank 1's index space): stock's index -> code table
+ * (0x0809a69c) has 17 entries and never sees an index above 16. That pick writes LR_CODE_PEND* and reserves the slot's
+ * lane (liverec_eng.c lr_soft); the REC press binds it in the block the take starts.
  * THE TAKE ROW (seqpage.c, under an LREC slot's Source): a registry list per slot (take_id), two names: the take's
- * state (lr_ui_state) and "Clear".
+ * state (lr_ui_state) and "Clear". A free take (2.7) shows its length: "12.4 s" below 100 s, "123 s" from there (one
+ * text: a destination has one take, so a page shows one at most).
  * THE PAD VIEW. Stock shows a knob's three mod slots as three small boxes beside it (view + 0xd09c + knob * 0xdc +
  * (2 - slot) * 0x38: FUN_080a4ff6 hands FUN_080b7d78 the slots' codes last first; palette 1 empty, 10 used; drawn by the
  * box's own draw 0x080a373a / clipped 0x080a3720 on the full pass). An LREC slot's box: outlined red while its take is armed, red while it records; every other box, and
@@ -50,18 +56,22 @@ uint8_t *j3_block_b2(void);                       /* padshape.c */
 #define PAL_RED     6           /* stock's red */
 #define R_SRC       0x53u
 #define N_STOCK     17u         /* list 0x53's names in bank 1 (duck.c) */
+#define NAMES_B1    (*(const char *const *const *)0x0808ccc0u)   /* ... their table: the registration's literal
+                                                                   (patches/duck.py) */
 
 struct lrui {
     uint8_t marked;                 /* first: some box holds a mark (seqpage.c reads it: no call while 0 and no lane) */
     uint8_t _r[3];
-    const char *names[LR_ROW + 1];  /* list 0x53: the 17 names it held, then "LREC" */
+    const char *names[N_STOCK + 1]; /* list 0x53 on a pad's page: bank 1's 17, "LIVE REC" at LR_ROW */
     const char *take[3][2];         /* slot k's Take row: its state, "Clear" */
     uint32_t marks[2];              /* the pad view's boxes, bit knob * 3 + box: [0] armed, [1] recording */
     uint8_t *view;                  /* the view the marks were put on */
+    char secs[8];                   /* a free take's length on the Take row (LR_UI_SECS) */
 };
 _Static_assert(sizeof(struct lrui) <= sizeof(((struct lr_state *)0)->ui), "lr_state.ui holds the screens' state");
+_Static_assert(__builtin_offsetof(struct lrui, names) == LR_UI_NAMES, "liverec.h says where the 18 names are");
 
-static const char txt_lrec[] = "LREC";
+static const char txt_lrec[] = "LIVE REC";
 static const char txt_clear[] = "Clear";
 static const char state_txt[LR_UI_NOLANE + 1][8] = {"Empty", "Armed", "Rec", "1 loop", "2 loops", "No lane"};
 
@@ -76,44 +86,82 @@ static struct lrui *ui_of(uint8_t *j3)
     return (struct lrui *)((struct lr_state *)(j3 + J3_LREC))->ui;
 }
 
-/* seqpage.c, before every build of the MOD page's rows (j3: the J3 block): list 0x53 with LREC (pad: 1 on a pad's
-   page). Stock's list widget copies the count when it builds a row, so it is set before stock's refresh, not after.
-   1 = LREC is listed */
-/* list 0x53's names: the 17 it held, then "LREC" (its count left as it is). seqpage.c calls it once, on the first frame
-   (the copy's cost on no page change), and lrui_src_list again if that found no registry yet. 1 = the names are ours */
+/* list 0x53's 18 names: bank 1's 17, "LIVE REC" at LR_ROW. seqpage.c calls it once, on the first frame (the copy's
+   cost on no page change), and lrui_src_list again (made again if the copy was ever lost). The registry is left as it
+   is. 1 = the registry holds the list this was made for (bank 1's, or ours) */
 int lrui_src_names(uint8_t *j3)
 {
     struct lrui *u = ui_of(j3);
     uint8_t *r = REGISTRY;
     if (!r)
         return 0;
-    uint32_t *e = (uint32_t *)(r + R_SRC * 28u);
-    if (e[2] != (uint32_t)u->names) {
-        if (e[3] != N_STOCK || !e[2])
-            return 0;                             /* not the list this was made for: left as it is */
+    const uint32_t *e = (const uint32_t *)(r + R_SRC * 28u);
+    const char *const *b1 = NAMES_B1;
+    if (e[2] != (uint32_t)b1 && e[2] != (uint32_t)u->names)
+        return 0;                                 /* not the list this was made for: left as it is */
+    if (u->names[LR_ROW] != txt_lrec) {
         for (unsigned i = 0; i < N_STOCK; i++)
-            u->names[i] = ((const char *const *)e[2])[i];
+            u->names[i + (i >= LR_ROW)] = b1[i];
         u->names[LR_ROW] = txt_lrec;
-        e[2] = (uint32_t)u->names;
     }
     return 1;
 }
 
+/* seqpage.c, before every build of the MOD page's rows (j3: the J3 block): list 0x53 with LIVE REC (pad: 1 on a pad's
+   page: the 18 names, count 18) or bank 1's own (17). Stock's list widget copies names and count when it builds a row,
+   so they are set before stock's refresh, not after. 1 = LIVE REC is listed */
 int lrui_src_list(uint8_t *j3, int pad)
 {
     if (!lrui_src_names(j3))
         return 0;
-    ((uint32_t *)(REGISTRY + R_SRC * 28u))[3] = pad ? LR_ROW + 1u : N_STOCK;
-    return 1;
+    uint32_t *e = (uint32_t *)(REGISTRY + R_SRC * 28u);
+    e[2] = pad ? (uint32_t)ui_of(j3)->names : (uint32_t)NAMES_B1;
+    e[3] = pad ? N_STOCK + 1u : N_STOCK;
+    return pad != 0;
 }
 
-/* seqpage.c: slot k's Take row names for state st (LR_UI_*) */
+/* a free take's length T (blocks, 375 a second) as the Take row shows it: "12.4 s" below 100 s, "123 s" from there */
+static void secs_txt(char *o, uint32_t T)
+{
+    uint32_t t10 = T > 0x7fffffffu ? 0xffffffffu : (2u * T + 37u) / 75u;   /* tenths, rounded: T x 10 / 375 */
+    char d[12];
+    unsigned n = 0, tenth = t10 < 1000u;
+    uint32_t v = tenth ? t10 : (T + 187u) / 375u;
+    if (v > 9999999u)
+        v = 9999999u;
+    do {
+        d[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v);
+    if (tenth && n == 1)
+        d[n++] = '0';                 /* 0.x */
+    unsigned i = 0;
+    while (n) {
+        if (tenth && n == 1)
+            o[i++] = '.';
+        o[i++] = d[--n];
+    }
+    o[i++] = ' ';
+    o[i++] = 's';
+    o[i] = 0;
+}
+
+/* seqpage.c: slot k's Take row names for state st (LR_UI_*; LR_UI_SECS: the length lr_ui_state just answered for) */
 const char *const *lrui_take(uint8_t *j3, unsigned k, unsigned st)
 {
     struct lrui *u = ui_of(j3);
     if (k > 2u)
         return 0;
-    u->take[k][0] = state_txt[st <= LR_UI_NOLANE ? st : LR_UI_NOLANE];
+    if (st <= LR_UI_NOLANE)
+        u->take[k][0] = state_txt[st];
+    else if (st == LR_UI_SECS) {
+        uint32_t T = lr_ui_secs();
+        if (T > 2999999u)
+            T = 2999999u;             /* "7999 s" at most: 6 characters and the 0 */
+        secs_txt(u->secs, T);
+        u->take[k][0] = u->secs;
+    } else
+        u->take[k][0] = state_txt[LR_UI_NOLANE];
     u->take[k][1] = txt_clear;
     return u->take[k];
 }

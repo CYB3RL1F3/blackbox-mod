@@ -23,8 +23,8 @@ PATCHES = [
     hook(0x080574CE, 0x08055F0C, "voice_read_a"),
     hook(0x080575D2, 0x08055F0C, "voice_read_a"),
     hook(0x08057694, 0x08055F0C, "voice_read_a"),
-    # granular voices (CYBERBOX 2.5, src/gran_thunk.S): both channels' resampling in one pass, from the first call
-    hook(0x08057F78, 0x080603EC, "gran_rs"),
+    # granular voices (CYBERBOX 2.8, src/gran_thunk.S): the grain renderer, one grain's block, at its one call
+    hook(0x08058086, 0x08057DB8, "gran_grain"),
     # clip / slicer voices: their own reader, replaced for the machine modes (3.1.U)
     hook(0x08066622, 0x080662E4, "clip_read_b"),
     # the six kernel calls in the sample-voice reader: a machine's reader, or stock's kernel, or for a stereo voice

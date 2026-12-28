@@ -1,8 +1,9 @@
 """The LIVE BENCHMARK scene (2.6): everything the owner plays live at once, whole firmware, as the yardstick for every
 CPU, memory-placement and screen optimisation. Every optimisation is bit-identical: the bar's audio and every screen it
 presents here must stay byte for byte what the proven tree gives (BASE), and no audio block, GUI frame, page change or
-live edit may cost more instructions than BASE (+ ACCEPTED: none). An optimisation that lowers a figure lowers BASE with
-it (tightening is allowed; raising BASE never: a cost the owner accepts goes in ACCEPTED with its reason).
+live edit may cost more instructions than BASE (+ ACCEPTED: the grey needles of screen 0x18, 2.7). An optimisation that
+lowers a figure lowers BASE with it (tightening is allowed; raising BASE never: a cost the owner accepts goes in ACCEPTED
+with its reason).
 
 Whole firmware (fwrig.Sim): a real boot, bank 2 live, the real project loader, the audio / disk / GUI tasks; FZ+DN set
 as the unit's reset handler does (0x080403e4). Run from a built tree's root, on the dev build (what check.sh builds).
@@ -20,10 +21,23 @@ PAGES and EDITS, while STOPPED and while PLAYING, each from the same state in fo
 changes (the switch and 8 frames each); 7 live edits (Filter knob, a ratchet, a EUCLID ring, a slice Direction, a WT
 Position, a WT table, the delay's Type) against a control without the edit: applied, on screen at the next frame,
 nothing cut (no stop broadcast, the same note-ons, RMS kept), their instructions and presented frames.
+Their ':px' pins are what the display shows (the glass, as test_g4roll.py takes it): at each FUN_0808f7e8(surface,
+layer), the surface's bytes and the DMA2D's foreground CLUT (0x52001400, 1 KB) are hashed for that LTDC layer; the
+LTDC shows, per layer, the last one presented. Every frame records both layers' glass and, in order, each present that
+changed a layer's glass (a present of the same picture with the same CLUT shows nothing new and is not counted).
 NOT seen: cycles (instruction counts only: a memory-placement change such as ITCM / DTCM shows here as bit-identity
 and no instruction increase; its gain is measured by the cycle model), caches, SDRAM latency, DMA2D timing, SD latency
 (reads are instant), interrupts.
 env: LB_PIN=1 prints this run's pins (for a new BASE after an approved change) instead of checking.
+The ':px' pins were taken again (LB_PIN=1) on the same BASE tree when they became the glass (26 Dec 2026); every
+other pin is unchanged.
+2.7 (owner, 27 Dec 2026): two sets of pins were taken again, once, everything else is 2.6's.
+ - audio_sha (2.6: d1fdb79a0c88db16): the bar sweeps CC 74 into pad (0,0)'s Resonance and a CC on a pad's knob now moves
+   the knob over its whole range. With src/ccabs.c's cca_frame held off the same tree gives 2.6's hash, both bars.
+ - the ':px' of pad (0,0)'s Main page (page1, page6 and the Filter edit, stopped and playing): the grey needles, and Res'
+   needle and number show the knob itself, in white (2.6: the knob + the CC, in cyan). With the needles and cca_frame
+   off the six are 2.6's. (The scene gives that CC slot 3, one past stock's 0..2, which no unit writes: stock's page then
+   puts the slot's source, 0x804a, over the Res knob's value, so it reads 3284.2 %; 2.6 drew its clamped sum, 100 %.)
 """
 import collections
 import hashlib
@@ -186,6 +200,8 @@ def tick():
 e.stubs[fwrig.HAL_GETTICK] = tick
 uc.ctl_flush_tb()
 s.settle(5)
+if "gord_frame" in e.sym or "gord_change" in e.sym:
+    s.call(0x08093ECC, fwrig.APP + 0x8C90, 0x196, 0, on="gui")   # 2.8's Clips Order: Bottom to top, the screens BASE has
 x = s.save_project()[2].decode()
 x = re.sub(r'globtempo="\d+"', f'globtempo="{BPM}"', x)
 
@@ -385,7 +401,7 @@ log("loaded settings", CHK)
 
 # ---- the instrumentation that runs in every phase: feature markers, the streamer, the presented passes, note-ons
 MARK = collections.Counter()
-MARKS = ["wt_voice_read", "osc_render", "gran_rs_b2", "str_clip", "str_read_b2", "filter_voice_a", "filter_voice_b", "od_process",
+MARKS = ["wt_voice_read", "osc_render", "gran_grain_b2", "str_clip", "str_read_b2", "filter_voice_a", "filter_voice_b", "od_process",
          "munchi_process", "motion_block", "room", "crusher_run", "flanger_run", "prism_block", "smash_block", "clip_block",
          "lr_tick", "rt_play_b2", "seqsrc_tick", "fx34_mix_b2", "fxs_mix", "merge", "dir_read", "dir_fetch", "fetch_rev"]
 for nm in MARKS:
@@ -393,7 +409,8 @@ for nm in MARKS:
         a_ = e.sym[nm] & ~1
         uc.hook_add(UC_HOOK_CODE, lambda u, a, sz, k: MARK.__setitem__(k, MARK[k] + 1) if s.b.stage.startswith("audio") else None,
                     nm, begin=a_, end=a_)
-for nm, a_ in (("slice_spawn", 0x08065290), ("voice_attach", 0x0805623C), ("gran_voice", 0x08057DB8)):
+# gran_voice: the granular voice's call of the grain renderer (0x08057db8, stock's own until 2.8's gran_grain took the call)
+for nm, a_ in (("slice_spawn", 0x08065290), ("voice_attach", 0x0805623C), ("gran_voice", 0x08058086)):
     uc.hook_add(UC_HOOK_CODE, lambda u, a, sz, k: MARK.__setitem__(k, MARK[k] + 1) if s.b.stage.startswith("audio") else None,
                 nm, begin=a_, end=a_)
 NOTE_ON = 0x0805CEF4
@@ -479,12 +496,19 @@ def ahead():
 
 GUI = e.r32(GUI_PTR) & 0xFFFFFFFF
 PRES = []
+FG_CLUT = 0x52001400
+GLASS, GCHG = [None, None], []      # per LTDC layer: the last presented surface + CLUT; this frame's glass changes
 
 
 def present(u, a, sz, _):
     surf = u.reg_read(UC_ARM_REG_R0)
     buf, w, h = struct.unpack("<IHH", u.mem_read(surf, 8))
-    PRES.append((u.reg_read(UC_ARM_REG_R1) & 1, hashlib.sha1(bytes(u.mem_read(buf, w * h))).hexdigest()[:16]))
+    ly, pic = u.reg_read(UC_ARM_REG_R1) & 1, bytes(u.mem_read(buf, w * h))
+    PRES.append((ly, hashlib.sha1(pic).hexdigest()[:16]))
+    g = hashlib.sha1(pic + bytes(u.mem_read(FG_CLUT, 1024))).hexdigest()[:16]
+    if g != GLASS[ly]:
+        GLASS[ly] = g
+        GCHG.append((ly, g))
 
 
 uc.hook_add(UC_HOOK_CODE, present, begin=0x0808F7E8, end=0x0808F7E8)
@@ -771,8 +795,9 @@ STOCK_WORST_PAGE = 1_130_000
 
 
 def frame_rec():
-    """one step: an audio block, a disk pass, a GUI frame; its costs, its presented passes, its audio"""
+    """one step: an audio block, a disk pass, a GUI frame; its costs, its presented passes and glass, its audio"""
     PRES.clear()
+    GCHG.clear()
     CNT["audio"] = 0
     m0, st0 = MARK["note_on"], STOPS["n"]
     assert s.audio_block(), s.b.crashes[-3:]
@@ -785,7 +810,7 @@ def frame_rec():
     assert s.gui_frame(), s.b.crashes[-3:]
     gp = gui_split() if GPROF and CNT["gui"] > GPROF else None
     return dict(gprof=gp, gui=CNT["gui"], pres=list(PRES), audio=a_i, rms=rms(out), ah=hashlib.sha1(out).hexdigest()[:12],
-                notes=MARK["note_on"] - m0, stops=STOPS["n"] - st0)
+                notes=MARK["note_on"] - m0, stops=STOPS["n"] - st0, glass=(tuple(GLASS), tuple(GCHG)))
 
 
 def run_edit(name, with_edit):
@@ -814,7 +839,7 @@ def tour_run(state):
         out.append(dict(page=nm, sid=sid, switch=sw, switch_split=split, frame_splits=[f["gprof"] for f in fr],
                         frames=[f["gui"] for f in fr], visible_at=vis, max_frame=max(f["gui"] for f in fr),
                         steady=int(np.median([f["gui"] for f in fr[2:]])), audio=[f["audio"] for f in fr],
-                        pres=[f["pres"] for f in fr]))
+                        pres=[f["pres"] for f in fr], glass=[f["glass"] for f in fr]))
         log(f"{state} page -> {nm:12s} switch {sw:>9,} frames {[f['gui'] for f in fr]} visible at frame {vis}")
     return out
 
@@ -835,7 +860,8 @@ def one_edit(state, name):
     r = dict(applied=B["before"] != B["after"], before=B["before"], after=B["after"], edit_gui=B["ecost"],
              gui_A=[f["gui"] for f in A["frames"]], gui_B=[f["gui"] for f in B["frames"]], visible_at=vis,
              splits_B=[f["gprof"] for f in B["frames"]], pres_A=[f["pres"] for f in A["frames"]],
-             pres_B=[f["pres"] for f in B["frames"]], audio_A=[f["audio"] for f in A["frames"]],
+             pres_B=[f["pres"] for f in B["frames"]], glass_B=[f["glass"] for f in B["frames"]],
+             audio_A=[f["audio"] for f in A["frames"]],
              audio_B=[f["audio"] for f in B["frames"]], rms_ratio_min=min(rr), notes_A=sum(f["notes"] for f in A["frames"]),
              notes_B=sum(f["notes"] for f in B["frames"]), stops_B=sum(f["stops"] for f in B["frames"]),
              audio_same=[a["ah"] == b["ah"] for a, b in zip(A["frames"], B["frames"])])
@@ -1059,7 +1085,7 @@ print(f"SUMMARY live_scene NB={NB} DLY={DLY}: audio instr mean {summary['instr_m
 
 # ================================================================================================ the checks
 STOCK_WORST = 1_130_000          # stock's worst page change (GUI instructions): no frame or edit above it, ever
-MUST = ["wt_voice_read", "osc_render", "gran_rs_b2", "str_clip", "str_read_b2", "filter_voice_a", "filter_voice_b",
+MUST = ["wt_voice_read", "osc_render", "gran_grain_b2", "str_clip", "str_read_b2", "filter_voice_a", "filter_voice_b",
         "od_process", "motion_block", "room", "crusher_run", "flanger_run", "prism_block", "smash_block", "clip_block", "lr_tick",
         "rt_play_b2", "seqsrc_tick", "fx34_mix_b2", "fxs_mix", "merge", "dir_read", "fetch_rev", "slice_spawn", "voice_attach",
         "gran_voice", "note_on"]
@@ -1072,90 +1098,103 @@ def pins():
     for st, res in (("S", STOPPED), ("P", PLAYING)):
         for k, t in enumerate((res or {}).get("tour", [])):
             p[f"{st}:page{k}:{t['page']}"] = [t["switch"]] + t["frames"]
-            p[f"{st}:page{k}:{t['page']}:px"] = hashlib.sha1(repr(t["pres"]).encode()).hexdigest()[:16]
+            p[f"{st}:page{k}:{t['page']}:px"] = hashlib.sha1(repr(t["glass"]).encode()).hexdigest()[:16]
         for nm, r in (res or {}).get("edits", {}).items():
             if not r.get("error"):
                 p[f"{st}:edit:{nm}"] = [r["edit_gui"]] + r["gui_B"]
-                p[f"{st}:edit:{nm}:px"] = hashlib.sha1(repr(r["pres_B"]).encode()).hexdigest()[:16]
+                p[f"{st}:edit:{nm}:px"] = hashlib.sha1(repr(r["glass_B"]).encode()).hexdigest()[:16]
     return p
 
 
 BASE = {
-    "audio_sha": "d1fdb79a0c88db16",
+    "audio_sha": "3cba4da454ac1003",
     "screen_sha": "afd6972fc1af19e1",
     "audio": [792558, 1044997, 1166414],
     "gui": [45776, 82210],
     "stream": [0, 0],
     "S:page0:pads": [404, 163135, 13502, 13502, 13502, 13502, 13502, 13671, 13579],
-    "S:page0:pads:px": "270bda405ce56c47",
+    "S:page0:pads:px": "fac32edcb4d747e3",
     "S:page1:filter page": [92, 422837, 22897, 22923, 22855, 22857, 22843, 22829, 22829],
-    "S:page1:filter page:px": "93ad32ebdfe5ea21",
+    "S:page1:filter page:px": "5ffdcef555f6ca63",
     "S:page2:roll PADS": [3623, 288342, 206405, 206633, 206405, 206405, 206405, 206574, 206482],
-    "S:page2:roll PADS:px": "e850188d7aa248c2",
+    "S:page2:roll PADS:px": "6f7a11c9c1bb55df",
     "S:page3:pads": [404, 161427, 13570, 13596, 13528, 13530, 13516, 13502, 13502],
-    "S:page3:pads:px": "7e8bdfcf1c62d63f",
+    "S:page3:pads:px": "615db26088372277",
     "S:page4:roll EUCLID": [5757, 246764, 15408, 15408, 15408, 15408, 15408, 15577, 15485],
-    "S:page4:roll EUCLID:px": "663166fa44f3fed1",
+    "S:page4:roll EUCLID:px": "b895404e9cbeebda",
     "S:page5:slicer POS": [92, 245927, 20687, 20713, 20645, 20647, 20633, 20619, 20619],
-    "S:page5:slicer POS:px": "0afc51f962ffa444",
+    "S:page5:slicer POS:px": "83512bcfdcfb157c",
     "S:page6:WT A main": [92, 419366, 22829, 22829, 22829, 22829, 22829, 22998, 22906],
-    "S:page6:WT A main:px": "c7096b9cd5678503",
+    "S:page6:WT A main:px": "9a2be8c797f82a32",
     "S:page7:WT A page": [92, 270404, 22957, 22983, 22915, 22917, 22903, 22889, 22889],
-    "S:page7:WT A page:px": "9163f6868ba8a2c7",
+    "S:page7:WT A page:px": "4b6e5c4690adc42d",
     "S:page8:delay": [89, 234945, 12139, 12139, 12139, 12139, 12139, 12308, 12216],
-    "S:page8:delay:px": "a591968ac68ab9e7",
+    "S:page8:delay:px": "7306167bd7ebc8f3",
     "S:page9:pads": [404, 161246, 13570, 13596, 13528, 13530, 13516, 13502, 13502],
-    "S:page9:pads:px": "7e8bdfcf1c62d63f",
+    "S:page9:pads:px": "615db26088372277",
     "S:edit:filter": [3271, 396491, 22829, 22829, 22829, 22998, 22906, 22987, 22897],
-    "S:edit:filter:px": "2c60278c3d1e897a",
+    "S:edit:filter:px": "9b3fccbce29359d2",
     "S:edit:ratchet": [606, 206545, 206547, 206533, 206519, 206519, 206519, 206519, 206747],
-    "S:edit:ratchet:px": "ef130c1a2b5a3c1b",
+    "S:edit:ratchet:px": "1ad0c89a5f3c3846",
     "S:edit:euclid": [18396, 186322, 15436, 15422, 15408, 15408, 15408, 15408, 15636],
-    "S:edit:euclid:px": "45046cb63715fe1f",
+    "S:edit:euclid:px": "985f6eb2cb1e1a5a",
     "S:edit:slicedir": [5580, 244728, 20696, 20777, 20687, 20713, 20645, 20647, 20633],
-    "S:edit:slicedir:px": "334bb8c7830c25bd",
+    "S:edit:slicedir:px": "088ecd96b586c949",
     "S:edit:wtpos": [5910, 242090, 22966, 23047, 22957, 22983, 22915, 22917, 22903],
-    "S:edit:wtpos:px": "1ae86066a53497c0",
+    "S:edit:wtpos:px": "2f7861eb60ac16b5",
     "S:edit:wttable": [5037, 195402, 23088, 933102, 979085, 976702, 167644, 929321, 979033],
-    "S:edit:wttable:px": "9773cb9303f20d49",
+    "S:edit:wttable:px": "b6fe2eb391538575",
     "S:edit:fxtype": [37142, 222579, 12139, 12139, 12139, 12308, 12216, 12297, 12207],
-    "S:edit:fxtype:px": "3291c4baf02d6aaf",
+    "S:edit:fxtype:px": "d68928fb85955385",
     "P:page0:pads": [404, 174833, 37687, 37927, 37893, 37943, 37681, 37469, 37989],
-    "P:page0:pads:px": "c115289e71c820ba",
+    "P:page0:pads:px": "25df11eb42dae336",
     "P:page1:filter page": [92, 431400, 22825, 22825, 22825, 22825, 22825, 22825, 22825],
-    "P:page1:filter page:px": "d341ba64af8f9c65",
+    "P:page1:filter page:px": "5799d37a590123e1",
     "P:page2:roll PADS": [3623, 295034, 206482, 206563, 207813, 206499, 206431, 206433, 206419],
-    "P:page2:roll PADS:px": "493e480f6d4f7e95",
+    "P:page2:roll PADS:px": "528adbbde5b1b1a6",
     "P:page3:pads": [404, 175008, 37348, 37372, 37218, 36788, 37053, 37373, 37409],
-    "P:page3:pads:px": "d74cf4839a6dc1ba",
+    "P:page3:pads:px": "d613e1abc0f844e7",
     "P:page4:roll EUCLID": [5757, 249453, 15610, 15691, 15601, 15627, 15559, 174117, 180847],
-    "P:page4:roll EUCLID:px": "1cdcc669f7a9fd9c",
+    "P:page4:roll EUCLID:px": "6958a84b38e10059",
     "P:page5:slicer POS": [92, 245799, 20619, 20619, 20619, 20619, 20619, 20619, 20619],
-    "P:page5:slicer POS:px": "2850e1dc84407392",
+    "P:page5:slicer POS:px": "f3166c9148d1bfee",
     "P:page6:WT A main": [92, 428034, 22902, 22983, 22893, 22919, 22851, 22853, 22839],
-    "P:page6:WT A main:px": "782423784a9a8847",
+    "P:page6:WT A main:px": "8f278c448fc6c9e8",
     "P:page7:WT A page": [92, 278739, 22885, 22885, 22885, 22885, 22885, 22885, 251766],
-    "P:page7:WT A page:px": "5223c55f24f48a3f",
+    "P:page7:WT A page:px": "008d6ddd14b03b3f",
     "P:page8:delay": [89, 235138, 12216, 12297, 12207, 12233, 12165, 12167, 12153],
-    "P:page8:delay:px": "2e65225ea7386d0d",
+    "P:page8:delay:px": "aae01e15098a7578",
     "P:page9:pads": [404, 177312, 39970, 40282, 40340, 40400, 40462, 40518, 40090],
-    "P:page9:pads:px": "bd6146096f5cf7a9",
+    "P:page9:pads:px": "951a4e6f07415504",
     "P:edit:filter": [3271, 405142, 22893, 22919, 22851, 22853, 22839, 23053, 22825],
-    "P:edit:filter:px": "80c3d74ce9a98766",
+    "P:edit:filter:px": "8e7da0d38aaa7381",
     "P:edit:ratchet": [606, 206519, 206519, 206519, 206519, 206519, 206688, 206596, 206677],
-    "P:edit:ratchet:px": "ef130c1a2b5a3c1b",
+    "P:edit:ratchet:px": "460179f579ada3e6",
     "P:edit:euclid": [18396, 188943, 15533, 15533, 15533, 15533, 15702, 15610, 15691],
-    "P:edit:euclid:px": "0cff328393020d37",
+    "P:edit:euclid:px": "c5f824d2b796bf05",
     "P:edit:slicedir": [5580, 244611, 20633, 20847, 20619, 20619, 20619, 20619, 20619],
-    "P:edit:slicedir:px": "7b49e76fddcc4580",
+    "P:edit:slicedir:px": "8ee002cd1f811726",
     "P:edit:wtpos": [5910, 251038, 22899, 23113, 22885, 22885, 22885, 22885, 22885],
-    "P:edit:wtpos:px": "d5a24876311ffe46",
+    "P:edit:wtpos:px": "d68781ee7f123374",
     "P:edit:wttable": [5037, 224089, 23021, 1004378, 979013, 976604, 167614, 929289, 979015],
-    "P:edit:wttable:px": "bad3d37a8c149c90",
+    "P:edit:wttable:px": "01f213bed138ddc1",
     "P:edit:fxtype": [37142, 222761, 12207, 12233, 12165, 12167, 12153, 12367, 12139],
-    "P:edit:fxtype:px": "2d7d2f6242eae59c"
+    "P:edit:fxtype:px": "13593842d0a0a7af"
 }
-ACCEPTED = {}                    # (key, index): (extra instructions, the owner's reason)
+# (key, index): (extra instructions, the owner's reason). Pad (0,0)'s Main page (screen 0x18) opened, twice in the tour,
+# and its Filter turned: 2.7's grey needles (LFO 2 on Filter, LFO 3 on Res) are on the glass in every one of these 48
+# frames; each figure is that frame's cost over BASE as measured on the 2.7 tree (frames 1..8; 0: no more than BASE). With
+# the needles off (src/ccvis.c grey_build, a scratch build) no frame costs more than BASE. The ~149k / ~169k ones are the
+# frames where a needle moves (a partial redraw, as a turned knob's)
+_GREY = "2.7's grey needle on screen 0x18 (owner, 26 and 27 Dec 2026)"
+ACCEPTED = {(key, k + 1): (v, _GREY) for key, vs in {
+    "S:page1:filter page": (854, 1183, 1181, 1198, 1190, 169619, 1198, 1198),
+    "S:page6:WT A main": (901, 1198, 1198, 169688, 169684, 1198, 1224, 169688),
+    "S:edit:filter": (0, 169438, 1198, 1198, 1224, 169424, 1180, 169401),
+    "P:page1:filter page": (39, 506, 506, 148851, 148825, 506, 506, 506),
+    "P:page6:WT A main": (50, 148833, 488, 491, 489, 148847, 148843, 503),
+    "P:edit:filter": (0, 491, 148632, 506, 498, 148646, 506, 148657),
+}.items() for k, v in enumerate(vs) if v}
 fails = 0
 
 
@@ -1192,7 +1231,8 @@ for key, v in P.items():
     for k, (n, m) in enumerate(zip(v, b)):
         if n > m + ACCEPTED.get((key, k), (0, ""))[0]:
             over.append((key, k, n, m, n - m))
-check("no audio block (mean, p99, max), GUI frame, page change or live edit costs more than BASE (+ ACCEPTED: none); "
+check("no audio block (mean, p99, max), GUI frame, page change or live edit costs more than BASE (+ ACCEPTED: the "
+      "grey needles on screen 0x18); "
       "stream underruns / partial reads at most BASE", not over, over[:8])
 px = [k for k in P if k.endswith(":px") and P[k] != BASE.get(k)]
 check("every page change's and every edit's presented frames pixel-identical to BASE", not px, px[:8])

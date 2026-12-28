@@ -9,12 +9,14 @@ Checked, for this build's payload (an even count of flash words), the same paylo
 payloads of one and two flash words (each self-consistent, b2_expect_sum set to its sum):
 - b2_live's every access to bank 2 and to DCIMVAC, in order, is exactly the check as it was: b2_ok reads words 0, 1, 2
   of the header, every payload word once from 0x08100010 up, 32 bits wide, then the sum word; b2_paired reads the sum
-  word and the length; then sixteen passes, each: for every flash word from 0x08100000 up, DCIMVAC = its address, then
-  one 32-bit read of it - nothing else of bank 2; the verdict is 1;
+  word and the length; then sixteen passes, each: the window watchdog fed once (WWDG_CR = 0xFF), then for every flash
+  word from 0x08100000 up, DCIMVAC = its address, then one 32-bit read of it; then (2.7, src/itcm.c, after a clean scan only) the fast code's image at __itcm_lma read twice
+  in order, 32 bits wide - the copy into ITCM, then its read-back - nothing else of bank 2; the verdict is 1;
 - b2_ok costs at most 7 instructions per 4 payload words plus 40 (it was 4 a word), and the whole first b2_live at most
-  that plus 3 instructions per scanned flash word plus 400 (the scan was 4 a word);
-- one corrected ECC error on the first or the last of the scan's reads, or a flag left over from before the scan, gives
-  the verdict it always gave (0, 0, 1).
+  that plus 3 instructions per scanned flash word plus 400 (the scan was 4 a word), plus 11 per 8 bytes of the ITCM image;
+- one UNCORRECTABLE ECC error on the first or the last of the scan's reads gives 0, 0; a CORRECTED one there gives 1, 1
+  (2.7: the chip handed over the right bits; up to 2.6 it gave 0 too); a flag of either kind left over from before the
+  scan gives 1.
 Without bank 2 (erased flash, or another build's id): b2_live says 0 and reads only the header words it always read
 (word 0; words 0 and 1), b2_present says 0, and nothing is scanned.
 Stack (disassembly): b2_ok calls nothing and pushes no more than b2_step, so the deepest point of b2_paired and of
@@ -33,7 +35,8 @@ from emu import Emu
 
 IMG = "out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin"
 B2, B2_END = 0x08100000, 0x081C0000
-SR2, CCR2, DCIMVAC, SNECC, MARK = 0x52002110, 0x52002114, 0xE000EF5C, 1 << 25, 0x388003C8
+SR2, CCR2, DCIMVAC, SNECC, DBECC, MARK = 0x52002110, 0x52002114, 0xE000EF5C, 1 << 25, 1 << 26, 0x388003C8
+WWDG_CR = 0x50003000
 fails = 0
 
 
@@ -48,11 +51,12 @@ e = Emu(IMG, "out/cave.elf")
 uc = e.uc
 uc.mem_map(0x38800000, 0x1000)                           # backup SRAM (the scan's mark) and RCC (its clock)
 uc.mem_map(0x58024000, 0x1000)
+uc.mem_map(0x50003000, 0x1000)                           # the window watchdog
 EXPECT = e.sym["b2_expect_sum"]
 expect0 = e.r32(EXPECT)
 
 md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_MCLASS)
-ninstr, count, events, st = {}, [0], [], {"misread": None, "reads": 0, "inval": None}
+ninstr, count, events, st = {}, [0], [], {"misread": None, "reads": 0, "inval": None, "flag": SNECC}
 
 
 def _blk(u, addr, size, _d):
@@ -68,13 +72,15 @@ def _wr(u, acc, addr, size, value, _d):
         st["inval"] = value & 0xFFFFFFFF
     elif addr == CCR2:
         e.w32(SR2, e.r32(SR2) & ~value & 0xFFFFFFFF)
+    elif 0x50003000 <= addr < 0x50004000:
+        events.append(("wdg", addr, value & 0xFFFFFFFF))
 
 
 def _rd(u, acc, addr, size, value, _d):
     events.append(("r", addr, size))
     if st["inval"] == addr:                              # a scan read: the line was just dropped from the cache
         if st["reads"] == st["misread"]:
-            e.w32(SR2, e.r32(SR2) | SNECC)
+            e.w32(SR2, e.r32(SR2) | st["flag"])
         st["reads"] += 1
         st["inval"] = None
 
@@ -82,15 +88,16 @@ def _rd(u, acc, addr, size, value, _d):
 uc.hook_add(UC_HOOK_BLOCK, _blk)
 uc.hook_add(UC_HOOK_MEM_WRITE, _wr, begin=0x52002000, end=0x52002FFF)
 uc.hook_add(UC_HOOK_MEM_WRITE, _wr, begin=0xE000EF00, end=0xE000EFFF)
+uc.hook_add(UC_HOOK_MEM_WRITE, _wr, begin=0x50003000, end=0x50003FFF)
 uc.hook_add(UC_HOOK_MEM_READ, _rd, begin=B2, end=B2_END - 1)
 
 
-def run(fn, misread=None, stale=False):
-    """one fresh boot's first call of fn: (r0, instructions, events)"""
+def run(fn, misread=None, stale=False, flag=SNECC):
+    """one fresh boot's first call of fn: (r0, instructions, events). flag: the ECC flag a misread raises / stale leaves"""
     e.meter_up()                                         # b2chk clean: not checked yet this boot
     e.w32(MARK, 0)                                       # no mark left by an earlier boot
-    e.w32(SR2, SNECC if stale else 0)
-    st.update(misread=misread, reads=0, inval=None)
+    e.w32(SR2, flag if stale else 0)
+    st.update(flag=flag, misread=misread, reads=0, inval=None)
     events.clear()
     count[0] = 0
     e.call(fn, count=8_000_000)
@@ -116,9 +123,13 @@ def want_ok(n):
            [("r", B2 + 12, 4)]
 
 
+ITCM_LMA, ITCM_BYTES = e.sym["__itcm_lma"], e.sym["__itcm_end"] - e.sym["__itcm_vma"]   # src/itcm.c's image (build.sh)
+
+
 def want_live(n):
-    scan = [x for a in range(B2, B2 + n, 32) for x in (("i", a), ("r", a, 4))]
-    return want_ok(n) + [("r", B2 + 12, 4), ("r", B2 + 8, 4)] + 16 * scan
+    scan = [("wdg", WWDG_CR, 0xFF)] + [x for a in range(B2, B2 + n, 32) for x in (("i", a), ("r", a, 4))]
+    itcm = [("r", a, 4) for a in range(ITCM_LMA, ITCM_LMA + ITCM_BYTES, 4)]   # itcm_load: the copy, then the read-back
+    return want_ok(n) + [("r", B2 + 12, 4), ("r", B2 + 8, 4)] + 16 * scan + 2 * itcm
 
 
 LEN = struct.unpack_from("<I", payload, 8)[0]
@@ -135,17 +146,22 @@ for n in (LEN, LEN - 32, 32, 64):
           0 < c_ok <= 7 * groups + 40, c_ok)
     r, c, ev = run("b2_live")
     w = want_live(n)
-    check(f"...b2_live says 1: the same sum, the sum word and length, then 16 passes of DCIMVAC = a, read a, over every "
-          "flash word in order, and nothing else of bank 2", r == 1 and ev == w,
+    check(f"...b2_live says 1: the same sum, the sum word and length, then 16 passes, the watchdog fed before each, of DCIMVAC = a, read a, over every "
+          f"flash word in order, then the {ITCM_BYTES:,}-byte ITCM image read twice in order, and nothing else of bank 2",
+          r == 1 and ev == w,
           (r, first_diff(ev, w)))
-    check(f"...the whole first b2_live in at most b2_ok's ceiling + 3 per scanned flash word + 400 ({c:,}; scan "
-          f"{c - c_ok:,} for {16 * flash:,} reads; it was 4 a read)", 0 < c <= 7 * groups + 40 + 3 * 16 * flash + 400, c)
+    check(f"...the whole first b2_live in at most b2_ok's ceiling + 3 per scanned flash word + 400 + 11 per 8 bytes of "
+          f"the ITCM image ({c:,}; scan and copy {c - c_ok:,} for {16 * flash:,} reads and {ITCM_BYTES:,} B; it was 4 a read)",
+          0 < c <= 7 * groups + 40 + 3 * 16 * flash + 400 + 11 * ITCM_BYTES // 8, c)
     if n == LEN:
         print(f"    this build: b2_ok {c_ok:,}, first b2_live {c:,} instructions")
     if n in (LEN, LEN - 32):
-        verdicts = (run("b2_live", misread=0)[0], run("b2_live", misread=16 * flash - 1)[0], run("b2_live", stale=True)[0])
-        check("...one corrected ECC error on the first / the last scan read -> 0, 0; a stale flag, cleared first -> 1",
-              verdicts == (0, 0, 1), verdicts)
+        for kind, flag, want in (("UNCORRECTABLE", DBECC, (0, 0, 1)), ("uncorrectable and a corrected", DBECC | SNECC, (0, 0, 1)),
+                                 ("corrected", SNECC, (1, 1, 1))):
+            verdicts = tuple(run("b2_live", flag=flag, **kw)[0] for kw in (dict(misread=0), dict(misread=16 * flash - 1),
+                                                                          dict(stale=True)))
+            check(f"...one {kind} ECC error on the first / the last scan read -> {want[0]}, {want[1]}; a stale flag, cleared "
+                  "first -> 1", verdicts == want, verdicts)
 
 # ---- without bank 2 ----
 uc.mem_write(B2, b"\xff" * (B2_END - B2))

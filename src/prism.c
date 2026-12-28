@@ -197,7 +197,17 @@ void prism_edit(uint8_t *mem, const struct prism_params *p, float bpm, float *l,
 #undef PRISM_PASS
 #undef PRISM_FN
 
+/* Fast code (src/itcm.list): the body runs from ITCM as prism_block_fast. Bank 1 calls prism_block by a BL,
+   so this symbol stays in bank 2's flash (a veneer in the cave would cost bank-1 bytes) and passes the call
+   on with its arguments untouched: one tail call (test_itcm.py). Without bank 2 neither runs. */
+static void prism_block_fast(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n)
+    __attribute__((noipa));
 void prism_block(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n)
+{
+    prism_block_fast(mem, p, bpm, l, r, n);
+}
+
+static void prism_block_fast(uint8_t *mem, const struct prism_params *p, float bpm, float *l, float *r, int n)
 {
     struct prism *s = (struct prism *)mem;
     struct prism_params q;

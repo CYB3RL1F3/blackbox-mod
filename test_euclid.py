@@ -186,6 +186,15 @@ class EU(Unit):
         if "eu_draw" in self.e.sym:
             uc.hook_add(UC_HOOK_CODE, self._draw_hook, begin=self.e.sym["eu_draw"] & ~1, end=self.e.sym["eu_draw"] & ~1)
             uc.hook_add(UC_HOOK_CODE, self._hit_hook, begin=self.e.sym["eu_hit"] & ~1, end=self.e.sym["eu_hit"] & ~1)
+        if b2live:
+            self.order(0)
+
+    def order(self, top):
+        """2.8's Tools > Main "Clips Order" (0x196): the header's icon shows the cell's place in it. This script runs in
+        Bottom to top, 2.5's screens (its digests); Top to bottom has its check below. Nothing on a build without it"""
+        if "gord_change" in self.e.sym:
+            self.tcall(0x08093ECC, APP + 0x8C90, 0x196, top)
+            self.steps(2)
 
     def _dma2d_cr(self, uc, access, addr, size, value, _):
         cr = struct.unpack("<I", uc.mem_read(DMA2D, 4))[0]
@@ -315,6 +324,8 @@ def popmask(img):
     b = bytearray(img[58 * W:240 * W])
     for y in range(58, 240):
         for x in range(320):
+            if "gord_change" in e.sym and 242 <= x <= 318 and 106 <= y <= 145:
+                b[(y - 58) * W + x] = 2          # 2.8's SAVE, checked on its own: the background BASE_POP has there
             if (242 <= x <= 318 and 62 <= y <= 101) or (78 <= x <= 237 and 150 <= y <= 189):
                 b[(y - 58) * W + x] = 0
     return hashlib.sha1(bytes(b)).hexdigest()[:16]
@@ -354,19 +365,30 @@ u.steps(2)
 before = u.raw(0, 0)
 # the header scenes, in the same order on the base build (EU_DIGESTS=1) and here
 u.open_roll(0, 0)
-HD = {"PADS": u.hdr()}
+HD, TOP = {}, {}
+
+
+def header(unit, name):
+    """a scene's header, and (2.8) the same scene's in Clips Order = Top to bottom"""
+    HD[name] = unit.hdr()
+    unit.order(1)
+    TOP[name] = unit.hdr()
+    unit.order(0)
+
+
+header(u, "PADS")
 u.pick(1, shot=True)                                          # the open list, as the base shows it in the same scene
 POP = u.shot
 u.pick(0)
-HD["PADS-KEYS-PADS"] = u.hdr()
+header(u, "PADS-KEYS-PADS")
 for name, (r, c, mode) in (("KEYS", (1, 0, KEYS)), ("MIDI", (1, 1, MIDI)), ("MOD", (1, 2, MOD))):
     u.switch(r, c, mode)
     u.open_roll(r, c)
-    HD[name] = u.hdr()
+    header(u, name)
 u.setflag(2, 3, 1)                                            # EUCLID here; nothing on the base (no such setting)
 u.open_roll(2, 3)
 u.open_roll(1, 3)
-HD["PADS after"] = u.hdr()
+header(u, "PADS after")
 # leaving EUCLID for MOD / KEYS / MIDI: by the list on the same cell, and by a page change straight into another cell's
 # roll; the header band and EDIT's labels (2.5: the same scenes from PADS, which has no EUCLID entry). On a unit of its
 # own, so the scenes above and below keep their state.
@@ -379,7 +401,7 @@ for tgt in ("MOD", "KEYS", "MIDI"):
     if "EUCLID" in w.pick_name("PADS"):
         w.pick_name("EUCLID")
     w.pick_name(tgt)
-    HD[f"EUCLID->{tgt}"] = w.hdr()
+    header(w, f"EUCLID->{tgt}")
     HD[f"EUCLID->{tgt} EDIT"] = lab_h(w.edit_labels())
     w.pick_name("PADS")
 for tgt, (r, c) in (("MOD", (1, 2)), ("KEYS", (1, 0)), ("MIDI", (1, 1))):
@@ -388,7 +410,7 @@ for tgt, (r, c) in (("MOD", (1, 2)), ("KEYS", (1, 0)), ("MIDI", (1, 1))):
     if eu_here:
         w.pick_name("EUCLID")
     w.open_roll(r, c)
-    HD[f"EUCLID|{tgt}"] = w.hdr()
+    header(w, f"EUCLID|{tgt}")
     HD[f"EUCLID|{tgt} EDIT"] = lab_h(w.edit_labels())
     if eu_here:
         w.open_roll(2, 2)
@@ -399,6 +421,11 @@ if DIGESTS:
     sys.exit(0)
 for k, v in HD.items():
     check(f"{k}: the Piano Roll header's pixels == 2.5's ({BASE_HDR[k]})", v == BASE_HDR[k], v)
+# 2.8, Clips Order = Top to bottom: the header's icon shows the place the cell has on the grid then, nothing else moves.
+# The MOD cells (1, 2) and (2, 2) are each other's mirror: their two headers (2.5's digests above) change places, no more
+check("Clips Order = Top to bottom, the same scenes: the MOD cells (1, 2) and (2, 2) show each other's 2.5 header (the "
+      "icon turned, every other pixel the same); each other scene's icon moves too",
+      TOP["MOD"] == BASE_HDR["EUCLID->MOD"] and TOP["EUCLID->MOD"] == BASE_HDR["MOD"] and all(TOP[k] != HD[k] for k in TOP), TOP)
 u.switch(0, 0, PADS)
 u.clear(0, 0)
 for p, steps in ((0, (0, 4, 8, 12)), (3, (2, 6))):
@@ -430,6 +457,13 @@ check("the open list's pixels == 2.5's 4-entry list except the MIDI button and t
       popmask(pop_img) == BASE_POP, popmask(pop_img))
 check("the MIDI button is drawn (its box is not background only)",
       len({pop_img[y * W + x] for y in range(62, 102) for x in range(242, 319)}) > 1)
+if "gord_change" in e.sym:                                    # 2.8
+    p_ = u.pv + 0xE2D0 + 0x34 + 5 * 0xA0
+    row = lambda y0, y1: {pop_img[y * W + x] for y in range(y0, y1) for x in range(242, 319)}
+    check("SAVE under MIDI (2.8): the same size, one row lower, drawn in MIDI's colours, and not one of the list's modes",
+          e.cstr(p_ + 0x65) == "SAVE" and struct.unpack("<iiii", u.uc.mem_read(p_ + 4, 16)) == (242, 94, 77, 40)
+          and len(row(106, 146)) > 1 and row(106, 146) <= row(62, 102) | {2} and len(items) == 5,
+          (e.cstr(p_ + 0x65), struct.unpack("<iiii", u.uc.mem_read(p_ + 4, 16)), row(106, 146), row(62, 102)))
 check("the registry keeps 4 names (the Seq tab and the header read it by value): PADS, KEYS, MIDI, MOD",
       e.r32(regm + 12) == 4 and [e.cstr(e.r32((e.r32(regm + 8) & 0xFFFFFFFF) + 4 * i) & 0xFFFFFFFF) for i in range(4)]
       == ["PADS", "KEYS", "MIDI", "MOD"])

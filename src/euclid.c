@@ -45,6 +45,7 @@
 #include "j3.h"
 #include "name.h"
 #include "ratchet.h"
+#include "saveload.h"
 #include "stepmod.h"
 
 #define FN(addr) ((addr) | 1u)
@@ -681,10 +682,11 @@ static const char fold_scale[] = "Fold Scale";
 static const char circles_on[] = "Circle On";
 static const char circles_off[] = "Circle Off";
 /* the header's list, display order: the column's four names (stock's fill lays them out), then MIDI, the fifth button
-   (display index -> mode: PADS 0, KEYS 1, EUCLID 0 + flag, MOD 3, MIDI 2) */
+   (display index -> mode: PADS 0, KEYS 1, EUCLID 0 + flag, MOD 3, MIDI 2), and SAVE under it */
 static const char *const list_names[4] = {(const char *)0x080ce5f0u, (const char *)0x080ce5f8u, eu_name, "MOD"};
 #define MIDI_NAME  ((const char *)0x080cafc0u)
 static const uint8_t pick_mode[5] = {0, 1, 0, 3, 2};
+#define PICK_SAVE  5              /* ... and SAVE, the sixth (2.8) */
 #define LIST_GAP   4              /* stock's gap between the list's buttons (row pitch 44, height 40) */
 #define LIST_RIGHT 319            /* the fifth button ends at x 318, inside the screen */
 
@@ -693,22 +695,25 @@ typedef void (*wint_fn)(uint8_t *w, int v);
 typedef void (*wint2_fn)(uint8_t *w, int a, int b);
 typedef void (*child_fn)(uint8_t *parent, uint8_t *w);
 
-/* the popup's fifth button, as stock's fill (FUN_080bd398) makes each of its buttons: rect, text, index, then the same
-   calls in the same order; on the first row, right of the column with stock's gap, as tall as the column's buttons */
-static void list_fifth(uint8_t *pop)
+/* the popup's two buttons past the column, MIDI and under it SAVE, as stock's fill (FUN_080bd398) makes each of its
+   buttons: rect, text, index, then the same calls in the same order; right of the column with stock's gap, on its first
+   two rows and as tall as its buttons (the next fill takes out all thirty, whatever the count) */
+static void list_more(uint8_t *pop)
 {
-    uint8_t *b0 = pop + 0x34, *b = pop + 0x34 + 4u * 0xa0u;
-    const int32_t *r0 = (const int32_t *)(b0 + W_BOX);
-    const uint32_t *vt = *(const uint32_t *const *)b;
-    int32_t x = r0[0] + r0[2] + LIST_GAP, r[4] = {x, r0[1], LIST_RIGHT - x, r0[3]};
-    ((rect_fn)vt[0x20 / 4])(b, r);
-    fw_label(b, MIDI_NAME);
-    ((wint_fn)vt[0x24 / 4])(b, 4);
-    ((wint_fn)vt[0x38 / 4])(b, 1);
-    ((wint_fn)FN(0x080a3ea6))(b, 5);
-    ((wint2_fn)FN(0x080a3f0c))(b, 1, 0);
-    ((child_fn)FN(0x080aec44))(pop, b);
-    *(uint32_t *)(pop + 0x12f4u) = 5;
+    for (unsigned k = 0; k < 2; k++) {
+        uint8_t *b0 = pop + 0x34 + k * 0xa0u, *b = pop + 0x34 + (4u + k) * 0xa0u;
+        const int32_t *r0 = (const int32_t *)(b0 + W_BOX);
+        const uint32_t *vt = *(const uint32_t *const *)b;
+        int32_t x = r0[0] + r0[2] + LIST_GAP, r[4] = {x, r0[1], LIST_RIGHT - x, r0[3]};
+        ((rect_fn)vt[0x20 / 4])(b, r);
+        fw_label(b, k ? "SAVE" : MIDI_NAME);
+        ((wint_fn)vt[0x24 / 4])(b, 4 + (int)k);
+        ((wint_fn)vt[0x38 / 4])(b, 1);
+        ((wint_fn)FN(0x080a3ea6))(b, 5);
+        ((wint2_fn)FN(0x080a3f0c))(b, 1, 0);
+        ((child_fn)FN(0x080aec44))(pop, b);
+    }
+    *(uint32_t *)(pop + 0x12f4u) = 5;                   /* the modes: SAVE is none, so never the one highlighted */
 }
 
 static struct euclid *eu(void)
@@ -1285,7 +1290,7 @@ int eu_notify(uint8_t *view, const uint16_t *msg)
     uint8_t *l0 = layer0(id);
     if (msg[0] == 2 && (a & 0xffffu) == ID_MODE_BTN && l0) {
         /* the list: stock fills the popup from the registry (FUN_0808e278 / FUN_0808e2a4), which holds the column's
-           four names for this one call; then the fifth button (MIDI) */
+           four names for this one call; then the two buttons beside it (MIDI, SAVE) */
         uint8_t *e = reg + P_MODE * 0x1cu;
         uint32_t names = *(const uint32_t *)(e + REG_NAMES), count = *(const uint32_t *)(e + REG_COUNT);
         *(const char *const **)(e + REG_NAMES) = list_names;
@@ -1294,12 +1299,17 @@ int eu_notify(uint8_t *view, const uint16_t *msg)
         *(uint32_t *)(e + REG_NAMES) = names;
         *(uint32_t *)(e + REG_COUNT) = count;
         if (*(const uint32_t *)(view + V_POPUP + 0x12f4u) == 4)
-            list_fifth(view + V_POPUP);
+            list_more(view + V_POPUP);
         unsigned mode = (unsigned)store_last(l0, P_MODE);
         fw_popup_value(view + V_POPUP, flag_of(l0) ? 2 : mode == 2 ? 4 : (int)mode, 0, 0);
         return r;
     }
     if ((msg[0] == 0x3c || msg[0] == 0x3d) && b == P_MODE && l0) {
+        if (a == PICK_SAVE) {                        /* not a mode: the sequence as a .seq file (the popup hides itself) */
+            fw_btn_on(view + V_MODE_BTN, 0);
+            slu_save(view, SL_K_SEQ, id);
+            return 0;
+        }
         /* a pick: display index -> (mode, flag) */
         unsigned want = a < 5 ? pick_mode[a] : a, flag = a == 2, was = (unsigned)store_last(l0, P_MODE);
         if (!was && !want && (flag || flag_of(l0))) {

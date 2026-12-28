@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #define J3_RENAME 0x0000u                /* rename.c: struct rn_state (8 bytes) */
+#define J3_SL 0x0008u                    /* saveload.h: its state's address, in J3_RENAME's unused tail too (2.8) */
 #define J3_TOUCH 0x0010u                 /* touchload.c: struct tl (16 bytes), in J3_RENAME's unused tail too */
 #define J3_CCVIS 0x0020u                 /* ccvis.c: struct ccv, in J3_RENAME's unused tail (rename.c checks the two */
 #define J3_CCVIS_BYTES 0x20u             /* never meet) */
@@ -25,7 +26,10 @@
 #define J3_FXS_BYTES 0x2e0u
 #define J3_FXS_LFO34 0x10u                  /* struct fxs: lfo34 / seq34, which fx34.c reads (2.5) */
 #define J3_FXS_SEQ34 0x5cu
+#define J3_FXS_LFO 0x0u                     /* ... and lfo / seq (2.7) */
+#define J3_FXS_SEQ 0x58u
 #define J3_FX34 (J3_FXS + J3_FXS_BYTES)       /* fx34.c: FX3 / FX4's state and the flanger's line (2.5: their buses in DTCM, fx34.h; 4 KB spare here) */
+#define J3_FX34_G (J3_FX34 + 8u)              /* its sends' gains, float [2][16] (FX3 / FX4, pad), which liverec_eng.c reads (2.7) */
 #define J3_FX34_BYTES 0x3200u
 #define J3_EUCLID_BYTES 0x400u                 /* euclid.c: struct euclid, in the last 1 KB of FX34's spare (2.5) */
 #define J3_EUCLID (J3_FX34 + J3_FX34_BYTES - J3_EUCLID_BYTES)
@@ -39,6 +43,10 @@
 #define J3_WTLIVE (J3_LREC - J3_WTLIVE_BYTES)   /* in FX34's spare below LIVE REC's (2.6) */
 #define J3_FXEDIT_BYTES 0x40u                  /* fxedit.h: struct fxedit, the FX edit steps' state (2.6), */
 #define J3_FXEDIT (J3_WTLIVE - J3_FXEDIT_BYTES) /* in FX34's spare below the Wavetable rows' */
+#define J3_SEQX_BYTES 0x240u                   /* seqsrc.c: the FX sends' SEQ states 8..31 (2.7: 24 x 24 bytes), */
+#define J3_SEQX (J3_FXEDIT - J3_SEQX_BYTES)     /* in FX34's spare below the FX edit steps' state */
+#define J3_WTMEMO_BYTES 0xa0u                  /* wt_dsp.c: struct wt_lvm, the Wavetable notes' levels kept (2.7), */
+#define J3_WTMEMO (J3_SEQX - J3_WTMEMO_BYTES)   /* in FX34's spare below the sends' extra SEQ states */
 #define J3_STEPMOD (J3_FX34 + J3_FX34_BYTES) /* stepmod.h: MOD sequences (struct stepmod: the mask, each one's clock, */
 #define J3_STEPMOD_BYTES 0x200u               /* the MOD editor's state and its two vtables) */
 #define J3_SEQSRC (J3_STEPMOD + J3_STEPMOD_BYTES) /* seqsrc.c: the SEQ modulation source's states (struct seqsrc) */

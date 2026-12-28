@@ -363,8 +363,9 @@ def cost(scr, n, t, glyphs=False):
 (c_ours, g_ours), (c_stock, g_stock) = cost(lc, "TL", "Start 12345678", True), cost(st_lc, "TL", "Start 12345678", True)
 check(f"one corner's draw, 14 characters: five passes - {g_ours} glyph draws against stock's {g_stock} (at size 0x10 the "
       f"four diagonal copies cover what eight did; the pixel checks above hold it) - in {c_ours} instructions against "
-      f"stock's {c_stock} (x{c_ours / c_stock:.1f}: the glyphs through pixels.c, test_pixels.py; x5 before it)",
-      g_stock > 0 and g_ours == 5 * g_stock and c_stock < c_ours < 6 * c_stock, (g_ours, g_stock, c_ours, c_stock))
+      f"stock's {c_stock} (x{c_ours / c_stock:.1f}: the glyphs through pixels.c, test_pixels.py; x5 before it; 2.8's "
+      "doubled glyphs, test_bigglyph.py, are faster than stock's), never more than 2.7's 33,423",
+      g_stock > 0 and g_ours == 5 * g_stock and 100 * g_ours < c_ours <= 33423, (g_ours, g_stock, c_ours, c_stock))
 for scr in (lc, st_lc):                      # any other text size: all eight copies (the corners cover them only for 2 x 2)
     scr.m.uc.mem_write(scr.at["TL"] + LINE + 0x54, b"\x08")
 c9, c9_stock = cost(lc, "TL", "Start 12345678"), cost(st_lc, "TL", "Start 12345678")

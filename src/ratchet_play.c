@@ -125,7 +125,8 @@ __asm__(
     "    push    {r0, r1, r4, lr}\n"   /* the sequence, &now (the same 16 B of stack as before) */
     "    mov     r2, r7\n"             /* the clock */
     "    ldr     r3, [r1, #0x20]\n"    /* e (RT_E_OFS; at rt_play_b2 + 4: test_ratchet.py reads it there) */
-    "    bl      rt_fast\n"            /* 0 = the player as before, 1 = MOD, 2 = ratchets here */
+    "    cbz     r6, 3f\n"             /* length 0: a step boundary's call */
+    "2:  bl      rt_fast\n"            /* 0 = the player as before, 1 = MOD, 2 = ratchets here */
     "    cmp     r0, #2\n"
     "    bne     1f\n"
     "    ldrd    r0, r1, [sp]\n"
@@ -136,6 +137,17 @@ __asm__(
     "    bl      rt_play\n"
     "1:  add     sp, #8\n"
     "    pop     {r4, pc}\n"
+    "3:  ldr     r2, [r0, #0x20]\n"    /* ... of step 0, the loop's start: a .seq may wait for it (seqfile.c) */
+    "    cmp     r2, #0\n"
+    "    mov     r2, r7\n"
+    "    bne     2b\n"
+    "    mov     r1, r7\n"             /* sf_wrap(the sequence, the clock, a, e) */
+    "    mov     r2, r5\n"
+    "    bl      sf_wrap\n"
+    "    ldrd    r0, r1, [sp]\n"
+    "    mov     r2, r7\n"
+    "    ldr     r3, [r1, #0x20]\n"
+    "    b       2b\n"
     "    .size rt_play_b2, . - rt_play_b2\n");
 
 int rt_fast(uint8_t *seq, const int64_t *now);
@@ -195,7 +207,7 @@ static int sounded(unsigned cond, uint32_t e, uint32_t c0)
 }
 
 /* a mask of entry indices after entry i is dropped (the ones above move down one) */
-static unsigned slot(const uint8_t *seq)
+static inline __attribute__((always_inline)) unsigned slot(const uint8_t *seq)
 {
     uint32_t id = *(const uint32_t *)(seq + SEQ_ID);
     return (id & ~0x303u) == 0x10000u ? (id >> 6 | id) & 15u : RT_SLOTS - 1;
@@ -205,6 +217,15 @@ static void drop(struct rt *r, unsigned i)
 {
     r->live &= ~(1u << i);
     r->of[r->hit[i].sl] &= ~(1u << i);
+}
+
+/* a .seq takes the sequence's place (seqfile.c, audio task): its pending hits go */
+void rt_drop(uint8_t *seq)
+{
+    uint8_t *j = j3_block_b2();
+    struct rt *r = (struct rt *)(j + J3_RTPLAY);
+    for (uint32_t m = j ? r->of[slot(seq)] : 0; m; m &= m - 1)
+        drop(r, (unsigned)__builtin_ctz(m));
 }
 
 /* the table full: drop the entries whose sequence did not play up to t0 (this block's start); -> the free entries */

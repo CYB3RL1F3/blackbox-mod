@@ -14,7 +14,8 @@ The owner's rules and facts (`.claude/agents.md` in the repo root) are loaded th
 - **Don't trust claims.** Re-measure everything that matters: digests, costs, sizes.
 - **Copy the tree under test** into your own scratchpad folder, `prove/<area>/tree` (`rsync -a --exclude .git --exclude out --exclude .venv`, then `ln -sfn <repo>/.venv <copy>/.venv`). Never edit the original, and never touch the repo.
 - **Compare against the base** (the current release) built from its own copy, with the same scenario on both sides.
-- **Plant mutations in your copy** of the new code: rounding, off-by-one, swapped channels, a stale cache that is never reset, a missing fallback. Check that the suites catch each one. A surviving mutant that hides a change in sound, pixels or timing is a test gap.
+- **Be efficient.** About 45 minutes. All the code is in before you start, and nobody tested it for you: first run your feature's test files and the existing tests it concerns, then try to break what they don't cover. Don't run the whole suite: it runs at the same time as the checks, without the test files listed for you. On a re-check, look only at the fixed issues and what the fix touches.
+- **Plant a few mutations in your copy** of the new code: rounding, off-by-one, swapped channels, a stale cache that is never reset, a missing fallback. Check that the suites catch each one. A surviving mutant that hides a change in sound, pixels or timing is a test gap.
 - **Hardware-only risks** (MPU and cache attributes, DMA2D register state, FPSCR flush-to-zero, stack depth, task timing) are proved by disassembly or reported as major. The unit runs with FZ+DN, and the emulator only does if the rig sets FPSCR.
 - Run at most 4 parallel jobs.
 

@@ -29,5 +29,13 @@ struct lfo_state {
 _Static_assert(sizeof(struct lfo_state) <= 0x1000, "master.c gives the LFOs 0x1000 bytes");
 #define LFO_MAGIC 0x4c464f73u    /* "LFOs" (3.5.m: slots added; was "LFO2") */
 #define LFO_OFFSET 0x56800u      /* behind Prism's */
+/* the rest of the 0x1000 bytes (2.7): fxsend.c's MOD sequences to look at in + 0x5c0 .. 0x600 (WAT_OFFSET), seqsrc.c's
+   pad envelopes at + 0x600 (0x318 bytes), fxsend.c's list of places at + LFO_WL (WL_OFFSET) and what it keeps at + 0xc00
+   (WC_OFFSET), ccvis.c's grey needle cache in the last 0x180 */
+#define LFO_WL 0x918u
+#define LFO_GREY_OFFSET (LFO_OFFSET + 0xe80u)
+#define LFO_GREY_BYTES 0x180u
+_Static_assert(LFO_GREY_OFFSET - LFO_OFFSET + LFO_GREY_BYTES <= 0x1000u && sizeof(struct lfo_state) <= 0x600u,
+               "ccvis.c's grey cache stays in the LFOs' 0x1000 bytes, behind lfo.c's state");
 
 #endif
