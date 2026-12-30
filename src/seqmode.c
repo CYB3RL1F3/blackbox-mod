@@ -28,7 +28,7 @@
 #include <stdint.h>
 #include "stepmod.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 struct list {
     uint16_t *handles;

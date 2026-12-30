@@ -300,6 +300,13 @@ class Unit:
         g.update(pad=self.r32(q + 0xCAC), quant=self.r64(q + 0xCB0), pat=(self.r32(q + 0xC20) - q - 0x320) / 0x48, next=self.r32(q + 0xC24))
         return out, g
 
+    def section(self):
+        """how long the song's first section is in the engine: (step length, steps), the longest pattern it calls"""
+        o = self.r32(self.eng + 0xFC08)
+        while self.r32(o + 0x18) != 0x20303:
+            o = self.r32(o + 0x10)
+        return self.r32(o + 0x320), self.r32(o + 0x324)
+
     # ---- the feature
     def text(self, at, t):
         self.uc.mem_write(SCR + at, t.encode("latin1") + b"\0")
@@ -318,7 +325,7 @@ class Unit:
         return self.gui("sl_load", 1, 0x100 | rc[0] << 4 | rc[1], self.text(0x900, "0:\\Sequences\\" + name))
 
     def seq_save(self, rc, stem="s"):
-        r = self.gui("sl_save", 1, 0x100 | rc[0] << 4 | rc[1], self.text(0x900, "0:\\Sequences"), self.text(0xA00, stem))
+        r = self.gui("sl_save", 1, 0x100 | rc[0] << 4 | rc[1], self.text(0x900, "0:\\Sequences"), self.text(0xA00, stem), 1)   # SL_KEEP
         if r != WAIT:
             return r, None
         r = self.finish()
@@ -382,9 +389,10 @@ class Unit:
         self.gui(0x080AB5B8, self.guiobj + 0x280, 0x74000100)
         return bytes(uc.mem_read(0x74001000, 320 * 240))
 
-    def grid_button(self, rc, at):
-        """one of the Sequence Grid's four buttons, pressed and let go by stock's own touch handlers with sequence rc
-        chosen. at: 0xD4 UNDO, 0x174 CLR (seqclip_b2.c)"""
+    def grid_button(self, rc, text):
+        """one of the Sequence Grid's buttons (UNDO, CLR ...), found by its text, pressed and let go by stock's own touch handlers
+        with sequence rc chosen. The lower-right knob goes to the first page that has it and back: CLR is on the clipboard's page
+        (2.11), without bank 2 on stock's first (seqclip_b2.c)"""
         self.guiobj = self.r32(0x24002E6C)
         if self.r8(APP + 0x8CA4) != 0x2C:
             self.show(0x2C)
@@ -394,8 +402,23 @@ class Unit:
         view = self.guiobj + GRID_VIEW
         assert self.r32(view) == 0x080F0E90 and self.e.r16(view + 0x1A90) & 0xFF == rc[0] << 4 | rc[1], hex(self.e.r16(view + 0x1A90))
         self.uc.mem_write(SCR + 0x6E0, bytes(0x40))
+
+        def turn(to):
+            """the knob to position `to`, from the one it is at (its stepper: 400 a position)"""
+            d = to * 400 + 200 - self.r32(view + 0x1AE0)
+            self.uc.mem_write(SCR + 0x6C0, struct.pack("<HHIHHiii", 0x32, 0, 0x080CFBA4, 0, 0, 3, d, 0))
+            self.gui(self.r32(self.r32(view) + 0x34), view, SCR + 0x6C0)
+        for page in (0, 2):
+            if self.r32(view + 0x1AEC) != page:
+                turn(page)
+            assert self.r32(view + 0x1AEC) == page, (text, page, self.r32(view + 0x1AEC))
+            at = [o for o in (0x214, 0xD4, 0x174, 0x34) if self.e.cstr(view + 0x3D5C + o + 0x65) == text]
+            if at:
+                break
         for fn in (0x080A3834, 0x080A3898):
-            self.gui(fn, view + 0x3D5C + at, SCR + 0x6E0, 0)
+            self.gui(fn, view + 0x3D5C + at[0], SCR + 0x6E0, 0)
+        if page:
+            turn(0)
 
     def state(self):
         """struct sf's first byte (0 = nothing under way)"""

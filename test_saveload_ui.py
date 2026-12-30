@@ -38,13 +38,15 @@ APP, SCRATCH = fwrig.APP, fwrig.SCRATCH
 W, H = 320, 240
 DMA2D = 0x52001000
 GUI_PTR, BROWSER, KB, GRID, WAVE, PADEDIT, REC = 0x24002E6C, 0x13CB8, 0x19DE8, 0x39F90, 0xF4D0, 0x732D8, 0x3010
-GRID_LOAD = GRID + 0x3D5C + 0x214
+GRID_LOAD = GRID + 0x3D5C + 0xD4                          # under SAVE, over UNDO (2.11)
 LIST = 0x2401F7F4
 F_OPENDIR, F_FINDFIRST, F_FINDNEXT, F_CLOSEDIR = 0x080870F6, 0x0808722E, 0x080871F0, 0x0808718C
 TOUCH_READ, LCD_PUT = 0x08042548, 0x0808F7E8
 PREVIEW, LOAD_WAV, RENAME, DELETE, SLOTS = 0x080A1560, 0x080A0AC8, 0x080A13C0, 0x08097AB8, 0x08097BD8
-OK, WAIT, BUSY, ROOM, CARD, FULL, BAD, NOWAV, ZONES = range(9)               # saveload.h
-CLIP, SEQ, SAVE, LOAD = 0, 1, 0, 1
+OK, WAIT, BUSY, ROOM, CARD, FULL, BAD, NOWAV, ZONES, EXISTS, SOME = range(11)  # saveload.h
+CLIP, SEQ, CLIPS, SEQS = range(4)
+SAVE, LOAD = 0, 1
+ASK, KEEP, REPLACE = range(3)
 P_MODE, P_OSC, P_WT, P_SEQMODE, P_EUCLID = 0x8B, 0x13D, 0x18B, 0xB7, 0x18F
 WAV = fwrig.wav16(4800)
 CARDTREE = {
@@ -100,7 +102,8 @@ class Unit:
     # ---- the engine side, answered here
     def _save(self):
         e = self.e
-        self.calls.append(("save", e.arg(0), e.arg(1), self.cstr(e.arg(2)), self.cstr(e.arg(3))))
+        self.calls.append(("save", e.arg(0), e.arg(1), self.cstr(e.arg(2)), self.cstr(e.arg(3)),
+                           self.r32(self.uc.reg_read(UC_ARM_REG_SP))))      # (how: the fifth, on the stack)
         self.busy = self.ret == WAIT
         e.ret(self.ret)
 
@@ -327,6 +330,15 @@ class Unit:
             return None
         n, first = self.r8(box - 15), box + 0x34 + 2
         return [self.cstr(first + 53 * i, 53) for i in range(n)]
+
+    def buttons(self):
+        """a question's buttons: text -> widget ({}: none is up)"""
+        ui = (self.state() or -0x400) + 0x300
+        box = next((k for k in self.kids(self.view()) if ui <= k < ui + 0x400), 0)
+        return {self.label(k): k for k in self.kids(box)} if box else {}
+
+    def answer(self, text, n=6):
+        self.on(self.buttons()[text], n)
 
     def drawn(self):
         """the message is on the glass: its box whole in the popups' layer (but for its edge's corners), its letters in it"""
@@ -563,8 +575,8 @@ def main():
     u.on(pop + 0x34 + 9 * 0xA0)
     u.tap(285, 201, 3)                                       # Enter
     check("SAVE: the keyboard on the WAV's name, less its ending, blanks for its other dots; Cancel: nothing; Enter: one "
-          "sl_save into the folder last used, back on the screen", shown == (0x10, "My old kit") and cancelled == (6, 0)
-          and u.calls[n:] == [("save", CLIP, 0, "\\Clips", "My old kit")] and u.screen() == 6, (shown, cancelled, u.calls[n:]))
+          "sl_save that asks if the name is taken, into the folder last used, back on the screen", shown == (0x10, "My old kit") and cancelled == (6, 0)
+          and u.calls[n:] == [("save", CLIP, 0, "\\Clips", "My old kit", ASK)] and u.screen() == 6, (shown, cancelled, u.calls[n:]))
     u.tap(60, 201, 3)
     u.on(pop + 0x34 + 9 * 0xA0, 3)
     busy = (u.screen(), u.lines())
@@ -675,18 +687,18 @@ def main():
         u.tap(300, 5, 2)
     ok = all(g[0] == ["PADS", "KEYS", "EUCLID", "MOD", "MIDI", "SAVE"] and g[1] == (g[2][0], g[2][1] - 44, g[2][2], g[2][3])
              and g[3] == (0x10, f"Seq {5 + i}", 0, 1, 5) and g[4] == [("save", SEQ, 0x110 + (i if i < 4 else 16), "\\Sequences",
-                                                                   f"Seq {5 + i}")] and g[5] == 0x12
+                                                                   f"Seq {5 + i}", ASK)] and g[5] == 0x12
              for i, g in enumerate(got))
     check("the roll's mode list: SAVE under MIDI; PADS, KEYS, EUCLID, MOD and MIDI sequences are saved from it, into "
           "\\Sequences, and the roll is back", ok, got)
 
     # ---- the Sequence Grid
     u.goto(0x2C)
-    first = u.label(u.gui + GRID_LOAD)
+    first = [u.label(u.gui + GRID + 0x3D5C + o) for o in (0x214, 0xD4, 0x174, 0x34)]
     u.on(u.gui + GRID + 0x34 + 2 * 0x680 + 1 * 0x1A0)         # a cell chosen
     u.on(u.gui + GRID_LOAD, 10)
     check("the grid's LOAD, from its very first showing: the browser on .seq files, with the .clip files' folder left alone",
-          first == "LOAD" and u.screen() == 8 and u.folder() == "\\Sequences"
+          first == ["SAVE", "LOAD", "UNDO", "OFF"] and u.screen() == 8 and u.folder() == "\\Sequences"
           and u.names() == ["\\Euclid", "Bassline.seq", "Hats 5-8.seq", "Seq 3.seq"], (first, u.screen(), u.folder(), u.names()))
     u.pick("Hats 5-8.seq")
     u.head(4, 3)

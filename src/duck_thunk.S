@@ -28,9 +28,10 @@
     orrs    r0, r2
     strh    r0, [r3, #14]           @ every pad: its bit for the LFO retriggers (lfo.c)
     pop     {r0-r3}
-    ldr     r12, =\original + 1
-    bx      r12
+    b.w     \name\()_fw
     .ltorg
+    .type   \name\()_fw, %function
+    .set    \name\()_fw, \original + 1       @ (Thumb)
     .endm
 
     voice_start duck_voice_start_a, 0x08058548

@@ -442,9 +442,11 @@ def main():
     # (zoom 16 centre 28000) reads none of them. Zoom 240 centre 66400 and zoom 120 centre 47840: slice 2 narrow and
     # partly off the left edge (mirror centre near column 16 / 22), its sources in the off-screen first tile, which is
     # read only as a mirror source and in fewer than 40 columns: each source run's columns (not only its top one) leave
-    # the cache. Lines read: at least least, at most most (None: no ceiling).
+    # the cache. Lines read: at least least, at most most (None: no ceiling). Zoom 120: 1,125 lines with the tiles on an
+    # address 16 past a multiple of 32 (2.9), 975 on a multiple of 32 (2.10: the heap starts lower), for the same pixels;
+    # 825 and 675 without the first tile's.
     for zoom, centre, least, most in (VIEWS[1] + (1001, None), (16.0, 30000, 1001, None), (16.0, 28000, 0, 0),
-                                      (240.0, 66400, 601, None), (120.0, 47840, 1001, None)):
+                                      (240.0, 66400, 601, None), (120.0, 47840, 901, None)):
         set_view(B, zoom, centre)
         frames(B, 12)
         nl, bad = cache_check(B)

@@ -51,6 +51,8 @@
 #include "stepmod.h"
 #include "liverec.h"
 
+void pdfx_lfo_use(const uint8_t *j3);   /* padfx.c */
+
 #define FN(addr) ((addr) | 1u)
 struct msg {
     uint16_t id, _r0;
@@ -136,7 +138,8 @@ struct fxs {
     uint32_t cc;                   /* bit pad x 2 + send: a CC slot on it */
     uint8_t scan, pend;            /* the next pad to read; frames left for a MOD page request */
     uint16_t pend_pad, pend_dest;
-    uint16_t lr_gate;              /* liverec_eng.c's (2.6): its tick runs while not 0 (one load from the J3 block) */
+    uint16_t lr_gate;              /* liverec_eng.c's (2.6): its tick runs while the low byte is not 0; the high one is
+                                      padfx.h's PF_GATE (2.10): both in one load from the J3 block */
     uint32_t lfo34, cc34;          /* the same for FX 3 / FX 4: bit pad x 2 + send, its summary s[32 + bit] */
     uint32_t sig[16];              /* each pad's slots as last read (a hash; 0 = not read yet) */
     uint32_t seq, seq34;           /* bit pad x 2 + send: a SEQ or an LREC slot on it (the SEQ states: seqsrc.c, by s[]
@@ -231,6 +234,13 @@ static inline __attribute__((always_inline)) float lfo1_of(const uint8_t *pad, u
                                                                                               : 0.0f;
 }
 
+/* an LFO 2 / 3 (its bit in 'active') that did not run for a send: padfx.c may run it alone; lfo.c works it out from the next block on */
+static __attribute__((noinline, cold)) void lfo_use(const struct fxs *f, struct lfo_state *ls, unsigned b)
+{
+    pdfx_lfo_use((const uint8_t *)f - J3_FXS);
+    ls->active |= 1u << b;
+}
+
 /* send e's LFO / SEQ slots on pad p (id): the gain x 10^(sum of Amount x value / 500), at most 1; 0 at or below the
    fader-0 gain 10^-2 (x + sum <= 0: the send closed) */
 static float lfo_gain(uint8_t *m, const struct fxs *f, unsigned sb, const uint8_t *pad, uint32_t id, unsigned p,
@@ -240,15 +250,16 @@ static float lfo_gain(uint8_t *m, const struct fxs *f, unsigned sb, const uint8_
     const struct fxs_send *e = &f->s[sb];
     unsigned b = sb & 31u;
     float y = ((sb > 31u ? f->seq34 : f->seq) >> b & 1u)   /* an LREC send there too: no SEQ state, 0 */ ? seqsrc_send_y((const uint8_t *)f, sb, e->amt) : 0.0f;
-    for (unsigned i = 0; i < 3; i++) {
-        unsigned k = (unsigned)(e->lfo >> (2 * i)) & 3u;
+    for (unsigned i = 0, l = e->lfo; l; i++, l >>= 2) {
+        const unsigned k = l & 3u;
         float v;
         if (!k)
             continue;
         if (k == 1)
             v = lfo1_of(pad, id, class_b);
         else if (ls->magic == LFO_MAGIC) {
-            ls->active |= 1u << (p * 2u + k - 2u);   /* lfo.c works it out from the next block on */
+            if (__builtin_expect(!(ls->active >> (p * 2u + k - 2u) & 1u), 0))
+                lfo_use(f, ls, p * 2u + k - 2u);
             v = ls->l[p][k - 2].value;
         } else
             continue;
@@ -433,6 +444,17 @@ static void lfo_release(struct lfo_state *ls, unsigned p, unsigned gone)
     }
     if (keep)
         __atomic_fetch_or(&ls->active, keep << (p * 2u), __ATOMIC_SEQ_CST);
+}
+
+/* padfx.c (audio task, before lfo_tick): the slots on pad p's filter and delay no longer use LFO 2 / 3 (`gone`): the same,
+   unless one of its sends does */
+void fxs_lfo_gone(const uint8_t *j3, struct lfo_state *ls, unsigned p, unsigned gone)
+{
+    const struct fxs *f = (const struct fxs *)(j3 + J3_FXS);
+    for (unsigned s = 0; s < 4; s++)
+        gone &= ~lfo23(f->s[(s >> 1) * 32u + p * 2u + (s & 1u)].lfo);
+    if (gone)
+        lfo_release(ls, p, gone);
 }
 
 /* an LREC code on send d (slot `slot`) of pad p, the slot's t[].lr so far (0xff none, 0xfe a LIVE REC slot with no lane):

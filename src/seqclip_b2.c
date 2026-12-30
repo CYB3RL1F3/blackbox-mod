@@ -5,9 +5,11 @@
  * The work is stock's own: the store copy FUN_08094bb2 (every setting of a layer, the notes with it), the UNDO snapshot
  * FUN_08098254 and the grid's CLR FUN_0809843c, fresh note ids FUN_08063c58 (as stock's Copy Seq gives its clip), the
  * engine sync per layer FUN_080985a0 (as the UNDO restore does), the GUI's cell refresh 0x66.
- * LOAD (2.8): stock leaves the button above UNDO blank, with id 0, which its notify and the app do nothing with. It keeps
- * that id; its text is LOAD on the first page (sc_load_label for the first showing, before any page turn), and its
- * release there opens the browser on the .seq files for the selected cell (saveload_ui.c slu_seq_browser).
+ * THE FIRST PAGE (2.8; as it is now: 2.11) is SAVE, LOAD, UNDO, OFF, top to bottom; stock's is a blank button of id 0, UNDO,
+ * CLR, OFF. CLR is on the clipboard's page alone. LOAD has the blank one's id, which stock's notify and the app do nothing
+ * with; its release opens the browser on the .seq and .seqgrp files for the selected cell (saveload_ui.c slu_seq_browser).
+ * SAVE: the grid as one file (slu_grp_save). sc_load_label puts them there for the first showing, before any page turn.
+ * THE FOURTH (2.11) is COLOR, the selected sequence's (colmenu.c), at the height the Pads page has it.
  */
 #include <stdint.h>
 #include "j3.h"
@@ -68,6 +70,15 @@ typedef void (*alloc_fn)(void *store, unsigned cap);
 #define ID_COPY    0x1f6
 #define ID_PSTE    0x1f7
 #define ID_GRIDCLR 0x26
+#define ID_GSAVE   0x7ec            /* SAVE and COLOR (as grp_ui.c's), the fourth page's three blank buttons */
+#define ID_BLANK   0x7ed
+#define ID_COLOR   0x7ee
+#define ID_BLANK2  0x7f2            /* (0x7ef .. 0x7f1: saveload_ui.c's) */
+#define ID_BLANK3  0x7f3
+#define COLOURS    3                /* that page's position */
+#define UNDO_MARK  (*(uint32_t *)(APP + 0xe888u))        /* seqfile.h: what stock's UNDO copy holds */
+#define MARK_OURS  0x5e910001u
+#define MARK_NONE  0x5e910006u     /* ... nothing of this project */
 #define SCREEN_GRID 0x2c
 #define PERM_LOW   (*(volatile uint32_t *)0x2400008cu)   /* permanent allocator, bump up */
 #define HEAP_TOP   (*(volatile uint32_t *)0x24000088u)   /* heap, bump down */
@@ -86,7 +97,7 @@ struct sc {
                                   label changed (page 0 <-> page 2) while it was held */
     uint16_t src, press;       /* the source cell; the panel id seen on the last press (0 = none), | 0x8000 */
 };
-_Static_assert(sizeof(struct sc) <= J3_SEQCLIP_BYTES, "the clipboard outgrew its room in the J3 block");
+_Static_assert(J3_SEQCLIP + sizeof(struct sc) <= J3_GRPBTN, "the clipboard outgrew its room in the J3 block");
 
 struct ref { uint32_t vt; uint16_t id, _r; };
 struct msg { uint16_t id, _r0; uint32_t tag; uint16_t cell, _r1; uint32_t a, b, c; };
@@ -154,6 +165,8 @@ static void paste(struct sc *c, const struct ref *r)
     mk(&m, 0x66, r->id, 0);
     fw_gui_post(APP + 0x30, &m);
     APP[0x8cc4] = 1;                                 /* project changed */
+    *(volatile uint32_t *)(void *)(APP + 0xeaa0) = 10u;   /* the song's sections last as long as their longest pattern: stock works
+                                                        them out anew ten frames from here (seqfile.h SONG_LATER) */
     SEQMODE_TAG = 0;                                 /* the UNDO buffer no longer holds what a mode switch cleared */
 }
 
@@ -174,23 +187,16 @@ static void light(uint8_t *view, const struct sc *c)
     fw_select(view + G_PANEL0 + 0x174, view[G_SHOWN] == 2 && c->full);
 }
 
-/* per button, top to bottom: offset in panel 0x3d5c, page 0 text / id, page 2 text / id (stock strings 0x080cxxxx; 0:
-   LOAD, ours) */
-static const uint16_t tab[4][5] = {
-    {0x214, 0, 0, 0xf71c, ID_CUT},
-    {0x0d4, 0xf734, 0x11e, 0xf720, ID_COPY},
-    {0x174, 0xf730, ID_GRIDCLR, 0xf728, ID_PSTE},
-    {0x034, 0xf600, 0x11f, 0xf730, ID_GRIDCLR},
+/* per button, top to bottom: offset in panel 0x3d5c, then the text and the id on page 0, 2 and 3 (stock's strings
+   0x080cxxxx; below 4: ours) */
+static const uint16_t tab[4][7] = {
+    {0x214, 1, ID_GSAVE, 0xf71c, ID_CUT, 2, ID_BLANK},
+    {0x0d4, 0, 0, 0xf720, ID_COPY, 2, ID_BLANK2},
+    {0x174, 0xf734, 0x11e, 0xf728, ID_PSTE, 2, ID_BLANK3},
+    {0x034, 0xf600, 0x11f, 0xf730, ID_GRIDCLR, 3, ID_COLOR},
 };
 
-static const char load_text[] = "LOAD";
-
-/* the button above UNDO as the grid first shows it (touchload.c, once, the J3 block there; the later page turns:
-   sc_relabel_b2) */
-void sc_load_label(uint8_t *gui)
-{
-    fw_label(gui + G_VIEW + G_PANEL0 + tab[0][0], load_text);
-}
+static const char *const ours[4] = {"LOAD", "SAVE", "", "COLOR"};
 
 /* the page shown is already stored (view+0x1af8); stock's show / hide runs after this */
 void sc_relabel_b2(uint8_t *view, uint8_t *clip)
@@ -200,19 +206,30 @@ void sc_relabel_b2(uint8_t *view, uint8_t *clip)
     uint8_t *p0 = view + G_PANEL0;
     if (pos != 1)
         for (int k = 0; k < 4; k++) {
-            const uint16_t *t = tab[k] + (pos ? 3 : 1);
+            const uint16_t *t = tab[k] + (pos ? pos * 2 - 1 : 1);
             uint32_t *id = (uint32_t *)(p0 + tab[k][0] + 0x14);
             if (*id != t[1] && (c->held & (1u << k)))
                 c->moved |= (uint8_t)(1u << k);       /* held through a relabel: its release is not what it shows */
-            fw_label(p0 + tab[k][0], t[0] ? (const char *)(0x080c0000u + t[0]) : load_text);
+            fw_label(p0 + tab[k][0], t[0] > 3u ? (const char *)(0x080c0000u + t[0]) : ours[t[0]]);
             *id = t[1];
         }
     light(view, c);
 }
 
+uint8_t *j3_block_b2(void);                          /* padshape.c */
+
+/* the first page as the grid first shows it (saveload_ui.c slu_install, once, the J3 block there): stock made its own */
+void sc_load_label(uint8_t *gui)
+{
+    sc_relabel_b2(gui + G_VIEW, j3_block_b2() + J3_SEQCLIP);
+    if (UNDO_MARK < MARK_OURS)
+        UNDO_MARK = MARK_NONE;                       /* stock's boot leaves an empty sequence 1 there */
+}
+
 static int panel_id(unsigned id)
 {
-    return id == 0 || id == 0x11e || id == 0x11f || id == ID_GRIDCLR || (id >= ID_CUT && id <= ID_PSTE);
+    return id == 0 || id == 0x11e || id == 0x11f || id == ID_GRIDCLR || (id >= ID_CUT && id <= ID_PSTE)
+           || (id >= ID_GSAVE && id <= ID_BLANK3);
 }
 
 /* the bit of the panel-0x3d5c button that now carries this id (each page's four ids differ), 0 if none does */
@@ -227,16 +244,16 @@ static unsigned slot_bit(const uint8_t *view, unsigned id)
 /*
  * The panel's buttons. Stock's ids (LOAD 0, UNDO 0x11e, OFF 0x11f, CLR 0x26) go to stock's child notify on press and
  * on release, as on JOEBOX 2 and stock, whatever the order of the touches (two at once, a release with no press of its
- * own). The press / release pairing applies only to the clipboard's ids (0x1f5..0x1f7) and to a button whose label
- * changed while it was held (a knob turn between page 0 and page 2): its release acts only if it is the release of the
- * last press, as that same id; else it does nothing (a PSTE held while turning to page 0 is not a CLR on release).
+ * own). The press / release pairing applies only to the clipboard's ids (0x1f5..0x1f7), to SAVE and to a button whose
+ * label changed while it was held (a knob turn between pages 0, 2 and 3): its release acts only if it is the release of the
+ * last press, as that same id; else it does nothing (a CLR held while turning to page 0 is not an OFF on release).
  * LOAD goes to stock as ever (its id is nobody's there); what it does here asks for the same pairing.
  */
 int sc_child_b2(uint8_t *view, const uint16_t *msg, uint8_t *clip)
 {
     struct sc *c = (struct sc *)clip;
     unsigned type = msg[0], id = msg[6];
-    if (type == 3 && view[G_SHOWN] == 2) {           /* page 2: a tap selects, it does not start / stop */
+    if (type == 3 && view[G_SHOWN] >= 2) {           /* pages 2, 3: a tap selects, it does not start / stop */
         struct msg m;
         mk(&m, 0xfc, (msg[4] & ~0x1f00u) | 0x100, 0);
         fw_post(view, &m);
@@ -255,12 +272,13 @@ int sc_child_b2(uint8_t *view, const uint16_t *msg, uint8_t *clip)
     c->press = 0;
     c->held &= (uint8_t)~bit;
     c->moved &= (uint8_t)~bit;
-    if (id == 0x11e && (!moved || same) && sf_undo())
-        return 0;                                    /* UNDO of a .seq load: seqfile.c, at the loop's start */
+    if (id == 0x11e && (!moved || same) && (UNDO_MARK == MARK_NONE || sg_undo() || sf_undo()))
+        return 0;                                    /* UNDO of a .seqgrp, of a .seq load: seqgrp.c, seqfile.c */
     unsigned sel = (*(uint16_t *)(view + G_SEL) & ~0x1f00u) | 0x100;
+    int one = (sel >> 4 & 0xf) < 4 && (sel & 0xf) < 4;
     if (id < ID_CUT && !moved) {
         int r = fw_grid_child(view, msg);            /* a stock button as it was pressed: stock's release */
-        if (!id && bit && same && !view[G_SHOWN] && (sel >> 4 & 0xf) < 4 && (sel & 0xf) < 4 && APP[0x8ca4] == SCREEN_GRID)
+        if (!id && bit && same && !view[G_SHOWN] && one && APP[0x8ca4] == SCREEN_GRID)
             slu_seq_browser(view, sel);
         return r;
     }
@@ -268,6 +286,13 @@ int sc_child_b2(uint8_t *view, const uint16_t *msg, uint8_t *clip)
         return 0;                                    /* released as another button than pressed: nothing */
     if (id < ID_CUT)
         return fw_grid_child(view, msg);
+    if (id >= ID_GSAVE) {                            /* (the page turned to A - D hides them as they are) */
+        if (id == ID_GSAVE && !view[G_SHOWN] && APP[0x8ca4] == SCREEN_GRID)
+            slu_grp_save(view, SL_GRID(SL_K_SEQS));
+        else if (id == ID_COLOR && view[G_SHOWN] == COLOURS && one && APP[0x8ca4] == SCREEN_GRID)
+            slu_color(view, sel);
+        return 0;
+    }
     if (((sel >> 4) & 0xf) > 3 || (sel & 0xf) > 4 || APP[0x8ca4] != SCREEN_GRID)
         return 0;                                    /* never a cell the stock getter maps to its dummy store */
     struct ref r = {REF_VT, (uint16_t)sel, 0};

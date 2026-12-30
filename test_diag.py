@@ -31,9 +31,12 @@ import sys
 import tempfile
 
 import numpy as np
-from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UcError
-from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
-                               UC_ARM_REG_R3, UC_ARM_REG_R12, UC_ARM_REG_SP)
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_MCLASS, UC_MODE_THUMB, Uc,
+                     UcError)
+from unicorn.arm_const import (UC_ARM_REG_LR, UC_ARM_REG_MSP, UC_ARM_REG_PC, UC_ARM_REG_PSP, UC_ARM_REG_R0, UC_ARM_REG_R1,
+                               UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7,
+                               UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11, UC_ARM_REG_R12, UC_ARM_REG_SP,
+                               UC_CPU_ARM_CORTEX_M7)
 
 from emu import RET, Emu
 
@@ -401,19 +404,68 @@ check(f"a fault in an interrupt (frame on the main stack, EXC_RETURN fffffff1): 
       and decode(read_screen(uc, FB1)) == list(rec) and not wt.aircr and bytes(uc.mem_read(MSPF, 32)) == frame_before
       and MSPF - 0x100 < low_sp <= MSPF, (err, [hex(x) for x in rec], hex(low_sp)))
 
-uc.mem_write(0x2400A584, struct.pack("<3I", 50_000, 61_234, 61_240))
-uc.mem_write(FRAME, struct.pack("<8I", 1, 2, 3, 4, 5, 0x080A5071, 0x08098E72, 0))
-uc.mem_write(WWDG_CR, struct.pack("<3I", 0x41, 0x387F | 1 << 9, 1))
-uc.mem_write(BOOT, struct.pack("<4I", 0x31544F42, 0x10000000, 7, 0))
-wt = Watch(count_instr=False)
-err = run_hold("wdg_record", FRAME, 0xFFFFFFFD)
-wt.done()
-rec = struct.unpack("<10I", uc.mem_read(WDG, 40))
-check("wdg_record: WDG1, the spinning PC 0x08098e72, LR, xPSR, the two stamp ages (11,240 and 6), then the boot "
-      "record's magic and RCC_RSR - shown on both layers, held, fed (the reset one tick away does not come)",
-      err is None and rec[:6] == (WDG1, 0x08098E72, 0x080A5071, 0, 11_240, 6) and rec[8:] == (0x31544F42, 0x10000000)
-      and [decode(read_screen(uc, fb)) for fb in (FB1, FB2)] == [list(rec)] * 2 and not wt.aircr
-      and wt.feeds and wt.feeds[0][1] == 0xFF, [hex(x) for x in rec])
+# The watchdog's record (2.9): beside the PC and the ages, where the disk and GUI tasks sleep and what they wait on, and
+# the USB host's state. Their stacks are made here by stock's own PendSV (0x08088054, on a Cortex-M7 core).
+RD32 = lambda u, a: struct.unpack("<I", u.mem_read(a, 4))[0]
+DISK_T, GUI_T, USB_STATE, SUP = 0x2401DE20, 0x24019550, 0x24009CFC, 0x2400A584
+m7 = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+m7.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M7)
+for a, n in ((0x08000000, 0x200000), (0x24000000, 0x80000), (0x20000000, 0x20000), (0xE0000000, 0x100000)):
+    m7.mem_map(a, n)
+m7.mem_write(0x08040000, img)
+m7.mem_write(0xE000ED88, struct.pack("<I", 0xF << 20))                    # CPACR: the FPU on, as stock's reset leaves it
+saved = next(a for a in range(0x08088054, 0x080880B0, 2) if img[a - 0x08040000:a - 0x08040000 + 2] == b"\x10\x60")
+
+
+def asleep(tcb, stack, fp, pc, lr, wait):
+    """Stock's PendSV saves a task that runs at pc: -> its saved SP; the TCB and stack copied into the rig's RAM."""
+    f = stack + 0x1F00 - (0x68 if fp else 0x20)
+    m7.mem_write(f, struct.pack("<8I", 1, 2, 3, 4, 5, lr, pc, 0x61000000))
+    m7.mem_write(tcb, bytes(0x60))
+    m7.mem_write(tcb + 0x28, struct.pack("<I", wait))
+    m7.mem_write(0x2401F2A8, struct.pack("<I", tcb))
+    m7.reg_write(UC_ARM_REG_PSP, f)
+    m7.reg_write(UC_ARM_REG_MSP, 0x2001F000)
+    m7.reg_write(UC_ARM_REG_SP, 0x2001F000)
+    m7.reg_write(UC_ARM_REG_LR, 0xFFFFFFED if fp else 0xFFFFFFFD)
+    for k, r in enumerate((UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9,
+                           UC_ARM_REG_R10, UC_ARM_REG_R11)):
+        m7.reg_write(r, 0xB4B40004 + k)
+    m7.emu_start(0x08088055, saved + 2, count=60)
+    sp = RD32(m7, tcb)
+    uc.mem_write(tcb, bytes(m7.mem_read(tcb, 0x60)))
+    uc.mem_write(sp, bytes(m7.mem_read(sp, f + 0x20 - sp)))
+    return sp
+
+
+for title, fpd, fpg, wd, wg, bad in (
+        ("both ready, never given the processor (the USB thread's freeze)", 0, 0, 0, 0, 0),
+        ("the disk waits on a queue, with FPU registers saved", 1, 0, 0x2400A2B4, 0, 0),
+        ("the GUI waits on a queue, with FPU registers saved", 0, 1, 0, 0x2401F2F4, 0),
+        ("both ready, both with FPU registers", 1, 1, 0, 0, 0),
+        ("a TCB with a saved SP outside the tasks' RAM", 1, 1, 0, 0, 1)):
+    d = asleep(DISK_T, 0x2401BE18, fpd, 0x08045A10, 0x08045A01, wd)
+    g = asleep(GUI_T, 0x24017548, fpg, 0x0809EB00, 0x0809EA01, wg)
+    if bad:
+        d = 0x90000124
+        uc.mem_write(DISK_T, struct.pack("<I", d))
+    uc.mem_write(0x24002E70, struct.pack("<3I", DISK_T, 0x2401BDB8, GUI_T))
+    uc.mem_write(SUP, struct.pack("<3I", 100_418, 100_429, 104_291))
+    uc.mem_write(USB_STATE, struct.pack("<I", 0x00020101))
+    uc.mem_write(FRAME, struct.pack("<8I", 1, 2, 3, 4, 5, 0x080A5071, 0x08098E72, 0x8900002F))
+    uc.mem_write(WWDG_CR, struct.pack("<3I", 0x41, 0x387F | 1 << 9, 1))
+    uc.mem_write(BOOT, struct.pack("<4I", 0x31544F42, 0x10000000, 7, 8))
+    wt = Watch(count_instr=False)
+    err = run_hold("wdg_record", FRAME, 0xFFFFFFFD)
+    wt.done()
+    rec = struct.unpack("<12I", uc.mem_read(WDG, 48))
+    disk_rows = (d, d >> 19) if bad else (0x08045A10, wd or 0x08045A01)
+    check(f"wdg_record, {title}: WDG1, the spinning PC, LR, exception 2f and the two ages (f21, f16), where each task sleeps "
+          "and its queue or LR, the USB state, RCC_RSR - shown on both layers, held, fed; the boot record's next words kept",
+          err is None and rec == (WDG1, 0x08098E72, 0x080A5071, 0x2FF21F16) + disk_rows + (
+              0x0809EB00, wg or 0x0809EA01, 0x00020101, 0x10000000, 7, 8)
+          and [decode(read_screen(uc, fb)) for fb in (FB1, FB2)] == [list(rec[:10])] * 2 and not wt.aircr
+          and wt.feeds and wt.feeds[0][1] == 0xFF, (err, [hex(x) for x in rec]))
 
 # diag_snap then diag_restart (DIAG_RESTART=1 builds only): the decision's state survives the rescan
 if not DR:
@@ -655,7 +707,7 @@ cnt["hk"] = s.uc.hook_add(UC_HOOK_CODE, mid_frame, begin=0x08040000, end=0x081BF
 s._resume("gui", 60_000_000)
 rec = struct.unpack("<10I", s.uc.mem_read(WDG, 40))
 check(f"FIRMWARE - the window watchdog's early wakeup forced 2,000 instructions into a screen task frame (3,700 long) "
-      f"({sc.hit:#x}): WDG1 with that PC, CR | SR, drawn on both layers, held - the dog fed, no reset"
+      f"({sc.hit:#x}): WDG1 with that PC, both tasks' rows, drawn on both layers, held - the dog fed, no reset"
       if sc.hit else "FIRMWARE - the watchdog's early wakeup", sc.hit is not None and rec[0] == WDG1
       and rec[1] == sc.hit and sc.screen() == [list(rec)] * 2 and not sc.aircr
       and struct.unpack("<I", s.uc.mem_read(WWDG_CR, 4))[0] == 0xFF, ([hex(x) for x in rec], sc.aircr))

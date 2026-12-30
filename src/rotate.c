@@ -22,7 +22,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 struct event {                   /* 0x18 bytes */
     uint8_t type, cond;

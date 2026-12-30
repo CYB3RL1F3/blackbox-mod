@@ -9,6 +9,7 @@
           armed Clip a one-shot stays silent
   stop    STOP while the bar is waited for: nothing starts, and nothing at the bar after the next PLAY
   finger  a tap while the bar is waited for starts it; no second note at the bar
+  again   a second .clip over the pad while the first still waits for its bar: the second starts there, one note
   two     two pads replaced one after the other wait for the same bar and both start there
   seq     (test_clipfile_seq.py runs this one) a pad under a real running sequence (PADS notes; KEYS notes with it as the Play
           Pad): no note of ours, the sequence hits it at the same blocks as without the load, and its next note plays the new
@@ -271,6 +272,31 @@ if want("finger"):
     r = K.forked(finger)
     check("finger: a tap first: it starts then, no second note at the bar (the sine goes through without a step)",
           r[:4] == ("OK", 1, True, 0) and r[4] < 0.03, r)
+
+
+def again(kind=None):
+    tempo(250)
+    K.load_clip(T, OLD)
+    K.play()
+    step(4)
+    note(T)
+    sounding()
+    step(20)
+    a = K.load_clip(T, clip(kind or "Slicer"))
+    w = K.waiting(T)
+    b = K.load_clip(T, clip(kind or "Sample"))
+    w2, still = K.waiting(T), K.pad_status(T)["play"]
+    at = onset(400)
+    step()                                          # a frame of the screens: it brings the pad's light up to date
+    return STAT[a["status"]], w, STAT[b["status"]], w2, still, at == round(48000 * 240 / 250), len(MINE), K.pad_status(T)["play"] != 0
+
+
+if want("again"):
+    r = K.forked(again)
+    check("again: a second .clip while the first still waits for its bar: that one starts at the bar, one note of ours",
+          r == ("OK", 1, "OK", 1, 0, True, 1, True), r)
+    r = K.forked(again, "Clip")
+    check("again: ... two Clips, each at its Launch Quant: the second starts there, stock's own note", r == ("OK", 0, "OK", 0, 0, True, 0, True), r)
 
 
 def two():

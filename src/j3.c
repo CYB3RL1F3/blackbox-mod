@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include "j3.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef uint32_t (*perm_alloc_fn)(uint32_t bytes, int one);
 #define fw_perm_alloc ((perm_alloc_fn)FN(0x0804436c))
 

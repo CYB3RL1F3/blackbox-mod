@@ -34,6 +34,8 @@
 #include "wt.h"
 #include "hicut.h"
 #include "slicedir.h"
+#include "padfx.h"               /* pf_register */
+#include "page2.h"               /* p2_rows: the pad view's second pages */
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*setting_fn)(const void *store, int param);
@@ -48,6 +50,8 @@ typedef int (*set_param_fn)(uint8_t *app, void *ref, int id, int value, int extr
 #define fw_store_add     ((set_fn)FN(0x08093ef6))
 #define fw_set_param     ((set_param_fn)FN(0x0809fa50))    /* stock's set handler (app message 0x6e) */
 #define fw_row_add       ((row_add_fn)FN(0x080a5038))
+#define fw_row_slot      ((void (*)(void *, unsigned, int, unsigned))FN(0x080a50c6))   /* a list's row: its slot's source */
+#define fw_slot_at       ((int (*)(const void *, unsigned, void *))FN(0x08094a30))     /* a store's i-th slot */
 #define fw_register_list ((register_list_fn)FN(0x0808c0d8))
 #define fw_register_num  ((register_num_fn)FN(0x0808c12c))
 
@@ -69,6 +73,8 @@ typedef int (*set_param_fn)(uint8_t *app, void *ref, int id, int value, int extr
 #define TYPE_PCT     8
 #define TYPE_BIPOLAR 9
 #define MODE_CLIP    1
+#define P_LOOP       0x8d     /* Loop Mode */
+#define TYPE_ONOFF   4
 #define P_CHOP       0x14d
 #define P_MULTISAM   0xea
 #define P_DEFTEMPLATE 0xdf
@@ -240,6 +246,41 @@ static int dir_of(const void *store, int n)
     return n < 0 ? 0 : (int)(((uint32_t)fw_setting(store, slicedir_word[n >> 4]) >> ((n & 15) * 2)) & 3u);
 }
 
+/* the row just added for `id` gets the dots of its "..." box: its slots are Reverse's (revmod.c) */
+static void rev_dots(void *list, const void *cell, int id)
+{
+    struct { uint32_t amount; uint16_t src, dest; uint8_t slot, r[3]; } s;
+    for (unsigned i = 0; fw_slot_at(cell, i, &s); i++)
+        if (s.dest == P_REVERSE)
+            fw_row_slot(list, id, s.slot, s.src);
+}
+/* the list's last row, the n-th from 0, goes up to place `at` */
+static void row_up(uint32_t *l, uint32_t n, uint32_t at)
+{
+    uint32_t *e = l + 1, a = e[n * 3], b = e[n * 3 + 1], c = e[n * 3 + 2];
+    for (uint32_t i = n; i > at; i--) {
+        e[i * 3] = e[(i - 1) * 3];
+        e[i * 3 + 1] = e[(i - 1) * 3 + 1];
+        e[i * 3 + 2] = e[(i - 1) * 3 + 2];
+    }
+    e[at * 3] = a;
+    e[at * 3 + 1] = b;
+    e[at * 3 + 2] = c;
+}
+/* chop_rows_page, a Clip's POS page: Reverse right after Loop Mode, as on a Sample's. It is in no store while it is Off (revmod.c
+   rv_row) */
+static void crev_row(void *list, const void *cell)
+{
+    uint32_t *l = (uint32_t *)list, n = l[0];
+    if (n < 1u || *(const uint16_t *)(l + 1) != P_LOOP)
+        return;
+    fw_row_add(list, P_CREV, fw_setting(cell, P_CREV));
+    if (l[0] != n + 1)
+        return;                                      /* the list was full */
+    rev_dots(list, cell, P_CREV);
+    row_up(l, n, 1);
+}
+
 /* chop_rows_page, a Slicer's POS page (ChopShop's too, before its own rows go on top): Direction right after Slice,
    with the value of the slice Slice names. A list (FUN_080a5038): u32 count, then 12-byte rows, the id first. */
 static void dir_row(void *list, const void *cell)
@@ -255,15 +296,8 @@ static void dir_row(void *list, const void *cell)
     fw_row_add(list, P_DIR, dir_of(cell, dir_slice(cell)));
     if (l[0] != n + 1)
         return;                                      /* the list was full */
-    uint32_t *e = l + 1, a = e[n * 3], b = e[n * 3 + 1], c = e[n * 3 + 2];
-    for (uint32_t i = n; i > at; i--) {
-        e[i * 3] = e[(i - 1) * 3];
-        e[i * 3 + 1] = e[(i - 1) * 3 + 1];
-        e[i * 3 + 2] = e[(i - 1) * 3 + 2];
-    }
-    e[at * 3] = a;
-    e[at * 3 + 1] = b;
-    e[at * 3 + 2] = c;
+    rev_dots(list, cell, P_DIR);
+    row_up(l, n, at);
 }
 
 /* rename.c pn_notify_b2: the Direction row changed to `value` (before stock's own handling, whose set finds no P_DIR
@@ -275,10 +309,15 @@ void chop_dir_set(void *store, int value)
     if (n < 0 || value < 0 || value > 3)
         return;
     int id = slicedir_word[n >> 4], sh = (n & 15) * 2;
-    uint32_t old = (uint32_t)fw_setting(store, id), now = (old & ~(3u << sh)) | (uint32_t)value << sh;
-    fw_set(store, id, (int)now);
-    if (now && (uint32_t)fw_setting(store, id) != now)
-        fw_store_add(store, id, (int)now);           /* it had none (stock's set only writes one that is there) */
+    uint8_t *e = *(uint8_t **)((uint8_t *)store + 4), *end = e + 8u * *(const uint16_t *)((const uint8_t *)store + 10);
+    while (e < end && *(const uint16_t *)e != id)    /* one look, not stock's read, set and read again: a live edit */
+        e += 8;
+    uint32_t now = ((e < end ? *(const uint32_t *)(e + 4) : 0u) & ~(3u << sh)) | (uint32_t)value << sh;
+    if (e < end)
+        *(uint32_t *)(e + 4) = now;
+    else if (now)
+        fw_store_add(store, id, (int)now);           /* it had none */
+    rv_dir((const uint8_t *)store, value == 1);
 }
 
 /* chopmode.c chop_register, with bank 2 present: both modes' rows (without it, chopmode.c registers the same ids under
@@ -287,6 +326,7 @@ void fx34_register(void *table); /* fx34.c: FX3 / FX4's knobs and sends (registe
 void mon_register(void *table);  /* monitor.c: Tools' Monitoring (registered only with bank 2 there) */
 void gord_register(void *table); /* gridorder.c: Tools' Clips Order (registered only with bank 2 there) */
 void mon_rows(void *list);        /* monitor.c: ... and both rows, last on Tools Main */
+void pgm_register(void *table);  /* pgm.c: Tools MIDI's PGM Out and PGM Ch (registered only with bank 2 there) */
 
 void chop_rows_register(void *table)
 {
@@ -304,12 +344,15 @@ void chop_rows_register(void *table)
     fw_register_num(table, P_OSC_FM, TYPE_PCT, "FM:", 0, 1000, "oscfm");
     fw_register_list(table, P_OSC_RATIO, "FM Ratio:", osc_fm_ratio_names, OSC_FM_RATIOS, "oscfmratio");
     fw_register_list(table, P_DIR, "Direction:", dir_names, 4, "slicedir");
+    fw_register_num(table, P_CREV, TYPE_ONOFF, "Reverse:", 0, 1000, "cliprev");
     for (int k = 0; k < 8; k++)      /* the slices' words: saved and loaded by name (eqx.c chop_dir_load), never shown */
         fw_register_num(table, slicedir_word[k], 1, "Direction:", (int)0x80000000u, 0x7fffffff, slicedir_xml[k]);
     hicut_register(table);       /* the reverb's High Cut (fx2_room.c): its names are in bank 2 too, and the registry is
                                     one table for every cell; fx2.c adds it to the reverb's store on the same verdict */
     mon_register(table);
+    pf_register(table);          /* 2.9: the pad filter and delay */
     gord_register(table);
+    pgm_register(table);         /* 2.12 */
     wt_fr1_boot();               /* 2.7: the Wavetable's frame-pair copies' DTCM zeroed (wt_dsp.c FR1): the app is built
                                     once a boot, in main, before the scheduler */
 }
@@ -319,13 +362,16 @@ void chop_rows_register(void *table)
 int chop_rows_page(void *list, const void *cell)
 {
     if (!cell) {                 /* chop_pages: a page other than 1 (the pad view's, the Tools view's) */
-        mon_rows(list);
+        if (!p2_rows(list))      /* page2.c: LFO+'s or Main+'s knobs */
+            mon_rows(list);
         return 0;
     }
     const uint16_t *rows = sel(cell, P_OSC) ? shape_rows : sel(cell, P_WT) ? shape_rows + 8 : 0;
     if (!rows) {
         if (cell && fw_setting(cell, P_MODE) == MODE_SLICER)
             dir_row(list, cell);                     /* Slicer / ChopShop: Direction under Slice */
+        else if (cell && fw_setting(cell, P_MODE) == MODE_CLIP)
+            crev_row(list, cell);
         return 0;
     }
     unsigned k = rows == shape_rows ? 8u : 6u;

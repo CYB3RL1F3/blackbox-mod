@@ -34,6 +34,7 @@ uc = e.uc
 uc.mem_map(MEM, 0x100000)
 uc.mem_map(0x38800000, 0x1000)                    # backup SRAM + the RCC page: b2_live's pairing check
 uc.mem_map(0x58024000, 0x1000)
+e.call("b2_live")                                 # its checksum of BBEXTRA.BIN: once a boot, no glyph's work
 rnd = random.Random(28)
 bg = bytes(rnd.getrandbits(8) for _ in range(SIZE))
 wr, handed = [], [0]

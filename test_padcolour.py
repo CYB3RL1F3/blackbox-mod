@@ -404,7 +404,7 @@ def word16(a):
     return struct.unpack_from("<H", img, a - BASE)[0]
 
 
-ROWS = (0x080EFD50, 0x080EFBE6, 0x080EFA7E, 0x080EF916, 0x080EF640, 0x080EF4E0, 0x080EF376, 0x080EF20E, 0x080EF0A0)
+ROWS = (0x080EFD50, 0x080EFBE6, 0x080EFA7E, 0x080EF916, 0x080EF644, 0x080EF4E0, 0x080EF376, 0x080EF20E, 0x080EF0A4)
 check("Color on every pad Conf page (Sample, Multisample, Clip, Slicer, Granular; both copies), each list still ended by 0",
       all(word16(a) == P_COLOR and word16(a + 2) == 0 for a in ROWS), [hex(word16(a)) for a in ROWS])
 check("...and on the Seq tab (DispMode PADS / KEYS and MIDI), 5 ids there (FUN_080996b0 holds 9)",
@@ -415,11 +415,11 @@ bad = [(hex(a), n) for a, n in SITES.items() if decode_bl(img, a) != e.sym[n] & 
 check("every hook in place: the two fills, the status setter, the dots, the sequence defaults", not bad, bad)
 check("padcol_frame runs once a GUI frame (wt_poll_b2) and is bank 2's", 0x08100000 <= e.sym["padcol_frame"] < 0x081E0000
       and "padcol_frame();" in open("src/wavetable_b2.c").read())
-check("a pad's store holds 118 entries (110 + a Slicer's 8 slice Direction words): the cell create's pad entry 0x080949e4 and FUN_08093f20's own site 0x08093f26 "
+check("a pad's store holds 127 entries (110 + a Slicer's 8 slice Direction words + the pad filter's and delay's 9, 2.10): the cell create's pad entry 0x080949e4 and FUN_08093f20's own site 0x08093f26 "
       "(they must stay equal; test_stores.py: none dropped); a sequence's layer stores are 96 (the entry 0x080949e8: "
       "a layer holds 15 with its colour and name)",
-      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7621") and img[0x080949E4 - BASE:0x080949E6 - BASE]
-      == bytes.fromhex("7621") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
+      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7f21") and img[0x080949E4 - BASE:0x080949E6 - BASE]
+      == bytes.fromhex("7f21") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
 check("the Mixer's own mute fills (solo.c) are still solo's", decode_bl(img, 0x080A43E0) == e.sym["solo_mute_fill"] & ~1)
 B2LO, B2HI = 0x08100000, 0x081E0000
 check("what only bank 2 live draws or reads is bank 2's: padcol_of (padcol_draw.c), name_get / name_set (rename.c); the "

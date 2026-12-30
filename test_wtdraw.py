@@ -146,6 +146,7 @@ def whole(t):
 
 
 # =============================================================== every table through the chain, every GUI frame counted
+assert call("b2_live") == 1                               # (once a boot, at the unit's start: BBEXTRA.BIN's checksum, no frame's work)
 worst, frames_of, ok_sha = (0, -1), {}, []
 for t in range(20):
     reset()

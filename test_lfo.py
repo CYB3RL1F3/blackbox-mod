@@ -2,8 +2,9 @@
 
 Real firmware runs for the settings lookup, the pad's slot list (FUN_08056810), the voice attach (FUN_0805623c) and
 the parameter read. Stubbed: the registrars, the store add, the tab-bar switch, the label setter, the voice start.
-NOT checked: that the pad screen shows the LFO+ tab and its eight knobs, that a pad store of 118 entries boots, preset
-save / load of the eight settings and of the lfo2 / lfo3 routings, how the modulation sounds.
+The page itself, its eight knobs and the way to it (a second press on LFO; without bank 2 the LFO+ tab): test_page2.py,
+test_page2_off.py. NOT checked: preset save / load of the eight settings and of the lfo2 / lfo3 routings, how the
+modulation sounds.
 """
 import struct
 import sys
@@ -77,13 +78,14 @@ check("...then the pad's insert: Off, Pebble, Electra, the six shared knobs, the
                     (0x18B, 0), (0x192, 0), (0x193, 1000), (0x163, 9), (0x165, 0),
                     (0x13D, 0), (0x13E, 50), (0x13F, 0), (0x140, 0), (0x141, 0), (0x142, 1), (0x164, 0),
                     (0x181, 0), (0x185, 0), (0x187, 0), (0x18A, 0)], added[9:])
-check("a pad's settings store holds 118 entries (stock 64, JOEBOX 2 96, CYBERBOX 110; a Sample pad uses 110 with "
-      "Wavetable (and its Unison), Oscillator, colour and name, the 8 left hold a Slicer's slice Directions; "
+check("a pad's settings store holds 127 entries (stock 64, JOEBOX 2 96, CYBERBOX 110; a Sample pad uses 110 with "
+      "Wavetable (and its Unison), Oscillator, colour and name, the 17 left hold a Slicer's slice Directions and the "
+      "pad filter's and delay's nine, 2.10: src/padfx.h; "
       "test_stores.py proves none is dropped): the cell create's pad entry "
       "0x080949e4 and FUN_08093f20's own site 0x08093f26, which must stay equal (stock copies stores unchecked); the "
       "stores no pad's settings reach are 96, JOEBOX 2's, through the entry 0x080949e8 (test_storecopy.py)",
-      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7621") and img[0x080949E4 - BASE:0x080949E6 - BASE]
-      == bytes.fromhex("7621") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
+      img[0x08093F26 - BASE:0x08093F28 - BASE] == bytes.fromhex("7f21") and img[0x080949E4 - BASE:0x080949E6 - BASE]
+      == bytes.fromhex("7f21") and img[0x080949E8 - BASE:0x080949EA - BASE] == bytes.fromhex("6021"))
 check("page 3 of the Sample and Multisample pad pages lists the eight knobs",
       words(img, 0x080EFCF0, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EFB88, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])
 check("...and so does page 3 of the Clip and Slicer pad pages", words(img, 0x080EF948 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0] and words(img, 0x080EF7E0 + 3 * 0x48, 9, "H") == list(range(0x1A9, 0x1B1)) + [0])
@@ -92,7 +94,7 @@ check("the second copy of the pad pages (cells of class type 0x4c) has them too,
       and img[0x080943B4 - BASE:0x080943B8 - BASE] != stock[0x080943B4 - BASE:0x080943B8 - BASE] and img[0x0809423C - BASE:0x08094240 - BASE] != stock[0x0809423C - BASE:0x08094240 - BASE])
 check("Granular pads' page 3 is still their own six grain knobs", words(img, 0x080EF510 + 3 * 0x48, 7, "H") == words(stock, 0x080EF510 + 3 * 0x48, 7, "H") and words(stock, 0x080EF510 + 3 * 0x48, 7, "H")[5] != 0)
 
-# ---- the tab
+# ---- the tab: what shows without bank 2 (with it page2.c gives those pads stock's bar 0 before the frame is drawn)
 VIEW = 0x24048000
 tabs = []
 e.stub(0x080B8724, lambda: tabs.append(("bar", e.arg(1))))

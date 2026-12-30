@@ -149,12 +149,13 @@ __attribute__((naked)) static void mix4(const float *inl __attribute__((unused))
 
 /* FUN_080603ec for both channels at once: n frames (> 0) from the same phase, or fewer when the index reaches end (stock:
    index + 4 >= its limit); *at = the index, *phase = the phase, both as the two calls leave them. The index is where the
-   left source has got to: compared as an address, worked out at the end */
-__attribute__((naked)) static void rs2(const float *srcl __attribute__((unused)), const float *srcr __attribute__((unused)),
-                                       float *outl __attribute__((unused)), float *outr __attribute__((unused)),
-                                       float rate __attribute__((unused)), float ph __attribute__((unused)),
-                                       int end __attribute__((unused)), int n __attribute__((unused)),
-                                       int *at __attribute__((unused)), float *phase __attribute__((unused)))
+   left source has got to: compared as an address, worked out at the end. -> one past the last frame written to outl
+   (resample_b2.c, the other caller, wants how many) */
+__attribute__((naked)) float *rs2(const float *srcl __attribute__((unused)), const float *srcr __attribute__((unused)),
+                                  float *outl __attribute__((unused)), float *outr __attribute__((unused)),
+                                  float rate __attribute__((unused)), float ph __attribute__((unused)),
+                                  int end __attribute__((unused)), int n __attribute__((unused)),
+                                  int *at __attribute__((unused)), float *phase __attribute__((unused)))
 {
     __asm__ volatile(
         "push    {r4-r8, lr}\n"
@@ -218,6 +219,7 @@ __attribute__((naked)) static void rs2(const float *srcl __attribute__((unused))
         "ldrd    r5, r6, [sp, #48]\n"
         "asrs    r0, r0, #2\n"
         "str     r0, [r5]\n"
+        "mov     r0, r2\n"
         "vstr    s1, [r6]\n"
         "vpop    {d8-d9}\n"
         "pop     {r4-r8, pc}\n"

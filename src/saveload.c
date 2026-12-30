@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include "saveload.h"
 #include "wt_voice.h"
+#include "fxfile.h"
 
 #define FN(a) ((a) | 1u)
 #define MGR ((uint8_t *)0x2401f508u)                      /* the disk task's file command object */
@@ -58,6 +59,7 @@
 #define fw_f_stat ((int (*)(const char *, void *))FN(0x0808724a))
 #define fw_f_unlink ((int (*)(const char *))FN(0x0808748e))
 #define fw_f_mkdir ((int (*)(const char *))FN(0x08087558))
+#define fw_f_rename ((int (*)(const char *, const char *))FN(0x080876c8))   /* never onto a name that is there */
 #define fw_card ((void (*)(void *))FN(0x08042c90))        /* the card looked at, mounted again if it does not answer: what
                                                              the file browser's listing does first (FUN_080913d4) */
 #define CARD ((void *)0x240021a4u)
@@ -65,8 +67,10 @@
 #define FIL_SIZE(f) ((const uint32_t *)((const uint8_t *)(f) + 0x10))  /* 64 bits */
 #define FIL_POS(f) (*(const uint32_t *)((const uint8_t *)(f) + 0x38))
 #define FIL_ERR(f) (((const uint8_t *)(f))[0x31])
-enum { FR_OK, FR_NO_PATH = 5, FR_DENIED = 7, FR_EXIST = 8 };
+enum { FR_OK, FR_NO_FILE = 4, FR_NO_PATH, FR_DENIED = 7, FR_EXIST = 8 };
 #define FA_READ 1
+#define FA_THERE 2                                        /* FA_OPEN_EXISTING | FA_WRITE: a file, and not a locked one */
+#define FA_ALWAYS (8 | 2)                                 /* FA_CREATE_ALWAYS | FA_WRITE */
 #define FA_NEW (4 | 2)                                    /* FA_CREATE_NEW | FA_WRITE */
 /* stock's XMLPrinter and its strings (savexml.inc) */
 #define PRN_BYTES 0x2f4u
@@ -80,24 +84,52 @@ enum { FR_OK, FR_NO_PATH = 5, FR_DENIED = 7, FR_EXIST = 8 };
 #define DMB() __asm__ volatile("dmb" ::: "memory")
 
 enum { P_IDLE, P_DISK, P_READ, P_BEGIN, P_DROP, P_DONE };
-#define NAME_KEPT 72u
+#define NAME_KEPT 152u
 struct core {
     uint8_t phase;
     uint8_t run;                 /* disk: stock's command kind that runs now (0 none) */
     uint8_t made, mounted;       /* disk: the folder was made, the card looked at again, for this request */
-    uint16_t n;                  /* disk: a save's number after the name (0: the name alone); a .clip's: cf_read's pass */
-    uint16_t _r;
+    uint16_t n;                  /* disk: a save's number after the name (0: the name alone); a load's: its _read's pass */
+    uint8_t how;                 /* a save's: SL_ASK .. SL_REPLACE */
+    uint8_t some;                /* a .clipgrp was read and WAVs are missing: SL_SOME at its end */
+    union {
+        struct {
+            uint8_t waits;       /* GUI: bit k: wait[k] is 1 */
+            uint8_t tell, _r[2]; /* bigproj.c has something to say: the disk task sets it, the GUI clears it */
+        };
+        uint32_t any;            /* 0: neither, in one look a frame */
+    };
+    uint8_t undo;                /* the pads' UNDO: 0 none, 1 / 2: the file that holds what the last load replaced */
+    uint8_t wrote;               /* disk: the file this load wrote it to, 0 none */
+    uint16_t undo_pads;          /* ... these pads (bit row * 4 + col) */
     uint32_t need;               /* disk: the room a .clip's parser takes (look) */
     struct sl_res res;           /* the request, and how it ended */
     struct {
         uint8_t on;              /* 1 waiting, 2 ended */
         uint8_t status;
-        uint16_t id;
-        char name[NAME_KEPT];    /* the file's (cut) */
-    } wait[2];                   /* SL_K_* */
+        uint8_t kind, some;
+        uint16_t id, more;
+        char name[NAME_KEPT];    /* the file's (cut); of a group with missing WAVs: the first one's */
+    } wait[2];                   /* the grid, SL_GRID: one load at a time on each */
 };
 _Static_assert(sizeof(struct core) <= SL_UI - SL_CORE, "saveload.h gives saveload.c SL_CORE .. SL_UI");
 #define CORE(st) ((struct core *)((st) + SL_CORE))
+
+/* what each kind of file does, SL_K_* */
+static const struct way {
+    int (*snap)(unsigned);
+    void (*write)(void *);
+    int (*begin)(unsigned);
+    int (*frame)(void);
+    int (*cancel)(void);
+    char ext[12];
+} way[SL_KINDS] = {
+    {cf_snap, cf_write, cf_begin, cf_frame, cf_cancel, ".clip"},
+    {sf_snap, sf_write, sf_begin, sf_frame, sf_cancel, ".seq"},
+    {cg_snap, cg_write, cg_begin, cg_frame, cg_cancel, ".clipgrp"},
+    {sg_snap, sg_write, sg_begin, sg_frame, sg_cancel, ".seqgrp"},
+    {fx_snap, fx_write, fx_begin, 0, 0, ".fx1"},           /* (its digit: the FX) */
+};
 
 uint8_t *j3_block_b2(void);
 
@@ -123,7 +155,7 @@ uint8_t *sl_state(int take)
     if (*at || !take)
         return *at;
     /* a file command that uses the heap runs (wt_voice.c's `hold`): it may need all of it. The next press */
-    if (*(const volatile uint8_t *)(j + J3_WT + WTA_HEAP) || HEAP_TOP - PERM_LOW < SL_BYTES + ROOM_LEFT)
+    if ((take < 2 && *(const volatile uint8_t *)(j + J3_WT + WTA_HEAP)) || HEAP_TOP - PERM_LOW < SL_BYTES + ROOM_LEFT)
         return 0;
     uint8_t *st = sl_perm(SL_BYTES);
     *at = st;
@@ -134,6 +166,17 @@ static struct core *core(void)
 {
     uint8_t *st = sl_state(0);
     return st ? CORE(st) : 0;
+}
+
+/* The command has given its heap back and its `hold` is still on, so the GUI takes no memory now: the block can be taken
+   here (2.8's own first use of it is the GUI's) */
+int sl_tell(void)
+{
+    uint8_t *st = sl_state(2);
+    if (!st)
+        return 0;
+    CORE(st)->tell = 1;
+    return 1;
 }
 
 /* phase `from` -> `to`, for the two hands that may both want it (GUI and disk task). 1 = it was ours to change */
@@ -176,24 +219,26 @@ static const char *base_name(const char *path)
     return b;
 }
 
-static const char *ext_of(unsigned kind)
-{
-    return kind == SL_K_CLIP ? ".clip" : ".seq";
-}
-
 #define STEM_MAX 31u             /* the keyboard's */
-/* stem " n" ext, the number kept and the stem cut for it. What the card cannot store goes: the characters FatFs refuses
-   become '_', blanks at both ends are left out; nothing left: "untitled", as stock's Save As */
-static void file_name(char out[STEM_MAX + 8u], unsigned kind, const char *stem, unsigned n)
+#define NAME_ROOM (STEM_MAX + sizeof way[0].ext)
+/* stem " n" ext, the number kept and the stem cut for it; fresh: stem " (new)" ext, stem " (new n)" ext. What the card
+   cannot store goes: the characters FatFs refuses become '_', blanks at both ends are left out; nothing left: "untitled",
+   as stock's Save As */
+static void file_name(char out[NAME_ROOM], unsigned kind, unsigned id, const char *stem, unsigned n, int fresh)
 {
-    char num[8], *p = num + sizeof num;
+    char num[16], *p = num + sizeof num;
     *--p = 0;
+    if (fresh)
+        *--p = ')';
     if (n) {
         do
             *--p = (char)('0' + n % 10u);
         while (n /= 10u);
         *--p = ' ';
     }
+    if (fresh)
+        for (const char *w = "wen( "; *w; w++)
+            *--p = *w;
     unsigned room = STEM_MAX - len(p), at = 0;
     while (*stem == ' ')
         stem++;
@@ -208,8 +253,10 @@ static void file_name(char out[STEM_MAX + 8u], unsigned kind, const char *stem, 
     }
     while (at > 1u && out[at - 1u] == ' ')
         at--;
-    at = put_str(out, at, STEM_MAX + 8u, p);
-    put_str(out, at, STEM_MAX + 8u, ext_of(kind));
+    at = put_str(out, at, NAME_ROOM, p);
+    at = put_str(out, at, NAME_ROOM, way[kind].ext);
+    if (kind == SL_K_FX)
+        out[at - 1u] = (char)('1' + (id & 3u));
 }
 
 /* ---- the queue, GUI task */
@@ -254,14 +301,17 @@ static int start(struct core **pc, unsigned kind)
     if (!st)
         return HEAP_TOP - PERM_LOW < SL_BYTES + ROOM_LEFT ? SL_E_ROOM : SL_E_BUSY;
     struct core *c = *pc = CORE(st);
-    if (kind > SL_K_SEQ || c->phase != P_IDLE || WR - RD > 12u || big_next(c))
+    if (kind >= SL_KINDS || c->phase != P_IDLE || WR - RD > 12u || big_next(c))
         return SL_E_BUSY;
     return SL_OK;
 }
 
-static int go(struct core *c, unsigned kind, unsigned op, unsigned id, const char *a, const char *b)
+static int go(struct core *c, unsigned kind, unsigned op, unsigned id, const char *a, const char *b, unsigned undo)
 {
-    c->made = c->mounted = 0;
+    c->made = c->mounted = c->some = c->wrote = 0;
+    c->res.undo = (uint8_t)undo;
+    if (op == SL_LOAD)
+        c->how = 0;               /* (a save's is set) */
     c->n = 0;
     c->res.kind = (uint8_t)kind;
     c->res.op = (uint8_t)op;
@@ -275,7 +325,7 @@ static int go(struct core *c, unsigned kind, unsigned op, unsigned id, const cha
     return SL_WAIT;
 }
 
-int sl_save(unsigned kind, unsigned id, const char *folder, const char *stem)
+int sl_save(unsigned kind, unsigned id, const char *folder, const char *stem, unsigned how)
 {
     struct core *c;
     int r = start(&c, kind);
@@ -283,25 +333,71 @@ int sl_save(unsigned kind, unsigned id, const char *folder, const char *stem)
         return r;
     if (!folder)
         folder = "";
-    if (len(folder) + 1u + STEM_MAX + 5u > 255u)
+    if (len(folder) + 1u + STEM_MAX + len(way[kind].ext) > 255u)
         return SL_E_CARD;         /* stock's strings and FatFs end there */
-    r = kind == SL_K_CLIP ? cf_snap(id) : sf_snap(id);
-    return r == SL_OK ? go(c, kind, SL_SAVE, id, folder, stem ? stem : "") : r;
+    r = way[kind].snap(id);
+    if (r != SL_OK)
+        return r;
+    c->how = (uint8_t)how;
+    return go(c, kind, SL_SAVE, id, folder, stem ? stem : "", 0);
 }
 
-int sl_load(unsigned kind, unsigned id, const char *path)
+static int load(unsigned kind, unsigned id, const char *path, unsigned undo)
 {
     struct core *c;
     int r = start(&c, kind);
     if (r != SL_OK)
         return r;
-    if (c->wait[kind].on)
+    if (kind != SL_K_FX && c->wait[SL_GRID(kind)].on)
         return SL_E_BUSY;         /* one waits for its start: its file is still in the holding place */
     if (!path || !path[0] || len(path) > 255u)
         return SL_E_CARD;
-    if (kind == SL_K_SEQ && (r = sf_open()) != SL_OK)
+    if (SL_GRID(kind) == 1u && (r = kind == SL_K_SEQ ? sf_open() : sg_open()) != SL_OK)
         return r;
-    return go(c, kind, SL_LOAD, id, path, "");
+    return go(c, kind, SL_LOAD, id, path, "", undo);
+}
+
+int sl_load(unsigned kind, unsigned id, const char *path)
+{
+    return load(kind, id, path, 0);
+}
+
+int sl_load_over(const char *path)
+{
+    return load(SL_K_CLIPS, 0, path, 2);
+}
+
+/* The Pads page's UNDO. What a load is about to replace is written first (keep_old), as a .clipgrp of those pads alone; UNDO
+   is the load of that file. Two names in turn, so that a load that fails after the writing leaves the UNDO before it */
+static const char undo_file[2][24] = {"\\Clips\\.undo1.clipgrp", "\\Clips\\.undo2.clipgrp"};   /* (stock's lists skip a dot) */
+
+int sl_undo_is(void)
+{
+    const struct core *c = core();
+    return c && c->undo;
+}
+
+void sl_new_project(void)
+{
+    fx_forget();
+    struct core *c = core();
+    if (!c || !c->undo)
+        return;
+    c->undo = 0;
+    grp_light();
+}
+
+int sl_undo(void)
+{
+    struct core *c = core();
+    if (!c)
+        return SL_OK;
+    int r = start(&c, SL_K_CLIPS);
+    if (r != SL_OK || c->wait[0].on)
+        return r != SL_OK ? r : SL_E_BUSY;
+    if (!c->undo)
+        return SL_OK;
+    return go(c, SL_K_CLIPS, SL_LOAD, 0, undo_file[c->undo - 1u], "", 1);
 }
 
 int sl_result(struct sl_res *r)
@@ -317,12 +413,12 @@ int sl_result(struct sl_res *r)
     }
     for (unsigned k = 0; k < 2; k++)
         if (c->wait[k].on == 2) {
-            r->kind = (uint8_t)k;
+            r->kind = c->wait[k].kind & 3u;
             r->op = SL_LOAD;
             r->status = c->wait[k].status;
-            r->_r = 0;
+            r->undo = c->wait[k].kind >> 6;
             r->id = c->wait[k].id;
-            r->more = 0;
+            r->more = r->status == SL_SOME ? c->wait[k].more : 0;
             put_str(r->name, 0, sizeof r->name, c->wait[k].name);
             c->wait[k].on = 0;
             return 1;
@@ -344,30 +440,41 @@ int sl_big(void)
 
 int sl_waiting(unsigned kind, unsigned id)
 {
-    return kind == SL_K_CLIP ? cf_waiting(id) : sf_waiting(id);
+    return kind == SL_K_FX ? 0 : SL_GRID(kind) ? sf_waiting(id) || sg_waiting(id) : cf_waiting(id) || cg_waiting(id);
 }
 
 static __attribute__((noinline)) void frame(struct core *c)
 {
     for (unsigned k = 0; k < 2; k++)
         if (c->wait[k].on == 1) {
-            int r = k == SL_K_CLIP ? cf_frame() : sf_frame();
+            int r = way[c->wait[k].kind & 3u].frame();
             if (r != SL_WAIT) {
-                c->wait[k].status = (uint8_t)r;
+                c->wait[k].status = r == SL_OK && c->wait[k].some ? SL_SOME : (uint8_t)r;
                 c->wait[k].on = 2;
+                c->waits &= (uint8_t)~(1u << k);
             }
         }
     if (c->phase != P_READ || big_next(c) || !turn(c, P_READ, P_BEGIN))
         return;                   /* (one of the three commands comes: sl_fileop ends this) */
-    unsigned k = c->res.kind, id = c->res.id;
-    int r = k == SL_K_CLIP ? cf_begin(id) : sf_begin(id);
+    unsigned kind = c->res.kind, k = SL_GRID(kind), id = c->res.id;
+    int r = way[kind].begin(id);
+    if (SL_PADS(kind) && r == SL_WAIT) {     /* the old pads go: the file just written is the UNDO now (an UNDO's own: used up) */
+        if (!(c->undo = c->wrote) && !c->res.undo)
+            c->res.undo = 2;
+        c->undo_pads = kind == SL_K_CLIPS ? 0xffffu : (uint16_t)(1u << ((id >> 4 & 3u) * 4u + (id & 3u)));
+        grp_light();
+    }
     if (r != SL_WAIT) {
-        ended(c, (unsigned)r);
+        ended(c, r == SL_OK && c->some ? SL_SOME : (unsigned)r);
         return;
     }
+    c->wait[k].kind = (uint8_t)(kind | (unsigned)c->res.undo << 6);
+    c->wait[k].some = c->some;
     c->wait[k].id = (uint16_t)id;
-    put_str(c->wait[k].name, 0, NAME_KEPT, c->res.name);
+    c->wait[k].more = c->res.more;
+    put_str(c->wait[k].name, 0, NAME_KEPT, c->some ? base_name(c->res.name) : c->res.name);
     c->wait[k].on = 1;
+    c->waits |= (uint8_t)(1u << k);
     DMB();
     c->phase = P_IDLE;
 }
@@ -375,10 +482,19 @@ static __attribute__((noinline)) void frame(struct core *c)
 void sl_frame(uint8_t *st)
 {
     struct core *c = CORE(st);
-    if (c->phase == P_READ || (c->wait[0].on | c->wait[1].on) & 1u)
+    if (c->phase == P_READ || c->any) {
         frame(c);
-    if (st[SL_SEQ])
-        sf_tick();
+        if (c->tell && bp_frame())
+            c->tell = 0;
+    }
+    if (st[SL_SEQ] | st[SL_SEQS]) {
+        if (st[SL_SEQ])
+            sf_tick();
+        if (st[SL_SEQS])
+            sg_tick();
+    }
+    if (*(const uint32_t *)(st + SL_TAPS))
+        clip_taps();
     slu_frame(st);
 }
 
@@ -441,7 +557,7 @@ void sl_put(void *prn, int all)
 }
 
 /* the open file's text, the printer closed after it. SL_OK, or how it failed */
-static int write_text(uint8_t *fil, unsigned kind)
+static int write_text(uint8_t *fil, unsigned kind, unsigned pads)
 {
     struct sl_prn s;
     fw_printer(s.p, 0, 0, 0);
@@ -458,10 +574,10 @@ static int write_text(uint8_t *fil, unsigned kind)
     fx_open(s.p, STR(0x080ceb50));                         /* <document><session version="2"> */
     fx_open(s.p, STR(0x080cf1b4));
     fx_int(s.p, STR(0x080cf1fc), 2);
-    if (kind == SL_K_CLIP)
-        cf_write(s.p);
+    if (pads)
+        cg_old(s.p, pads);
     else
-        sf_write(s.p);
+        way[kind].write(s.p);
     fx_close(s.p);
     fx_close(s.p);
     sl_put(s.p, 1);
@@ -492,20 +608,45 @@ static int make_folder(char *path, unsigned n)
 
 #define ROOM_WRITE 0xc000u        /* the printer's array: one element's text (a take's name at most: 4 KB), doubled */
 
+/* path = folder\name; how long the folder is */
+static unsigned path_to(char path[256], const char *folder, const char *name)
+{
+    unsigned n = put_str(path, 0, 256, folder), at = n;
+    if (n && path[n - 1u] != '\\' && path[n - 1u] != '/')
+        at = put_str(path, n, 256, "\\");
+    put_str(path, at, 256, name);
+    return n;
+}
+
+/* REPLACE: the new file is whole and closed beside the old one: the old one goes, the new one takes its name. Until the
+   first of the two has reached the card the old one is there, from then on the new one, under one name or the other */
+static int in_its_place(struct core *c, const char *folder, const char *stem, const char *path, const char *beside)
+{
+    char old[256], name[NAME_ROOM];
+    file_name(name, c->res.kind, c->res.id, stem, 0, 0);
+    path_to(old, folder, name);
+    int fr = fw_f_unlink(old);
+    if (fr != FR_OK && fr != FR_NO_FILE && !fw_f_stat(old, 0)) {   /* (an error may come after the name went) */
+        fw_f_unlink(path);                                 /* it is there still: it stays, the new one goes */
+        return said(fr);
+    }
+    /* (not renamed: the new one is there and whole, under the name it was written with, and that is what is said) */
+    put_str(c->res.name, 0, sizeof c->res.name, fw_f_rename(path, old) == FR_OK ? name : beside);
+    return SL_OK;
+}
+
 /* one name tried, and the file written if it was free. SL_WAIT: again next pass */
 static int save_pass(struct core *c, const char *folder, const char *stem)
 {
-    char path[256], name[STEM_MAX + 8u];
+    char path[256], name[NAME_ROOM];
     uint8_t *fil = FIL_PTR;
     if (!fil)
         return SL_E_CARD;
     if (HEAP_TOP - PERM_LOW < ROOM_WRITE)
         return SL_E_ROOM;
-    file_name(name, c->res.kind, stem, c->n);
-    unsigned n = put_str(path, 0, sizeof path, folder), at = n;
-    if (n && path[n - 1u] != '\\' && path[n - 1u] != '/')
-        at = put_str(path, n, sizeof path, "\\");
-    put_str(path, at, sizeof path, name);
+    int beside = c->how == SL_REPLACE;
+    file_name(name, c->res.kind, c->res.id, stem, c->n, beside);
+    unsigned n = path_to(path, folder, name);
     fw_memset(fil, 0, FIL_BYTES);
     int fr = fw_f_open(fil, path, FA_NEW);
     if (fr == FR_NO_PATH && !c->made && n) {
@@ -513,7 +654,15 @@ static int save_pass(struct core *c, const char *folder, const char *stem)
         int r = make_folder(path, n);
         return r == SL_OK ? SL_WAIT : r;
     }
-    if (fr == FR_EXIST || (fr == FR_DENIED && !fw_f_stat(path, 0))) {   /* (a folder or a locked file of that name) */
+    if (fr == FR_EXIST || (fr == FR_DENIED && !fw_f_stat(path, 0))) {
+        if (c->how == SL_ASK) {
+            if (fw_f_open(fil, path, FA_THERE) == FR_OK) {
+                fw_f_close(fil);                           /* (nothing was written, so this writes nothing) */
+                put_str(c->res.name, 0, sizeof c->res.name, name);
+                return SL_E_EXISTS;
+            }
+            c->how = SL_KEEP;                              /* a folder or a locked file of that name: nothing to replace */
+        }
         c->n = c->n ? (uint16_t)(c->n + 1u) : 2u;
         return c->n > 9999u ? SL_E_CARD : SL_WAIT;
     }
@@ -524,12 +673,14 @@ static int save_pass(struct core *c, const char *folder, const char *stem)
     }
     if (fr != FR_OK)
         return said(fr);
-    int r = write_text(fil, c->res.kind);
+    int r = write_text(fil, c->res.kind, 0);
     fr = fw_f_close(fil);
     if (r == SL_OK)
         r = said(fr);
     if (r != SL_OK)
         fw_f_unlink(path);
+    else if (beside)
+        return in_its_place(c, folder, stem, path, name);
     put_str(c->res.name, 0, sizeof c->res.name, name);
     return r;
 }
@@ -546,7 +697,7 @@ static int save_pass(struct core *c, const char *folder, const char *stem)
 /* The tags as the parser takes them, or its depth is not the one counted here: what is between quotes in a tag is no tag, a
    "<?" goes on to its "?>", a closing tag that ends in "/>" closes nothing. What the writer never leaves in a file is
    refused where it could hide a tag: "<!" (a comment, a CDATA), a '<' inside a tag. *need: the room the parser takes */
-static int look(const char *path, uint32_t *need)
+int sl_look(const char *path, uint32_t *need)
 {
     uint32_t fil[FIL_BYTES / 4], n = 0, nodes = 0, texts = 0, attrs = 0, last = 0;
     uint32_t tag = 0, quote = 0, text = 0;   /* in a tag: its first character ('<': it comes next); in a value: its quote;
@@ -617,24 +768,75 @@ static int look(const char *path, uint32_t *need)
     return HEAP_TOP - PERM_LOW < n ? SL_E_ROOM : SL_OK;
 }
 
+/* the file to load was read and is good: the pads it takes the place of, as they are now, to the card. SL_OK, or why not */
+static int keep_old(struct core *c)
+{
+    unsigned n = c->undo == 1u ? 2u : 1u, id = c->res.id;
+    uint8_t *fil = FIL_PTR;
+    if (!fil)
+        return SL_E_CARD;
+    if (HEAP_TOP - PERM_LOW < ROOM_WRITE)
+        return SL_E_ROOM;
+    const char *path = undo_file[n - 1u];
+    fw_memset(fil, 0, FIL_BYTES);
+    int fr = fw_f_open(fil, path, FA_ALWAYS);
+    if (fr == FR_NO_PATH) {
+        fw_f_mkdir("\\Clips");
+        fr = fw_f_open(fil, path, FA_ALWAYS);
+    }
+    if (fr != FR_OK)
+        return said(fr);
+    int r = write_text(fil, SL_K_CLIPS, c->res.kind == SL_K_CLIPS ? 0xffffu : 1u << ((id >> 4 & 3u) * 4u + (id & 3u)));
+    fr = fw_f_close(fil);
+    if (r == SL_OK)
+        r = said(fr);
+    if (r != SL_OK)
+        fw_f_unlink(path);
+    else
+        c->wrote = (uint8_t)n;
+    return r;
+}
+
 static int load_pass(struct core *c, const char *path)
 {
-    int seq = c->res.kind == SL_K_SEQ, r = SL_OK;
-    if (seq)
+    unsigned kind = c->res.kind;
+    int r = SL_OK;
+    if (c->how) {                                          /* read: a pass of its own, the streams served in between */
+        r = keep_old(c);
+        if (r != SL_OK && kind == SL_K_CLIPS && cg_ask()) {    /* pads would go for good: the question first (a .clip: said) */
+            cg_forget();
+            c->res.more = (uint16_t)r;
+            return SL_E_NOUNDO;
+        }
+        return c->how - 1;
+    }
+    if (kind == SL_K_SEQ)
         r = sf_read(path, &c->res);                        /* a pattern a pass */
+    else if (kind == SL_K_SEQS)
+        r = sg_read(path, &c->res, &c->n);
+    else if (kind == SL_K_CLIPS)
+        r = cg_read(path, &c->res, &c->n, c->res.undo == 1u ? c->undo_pads : 0xffffu);
+    else if (kind == SL_K_FX)
+        r = fx_read(path, &c->res);
     else if (!c->n)
-        r = look(path, &c->need);
+        r = sl_look(path, &c->need);
     else if (HEAP_TOP - PERM_LOW < c->need)                /* (its last pass parses again) */
         r = SL_E_ROOM;
     if (r == SL_E_CARD && !c->mounted) {
-        c->mounted = 1;
+        c->mounted = 1;                                    /* a group: all of it from the start */
+        c->n = c->res.more = 0;
+        c->res.name[0] = 0;
         fw_card(CARD);
         return SL_WAIT;
     }
-    if (r == SL_OK && !seq)
+    if (r == SL_OK && kind == SL_K_CLIP)
         r = cf_read(path, &c->res, &c->n);                 /* a WAV a pass */
-    if (r != SL_WAIT && r != SL_E_WAV)
+    if (r != SL_WAIT && r != SL_E_WAV && r != SL_SOME)
         put_str(c->res.name, 0, sizeof c->res.name, base_name(path));
+    if ((r == SL_OK || r == SL_SOME) && SL_PADS(kind) && !c->res.undo) {
+        c->how = (uint8_t)(r + 1);
+        return SL_WAIT;
+    }
     return r;
 }
 
@@ -645,13 +847,16 @@ int sl_fileop(uint8_t *mgr)
     if (!c)
         return 0;
     c->run = 0;                   /* the command the last pass ran has returned, its answer queued */
+    if (*(const volatile uint32_t *)((uint8_t *)c + SL_CLIPS - SL_CORE))
+        cg_late();                /* clipgrp.c: the takes of a grid that is being exchanged */
     if (RD == WR || !is_big(((const volatile uint8_t *)SLOT(RD))[4]))
         return 0;
     (void)mgr;
     if (turn(c, P_READ, P_DROP))
         ended(c, SL_E_BUSY);
-    int more = cf_cancel();
-    more |= sf_cancel();
+    int more = 0;
+    for (unsigned k = 0; k < SL_K_FX; k++)
+        more |= way[k].cancel();
     return more || *(volatile uint8_t *)&c->phase == P_BEGIN;
 }
 
@@ -673,7 +878,8 @@ int sl_cmd(uint8_t *mgr)
         if (r == SL_WAIT)
             return 1;             /* the command stays at the head: the next pass goes on */
         fw_count(&RD);
-        if (r == SL_OK && c->res.op == SL_LOAD) {
+        if (c->res.op == SL_LOAD && (r == SL_OK || r == SL_SOME)) {
+            c->some = r == SL_SOME;
             DMB();
             c->phase = P_READ;
         } else

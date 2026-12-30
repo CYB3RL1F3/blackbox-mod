@@ -28,7 +28,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*setup_fn)(uint8_t *pad, uint8_t *cmd);
 typedef void (*sync_fn)(uint8_t *pad, uint8_t *voice);
 typedef void (*attach_fn)(float amount, void *param, void *source, int slot);

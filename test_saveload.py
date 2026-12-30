@@ -13,6 +13,8 @@ record every call. saveload_ui.c's slu_frame is left out (it would take the resu
            card starts at a word in uncached memory
   card     full at every size of the free space, a write that fails at each place, no card, the card put back: told apart,
            no file left, no cluster lost, the other files whole
+  undo     2.11: a .clip that was read is not begun yet: a pass later, the pad it replaces is written for UNDO; the GUI's next frame
+           begins it. No such pass, no such file: a .seq, a file that is refused. What the parser and the writing take of the heap, each its own
   load     empty, not XML, cut, nested too deep (also where a value, a comment, a "<? ?>" or a "</a/>" hides it from a
            count of the marks), too big for the memory, more nodes than its size lets fear, gone
 What runs beside a request (the heap, project loads, leaks, cost): test_slorder.py.
@@ -100,21 +102,30 @@ setc(read_ret=[OK, OK], begin_ret=[OK, OK])
 r0 = load()
 disk()
 check("a load: read on the disk task, nothing begun there", r0 == WAIT and getc("reads", 0) == 1 and getc("begins", 0) == 0
-      and getc("read_cells") == 20 and result() is None and gui("sl_busy") == 1)
+      and getc("read_cells") == 20 and result() is None and gui("sl_busy") == 1 and not undo_files())
+frame()
+early = getc("begins", 0), result(), gui("sl_busy"), undo_files(), getc("snaps", 0)
+card.bad.clear()
+disk()
+old = undo_files()
+check("... a GUI frame there does not begin it; the next pass writes the pad it replaces, for UNDO, and begins nothing either", early == (0, None, 1, {}, 0)
+      and list(old) == [UNDO1] and holds(old[UNDO1], 1 << 6) and getc("reads", 0) == 1 and getc("begins", 0) == 0 and result() is None
+      and gui("sl_busy") == 1 and not card.bad and card.check(), (early, old))
 frame()
 r = result()
 check("... the GUI's next frame begins it, and it ended", r == dict(kind=CLIP, op=LOAD, status=OK, id=0x12, more=0,
       name="Bass.clip") and getc("begins", 0) == 1 and getc("on", 0) == 0x12
-      and uc.mem_read(CTL + 128, 17) == b"\\Clips\\Bass.clip\0", r)
+      and uc.mem_read(CTL + 128, 17) == b"\\Clips\\Bass.clip\0" and gui("sl_undo_is") == 0, r)
 setc(read_ret=[WAV, OK])
 load()
+n = len(card.ops)
 r = finish()
 check("a WAV missing: its path and how many others, nothing begun", r["status"] == WAV and r["name"] == "Presets\\Boot\\gone.wav"
-      and r["more"] == 3 and getc("begins", 0) == 1, r)
+      and r["more"] == 3 and getc("begins", 0) == 1 and all(o[0] == "r" for o in card.ops[n:]), r)
 setc(read_ret=[OK, OK], begin_ret=[ZONES, OK])
 load()
 r = finish()
-check("refused by the pad (zones): said", r["status"] == ZONES and r["name"] == "Bass.clip", r)
+check("refused by the pad (zones): said", r["status"] == ZONES and r["name"] == "Bass.clip" and gui("sl_undo_is") == 0, r)
 setc(snap_ret=[ROOM, OK])
 check("the pad could not be copied: said at once, nothing queued", save() == ROOM and gui("sl_busy") == 0 and ring()[0] == ring()[1])
 
@@ -124,16 +135,22 @@ setc(begin_ret=[WAIT, WAIT], frame_ret=[WAIT, WAIT])
 load()
 disk()
 frame()
-check("a load that waits for its bar: not busy, waiting", gui("sl_busy") == 0 and gui("sl_waiting", CLIP, 0x12) == 1
-      and gui("sl_waiting", CLIP, 0x13) == 0 and result() is None)
+early = getc("begins", 0), gui("sl_busy"), gui("sl_waiting", CLIP, 0x12), gui("sl_undo_is")
+disk()
+early += getc("begins", 0), gui("sl_busy"), gui("sl_waiting", CLIP, 0x12), gui("sl_undo_is")
+frame()
+check("a load that waits for its bar: not busy, waiting; from then on there is something to undo, not before", gui("sl_busy") == 0
+      and gui("sl_waiting", CLIP, 0x12) == 1 and gui("sl_waiting", CLIP, 0x13) == 0 and result() is None and early == (0, 1, 0, 0) * 2
+      and gui("sl_undo_is") == 1, early)
 check("... a second clip is refused, a save and a sequence are not", load(CLIP, 0x13) == BUSY and save(CLIP, 0x13, stem="Other") == WAIT)
 r = finish()
 check("... that save ends on its own", r["op"] == SAVE and r["status"] == OK and r["name"] == "Other.clip" and gui("sl_waiting", 0, 0x12) == 1, r)
 disk()                                            # (the save's pass has the heap until the next one: seqfile.c's sf_open asks)
-e_ = load(SEQ, 0x101, "\\Sequences\\Live\\Set 1\\S.seq")
+e_, n = load(SEQ, 0x101, "\\Sequences\\Live\\Set 1\\S.seq"), len(card.ops)
 disk()
 frame()
-check("... a sequence waits beside it", e_ == WAIT and gui("sl_waiting", SEQ, 0x101) == 1 and result() is None)
+check("... a sequence waits beside it: one pass, nothing written", e_ == WAIT and gui("sl_waiting", SEQ, 0x101) == 1 and result() is None
+      and list(undo_files()) == [UNDO1] and all(o[0] == "r" for o in card.ops[n:]))
 setc(frame_ret=[OK, WAIT])
 frame()
 r = result()
@@ -289,10 +306,16 @@ for cells in (1, 20, 200, 900, 0):               # 0: a file with a '>' written 
         save(stem=f"C{cells}")
         finish()
     path = f"\\Clips\\C{cells}.clip" if cells else "\\Clips\\Marks.clip"
-    low["min"] = w32(fwrig.TOP)
+    took = []
     load(path=path)
+    for _ in range(2):                           # the read's pass, then UNDO's
+        low["min"] = w32(fwrig.TOP)
+        disk()
+        took.append(mem0[0] - low["min"])
+        r = result()
+    assert r is None and gui("sl_busy") == 1 and undo_files()
     r = finish()
-    used = mem0[0] - low["min"]
+    used, kept_ = took
     # the least room it is let in with
     lo, hi = 0, mem0[0] - mem0[1]
     while hi - lo > 64:
@@ -308,8 +331,8 @@ for cells in (1, 20, 200, 900, 0):               # 0: a file with a '>' written 
     e.stubs[S["cf_read"]] = lambda a=X["x_cf_read"]: uc.reg_write(UC_ARM_REG_PC, a | 1)
     uc.mem_write(CTL + F["read_ret.0"], struct.pack("<i", OK))
     size = len(card.tree()[path])
-    check(f"{size:,} bytes: the parser takes {used:,} of the heap, let in with {hi:,} free or more", r["status"] == OK and used < hi - 0x3000
-          and hi < 2 * used + 0x10000 and heap() == mem0, (r, used, hi))
+    check(f"{size:,} bytes: the parser takes {used:,} of the heap, let in with {hi:,} free or more; UNDO's file {kept_:,}", r["status"] == OK
+          and used < hi - 0x3000 and hi < 2 * used + 0x10000 and heap() == mem0 and 0 < kept_ < 0x1000, (r, used, hi, kept_))
 uc.hook_del(hook)
 print(f"-- {time.time() - T0:.0f} s")
 print("%d FAIL" % len(FAILS) if FAILS else "all pass")

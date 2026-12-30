@@ -28,6 +28,7 @@ int wt_voice_read(uint8_t *area, float rate, const uint8_t *pad, uint8_t *voice,
 /* 1 = the note has ended: kill its envelope */
 void wt_gui_step(uint8_t *area);            /* GUI task, a frame: take / draw / give back what the pads want */
 void wt_fileop_idle(uint8_t *area);         /* ... a pass that runs none (saveload.h): hold and busy off */
+int wt_heap_in(uint8_t *area);              /* disk task, outside a command: 1 = the heap is its until wt_fileop_idle */
 int wt_fileop(uint8_t *area, uint8_t *mgr); /* disk task, before each file command step: 1 = not now (the tables are
                                                on their way back to the heap, or the GUI is in its step) */
 void wt_rescue(uint8_t *area);              /* the permanent allocator ran into the heap: every block that can safely

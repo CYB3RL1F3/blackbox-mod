@@ -17,7 +17,7 @@
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*draw_fn)(uint8_t *widget, uint8_t *dc);
 typedef void *(*buf_of_fn)(void *bufs, unsigned idx);
 typedef int (*buf_int_fn)(void *buf);

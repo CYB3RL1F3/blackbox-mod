@@ -19,7 +19,7 @@
  */
 #include "insert.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*register_list_fn)(void *table, int param, const char *label, const char *const *names, int count,
                                  const char *xml);
 typedef void (*register_num_fn)(void *table, int param, int type, const char *label, int min, int max, const char *xml);

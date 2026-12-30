@@ -23,8 +23,8 @@ eqx_defaults:
     itt     eq
     ldreq   r3, .Lblock
     streq   r2, [r3]
-    ldr     r3, .Lstore_add
-    bx      r3
+    b.w     eqx_fw_store_add
     .balign 4
 .Lblock:     .word 0x2001D800          /* eqx.h EQX_BASE: struct eqx's magic */
-.Lstore_add: .word 0x08093ef7          /* FUN_08093ef6, store_add */
+    .type   eqx_fw_store_add, %function
+    .set    eqx_fw_store_add, 0x08093ef7   /* FUN_08093ef6, store_add (Thumb) */

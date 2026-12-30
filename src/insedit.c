@@ -28,8 +28,10 @@
  */
 #include <stdint.h>
 #include "insert.h"
+#include "padfx_dsp.h"
 #include "lfo.h"
 #include "stretch.h"
+#include "pgm.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef int (*post_fn)(void *bus, uint32_t cell, uint32_t id, int32_t value, int32_t a, int32_t b);
@@ -37,11 +39,9 @@ typedef int (*setting_fn)(const void *store, unsigned param);
 #define fw_post    ((post_fn)FN(0x0804c59c))
 #define fw_setting ((setting_fn)FN(0x08093e9c))
 
-#define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
-#define PRISM_MEM   (*(volatile uint32_t *)0x38800f70u)      /* master.c's block, as fx34.c finds it */
-#define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
-#define PRISM_KEY   0x5052534du
-#define MASTER_BYTES (0x56800u + 0x3e110u)
+uint8_t *master_block_b2(void);                              /* padshape.c: master.c's block, or 0 */
+void rv_row(uint32_t cell, int32_t value);                   /* revmod.c */
+int rv_post(void *bus, uint32_t cell, uint32_t id, int32_t value, int32_t a, int32_t b);     /* revmod.c */
 #define INS_OFFSET  (0x56800u + 0xb000u)                     /* insert.c's bank */
 #define APP_PADS    (0x24020088u + 0x1840u)                  /* app pad stores: + row * 0xf0 + col * 0x30 */
 #define APP_MUTED(q) (*(const volatile uint8_t *)(0x24020088u + 0x8a88u + ((q) >> 2) * 0x78u + ((q) & 3u) * 0x18u + 0xdu))
@@ -61,6 +61,8 @@ typedef int (*setting_fn)(const void *store, unsigned param);
 #define LFO_WAVES    12
 #define LFO_RATES    15
 #define STR_BYTES    0x58000u                                /* stretch.c's area */
+#define P_REVERSE    0x6c                                    /* POS' Reverse: revmod.c */
+#define P_CREV       0x186                                   /* ... a Clip's */
 #define P_MUTE       0x64                                   /* the engine's mute (app message 0x44's post) */
 #define MUTE_RET     0x080a1d62u                            /* the return address of that post (bl @0x080a1d5e) */
 
@@ -117,11 +119,12 @@ static void ins_refresh(uint8_t *m, unsigned q, const void *store)
        switched on while off: in_on's mark fades it in */
     if (in && !(v.input & 3u))
         in_on(b, q);
-    v.input = (uint8_t)(in || !(v.input & 3u) ? in : IN_FADING | (v.input & 3u));
+    if (in || v.input != PFX_LIVE)                           /* (padfx_dsp.c's ring-out mark stays while no source is on) */
+        v.input = (uint8_t)(in || !(v.input & 3u) ? in : IN_FADING | (v.input & 3u));
     if (type == INS_OFF) {
         v.type = INS_OFF;
         if (was != INS_OFF)
-            v.model = 0x80;                                  /* the fade-out mark (insert.c insert_on: own buffer) */
+            v.model = 0x80 | (b->st[q].fade & PFX_FADE ? PFX_MODEL : 0);   /* the fade-out mark (insert.c insert_on: own buffer) */
     } else {
         unsigned model = 0, models = 1;
         if (type == INS_PHASER) {
@@ -173,12 +176,13 @@ static void ins_refresh(uint8_t *m, unsigned q, const void *store)
         st->ts.magic = TS_RESUME | now;                      /* before Attack / Sustain: a block between stays frozen */
     if (sw) {
         st->edit_at = now;
-        st->fade = 1;
+        __atomic_fetch_or(&st->fade, 1, __ATOMIC_RELAXED);   /* (the audio task keeps padfx_dsp.c's mark in the same byte) */
     }
     for (unsigned i = 1; i < sizeof v / 4; i++)             /* the knobs */
         w[i] = to[i];
     v.fx34 = p->fx34;                                        /* fx34.c's byte (this task too): kept as it is */
     w[0] = to[0];                                            /* type, model, input, fx34: one store, last */
+    pfx_look(m, q);
 }
 
 /* lfo.c lfo_tick's settings for pad q (both LFOs) */
@@ -215,12 +219,7 @@ static void str_refresh(uint8_t *m, unsigned q, const void *store)
 /* master.c's block for a pad's cell (layer 0, row and column 0..3); 0 for any other cell, or no block yet */
 static uint8_t *pad_block(uint32_t cell)
 {
-    if ((cell & ~0x303u) || !(RCC_AHB4ENR & (1u << 28)))
-        return 0;
-    uint32_t mb = PRISM_MEM;
-    if (mb < 0xc0000000u || mb >= 0xc4000000u - MASTER_BYTES || (mb ^ PRISM_KEY) != PRISM_CHECK)
-        return 0;
-    return (uint8_t *)mb;
+    return cell & ~0x303u ? 0 : master_block_b2();
 }
 
 static __attribute__((noinline)) void refresh(uint32_t cell, uint32_t id)
@@ -259,7 +258,8 @@ static __attribute__((noinline)) void mute(uint32_t cell, int32_t muted)
     volatile struct ins_set *p = &b->set[q];
     if (in && !(p->input & 3u))
         in_on(b, q);                                         /* unmuted: the line fades in (ins_input) */
-    p->input = (uint8_t)in;
+    if (in || p->input != PFX_LIVE)
+        p->input = (uint8_t)in;
 }
 
 /* insert.c process, with bank 2 live, before its add_input: the two blocks where the pad's live input is faded (2.6;
@@ -285,16 +285,27 @@ static int in_samples(const float *p, int n)                 /* insert.c samples
 }
 int ins_input(const struct ins_set *p, float *l, float *r, int n)
 {
-    uint8_t *m = pad_block(0);                               /* the pad's entry is in master.c's block (insert.c) */
+    uint8_t *m = master_block_b2();                          /* the pad's entry is in master.c's block (insert.c) */
     if (!m)
         return 0;
     struct ins_bank *b = (struct ins_bank *)(m + INS_OFFSET);
     unsigned q = (unsigned)(p - b->set), in = p->input, out = in & IN_FADING;
     if (q >= 16u)
         return 0;
-    const uint32_t now = INS_AUDIO_BLOCKS;
-    const int ran = now - b->in_at[q] == 1u;                 /* it went in on the block before */
+    const uint32_t now = INS_AUDIO_BLOCKS, at = b->in_at[q];
+    int ran = now - at == 1u;                                /* it went in on the block before (never so on a pad with a filter
+                                                                or a delay of its own, PFX_AT: asked for below) */
     if (out) {
+        if (!(in & 3u)) {                                    /* that one's ring-out mark, PFX_LIVE: no line to add */
+            if (!(b->st[q].fade & PFX_FADE))                 /* (over: an edit's store, ins_refresh's last, put the mark back) */
+                ((volatile struct ins_set *)&b->set[q])->input = IN_OFF;
+            return 1;
+        }
+        if (b->st[q].fade & PFX_FADE) {
+            if (pfx_ran(p))
+                return 1;                                    /* the line has been through it this block (the pad's other part) */
+            ran = now - (at ^ PFX_AT) == 1u;
+        }
         ((volatile struct ins_set *)&b->set[q])->input = IN_OFF;   /* once (the audio task: the app's cannot cut in) */
         b->in_on[q] = 0;                                     /* (an on mark this block never used: gone with it) */
         if (!ran)
@@ -304,6 +315,14 @@ int ins_input(const struct ins_set *p, float *l, float *r, int n)
         b->in_at[q] = now;
         if (ran)
             return 0;
+        if (b->st[q].fade & PFX_FADE) {
+            const int gone = pfx_ran(p);                     /* (as above) */
+            b->in_at[q] = gone ? at : now ^ PFX_AT;
+            if (gone)
+                return 1;
+            if (now - (at ^ PFX_AT) == 1u)
+                return 0;
+        }
         const uint32_t mark = b->in_on[q];
         b->in_on[q] = 0;                                     /* used once */
         if ((mark & 0xffff0000u) != IN_ON_KEY || (uint16_t)((uint16_t)INS_AUDIO_BLOCKS - (uint16_t)mark) > IN_ON_BLOCKS)
@@ -340,11 +359,17 @@ int ins_post_b2(void *bus, uint32_t cell, uint32_t id, int32_t value, int32_t a,
 {
     /* what follows stock's post, worked out before it, so the frame held while it runs stays as small as it was */
     uint32_t todo = id & 0xffffu;
+    if (todo == P_PGM || todo == P_PGMCH) {                  /* Tools' PGM Out / PGM Ch: the project's, not the engine's */
+        pgm_set(todo, value);
+        return 1;
+    }
+    if (todo == P_REVERSE)
+        return rv_post(bus, cell, id, value, a, b);         /* (its sounding notes turn too) */
     if (todo == P_MUTE && ((uint32_t)__builtin_return_address(0) & ~1u) == MUTE_RET)
         todo = 0x10000u | ((uint32_t)value & 1u);           /* (that value is 0 or 1: a clz shifted right by 5, @0x080a1d3a) */
     int r = fw_post(bus, cell, id, value, a, b);
     if (todo >= P_STRETCH && todo <= P_INS_IN)               /* 0x14c .. 0x1c7: every id of ours is in there */
-        refresh(cell, todo);
+        todo == P_CREV ? rv_row(cell, value) : refresh(cell, todo);
     else if (todo >> 16)
         mute(cell, (int32_t)(todo & 1u));
     return r;

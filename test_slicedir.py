@@ -121,6 +121,7 @@ class Rig:
         e.w32(0x38800F70, MASTER)
         e.w32(0x38800F74, MASTER ^ 0x5052534D)
         e.w32(MASTER + 0x94900, AREA)
+        e.w32(0x2405FF54, MASTER)                                    # master_alloc's own copy of it, as at every boot (master.c MB_CACHE)
         e.meter_up()
         self.cnt, self.counting, self.rands = 0, False, 0
         e.uc.hook_add(UC_HOOK_CODE, self._count)
@@ -958,7 +959,8 @@ check("the two spawns store the +0x3c flag as a word (str.w, a zero register): +
       img[0x25318:0x2531C] == bytes.fromhex("c2f86cc0") and img[0x256D4:0x256D8] == bytes.fromhex("c1f86c30"))
 
 # COST, Forward on Stretch Stock (a realistic pad store: 110 entries), over stock's own reader, a later note's trigger
-# (the latches' one-time set-up done). The base (p26) costs 257 over it, trigger and steady alike
+# (the latches' one-time set-up done). The base (p26) costs 257 over it, trigger and steady alike; the limits are 2.10's own counts
+# (266 / 277 / 354, steady 240, the block found by master_alloc's copy of its address) and the margins 2.9 had over its
 FILL = [i for i in range(0x20, 0x200) if i not in (0x14C, 0xF1) and i not in WORDS][:108]
 def store110(words=None):
     ents = [(i, 0) for i in FILL[:54]] + [(0x14C, 0), (0xF1, 0)] + [(i, 0) for i in FILL[54:]]
@@ -969,10 +971,10 @@ def store110(words=None):
     for _ in range(16):
         e.call("stretch_tick")
 res = {}
-for label, words, lim_t, lim_s in (("no Direction word", None, 257 + 45, 257 + 15),
-                                   ("1 word, slice 3 Forward", {0: 0x4}, 257 + 60, 257 + 15),
+for label, words, lim_t, lim_s in (("no Direction word", None, 273, 243),
+                                   ("1 word, slice 3 Forward", {0: 0x4}, 288, 243),
                                    ("8 words, slice 3 Forward", signed({k: 0x55555555 if k else 0x55555515 for k in range(8)}),
-                                    257 + 135, 257 + 15)):
+                                    363, 243)):
     store110(words)
     r.latches_clear()
     r.play(3, 1.0, 2)

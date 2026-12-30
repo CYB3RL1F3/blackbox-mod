@@ -17,7 +17,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*add_child_fn)(void *view, void *child);
 typedef void (*set_label_fn)(void *button, const char *text);

@@ -31,6 +31,7 @@
 #include "padcolour.h"
 #include "slicedir.h"
 #include "saveload.h"
+#include "page2.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*kb_text_fn)(uint8_t *nv, const char *text);
@@ -79,6 +80,8 @@ typedef char *(*strncpy_fn)(char *dst, const char *src, unsigned n);
 #define REF_TAG      0x080eaf38u
 #define MSG_TAG      0x080cfba4u
 #define PADVIEW_ID   0xd814      /* the pad editing view: its pad's id */
+#define PADVIEW_KNOB1 0xa6bc     /* ... the setting of the eight-knob page's first knob */
+#define PADVIEW_PAGE 0xf6cc      /* ... the page it shows: 0 Main, 1 Pos, .. */
 #define PADVIEW_NAME 0xad0       /* ... and the header button with the pad's name */
 #define BTN_ID       0x14
 #define ID_RENAME_PAD 0x7e3      /* ids from 0x187 up reach the app's default case, which ignores them */
@@ -222,29 +225,79 @@ int rn_kb_notify_b2(uint8_t *nv, const void *msg)
 
 /* ---- pads ---- */
 
-/* The pad editing view's header (bl FUN_080a3dec @0x080b89fe): the name, and an id so a tap on it opens the keyboard */
+/* The pad editing view's header (bl FUN_080a3dec @0x080b89fe): the name, and an id so a tap on it opens the keyboard. The
+   knobs are made by then and only the tab bar is left to do: page2.c's second pages finish theirs here */
 void pn_header_b2(uint8_t *btn, const char *text)
 {
     uint8_t *view = btn - PADVIEW_NAME;
     char name[NAME_MAX + 1];
     fw_label(btn, name_get(store_for(*(uint16_t *)(view + PADVIEW_ID) & 0xffu), name) ? name : text);
     *(uint16_t *)(btn + BTN_ID) = ID_RENAME_PAD;
+    p2_built(view);
 }
 
 /* The pad editing view's notify (vtable word 0x080f12b4): a click on the header renames the pad; the Direction row's
-   edit writes its slice's bits (chopmode_b2.c chop_dir_set) */
-int pn_notify_b2(uint8_t *view, const uint16_t *msg)
+   edit writes its slice's bits (chopmode_b2.c chop_dir_set); a tab, a selection, and Main+'s knobs: page2.c (they are the ones
+   up when the eight-knob page's first is Cutoff). Every message of the pad's pages comes here: the rest goes straight on to stock's */
+static __attribute__((noinline)) int pn_click(uint8_t *view, const uint16_t *msg)
 {
-    if ((msg[0] == 1 || msg[0] == 2) && msg[6] == ID_RENAME_PAD) {
+    if (msg[6] == ID_RENAME_PAD) {
         if (msg[0] == 2)
             rn_open_b2(view, *(uint16_t *)(view + PADVIEW_ID) & 0xffu);
         return 0;
     }
-    if ((msg[0] == 0x3c || msg[0] == 0x3d) && *(const uint32_t *)((const uint8_t *)msg + 0x10) == P_DIR)
-                                                     /* a row's new value at +0xc: the two messages stock's notify turns
-                                                        into its 0x6e (0x080b9412 .. 0x080b955c) */
-        chop_dir_set(store_for(*(uint16_t *)(view + PADVIEW_ID) & 0xffu), *(const int32_t *)((const uint8_t *)msg + 0xc));
+    if (msg[0] == 2)
+        p2_click(view, msg[6]);
     return fw_pad_notify(view, msg);
+}
+
+/* a row's new value at +0xc: the two messages stock's notify turns into its 0x6e (0x080b9412 .. 0x080b955c) */
+static __attribute__((noinline)) int pn_dir(uint8_t *view, const uint16_t *msg)
+{
+    chop_dir_set(store_for(*(uint16_t *)(view + PADVIEW_ID) & 0xffu), *(const int32_t *)((const uint8_t *)msg + 0xc));
+    return fw_pad_notify(view, msg);
+}
+
+/* the way there and on: a live edit sends several messages through it, so it costs no more than 2.8's (test_livebench.py) */
+__attribute__((naked)) int pn_notify_b2(uint8_t *view __attribute__((unused)), const uint16_t *msg __attribute__((unused)))
+{
+    __asm__("ldrh r3, [r1]\n"
+            "cmp r3, #0x6e\n"                              /* a knob turned */
+            "beq 1f\n"
+            "bhi 3f\n"
+            "sub r2, r3, #0x3c\n"                          /* 0x3c, 0x3d: a row */
+            "cmp r2, #1\n"
+            "bls 2f\n"
+            "subs r3, #1\n"                                /* 1, 2: a touch */
+            "cmp r3, #1\n"
+            "bls.w %c[click]\n"
+            "0: ldr r3, 4f\n"
+            "bx r3\n"
+            "1: add r2, r0, %[hi]\n"
+            "ldrh r2, [r2, %[lo]]\n"
+            "cmp r2, #0xeb\n"                              /* padfx.h's Cutoff */
+            "beq.w %c[knob]\n"
+            "b 0b\n"
+            "2: ldr r2, [r1, #16]\n"
+            "cmp r2, %[dir]\n"
+            "beq.w %c[row]\n"
+            "b 0b\n"
+            "3: cmp.w r3, #0x14e\n"                        /* another knob or row selected: only Main+'s and the Pos page's */
+            "bne 0b\n"                                    /* have something of ours to say (page2.c selected) */
+            "add r2, r0, %[phi]\n"
+            "ldr r3, [r2, %[plo]]\n"
+            "cmp r3, #1\n"
+            "beq.w %c[select]\n"
+            "add r2, r0, %[hi]\n"
+            "ldrh r2, [r2, %[lo]]\n"
+            "cmp r2, #0xeb\n"
+            "beq.w %c[select]\n"
+            "b 0b\n"
+            ".balign 4\n"
+            "4: .word %c[stock]\n"
+            :: [hi] "i" (PADVIEW_KNOB1 & ~0xfff), [lo] "i" (PADVIEW_KNOB1 & 0xfff), [knob] "i" (p2_knob), [select] "i" (p2_select),
+            [phi] "i" (PADVIEW_PAGE & ~0xfff), [plo] "i" (PADVIEW_PAGE & 0xfff), [dir] "i" (P_DIR),
+            [row] "i" (pn_dir), [click] "i" (pn_click), [stock] "i" (0x080b9405));
 }
 
 /* What a pad shows in place of stock's text (its sample's name, "   " when empty): its name, or for an empty

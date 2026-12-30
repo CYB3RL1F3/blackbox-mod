@@ -167,7 +167,7 @@ def finish(limit=400, each=None):
 
 
 def save(rc, stem="x", folder="0:\\Clips"):
-    r = tcall(sym("sl_save"), 0, pid(rc), _str(0x900, folder), _str(0xA00, stem))   # noqa: F821
+    r = tcall(sym("sl_save"), 0, pid(rc), _str(0x900, folder), _str(0xA00, stem), 1)   # SL_KEEP  # noqa: F821
     if r != WAIT:
         return r, None
     r = finish()

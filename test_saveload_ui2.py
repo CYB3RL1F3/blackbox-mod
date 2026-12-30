@@ -16,7 +16,7 @@ import time
 from unicorn import UC_HOOK_CODE
 
 import test_saveload_ui as T
-from test_saveload_ui import BROWSER, GRID, GRID_LOAD, OK, REC, SCRATCH, WAVE, PADEDIT, Unit, check, clip
+from test_saveload_ui import BROWSER, GRID, OK, REC, SCRATCH, WAVE, PADEDIT, Unit, check, clip
 
 STOCK = (0x080B3195, 0x080B2E29)                              # the browser view's notify and messages
 
@@ -154,8 +154,9 @@ def main():
     b.uc.hook_add(UC_HOOK_CODE, lambda uc, a, s, d: ran.append(a) if len(ran) < 5 else None, begin=0x08100000, end=0x081FFFFF)
     b.uc.ctl_flush_tb()
     b.goto(0x2C)
-    grid = (b.label(b.gui + GRID_LOAD), {b.r32(b.gui + GRID + 0x1B08 + r * 0x610 + c * 0x184) for r in range(4) for c in range(4)})
-    b.on(b.gui + GRID_LOAD, 6)
+    blank = b.gui + GRID + 0x3D5C + 0x214                     # stock's first button, over its UNDO, CLR and OFF
+    grid = ([b.label(b.gui + GRID + 0x3D5C + o) for o in (0x214, 0xD4, 0x174, 0x34)], {b.r32(b.gui + GRID + 0x1B08 + r * 0x610 + c * 0x184) for r in range(4) for c in range(4)})
+    b.on(blank, 6)
     grid += (b.screen(),)
     b.record(3, 3)
     labels = sorted(b.label(k) for k in b.kids(b.gui + REC + 0x34))
@@ -166,9 +167,9 @@ def main():
     b.tap(60, 201, 3)
     pops = [b.r32(b.gui + o) for o in (WAVE + 0x23FC, PADEDIT + 0xE3BC)]
     nine = [b.label(k) for k in b.kids(b.gui + WAVE + 0x23FC)]
-    check("bank 2 erased: the browser's handlers, both Mode lists and every grid cell are stock's; the grid's button is "
-          "blank and does nothing; nine modes, no CLIP; not one instruction of bank 2",
-          grid == ("", {0x080F1698}, 0x2C) and not {"CLIP", "SAVE"} & set(labels) and br == STOCK + (8,)
+    check("bank 2 erased: the browser's handlers, both Mode lists and every grid cell are stock's; the grid's buttons "
+          "are stock's, the blank one does nothing; nine modes, no CLIP; not one instruction of bank 2",
+          grid == (["", "UNDO", "CLR", "OFF"], {0x080F1698}, 0x2C) and not {"CLIP", "SAVE"} & set(labels) and br == STOCK + (8,)
           and pops == [0x080F1458] * 2 and len(nine) == 9 and "SAVE" not in nine and not ran,
           (grid, labels, [hex(x) for x in br], [hex(x) for x in pops], nine, [hex(x) for x in ran]))
     bad = [x.s.b.crashes for x in (u, ref, b) if x.s.b.crashes]

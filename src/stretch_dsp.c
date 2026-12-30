@@ -524,7 +524,10 @@ static int kf_analyse_to(struct str_seg *g, const struct str_src *src, int32_t n
     uint32_t q = need < 0 ? 0 : (uint32_t)need << 8;
     int sets = src->stereo ? 2 : 1;
     for (;;) {
-        int ok = g->kf.an >= src->len;
+        /* a keyframe comes every KF_GAP frames at least, so past need + 2 of those there is one in every set; but the
+           positions (frame << 8) wrap at frame 2^24 (5 min 49 s): none is past q again, and the block read on to the
+           file's end */
+        int ok = g->kf.an >= src->len || g->kf.an > need + 2 * KF_GAP;
         if (!ok) {
             ok = 1;
             for (int s = 0; s < sets; s++)
@@ -1016,6 +1019,46 @@ static void fetch_glitch(const struct str_src *s, const struct str_dir *ds, floa
     }
 }
 
+/* Reverse, live: n frames of v from pos. Frame v is the file's ws + (ms - v - ws) mod (we - ws): backwards, and past the clip's
+   first frame on from its last one. That joint is smoothed: the difference between the two frames that meet there is added and
+   let down over SLIP_D frames (nothing on a perfect loop), but not before frame q0 (a note that starts there has nothing to
+   join). me: the file's length. A Slicer's window is no end of anything: past the file it is silent, as Reversed is */
+#define SLIP_D 128
+#define SLIP_F 256               /* a turn: a fade of so many frames (5.3 ms), as long as stock's between two slices */
+#define SLIP_ALL 0x20000000      /* a Slicer's window: - this .. this */
+#define DIR_SLIP 4               /* (struct str_dir dir, in one the code below builds itself; DIR_FWD there: the file as it is) */
+static void fetch_slip(const struct str_src *s, float *l, float *r, int n, int32_t pos)
+{
+    const int32_t L = s->we - s->ws;                 /* (2 or more: slip_read) */
+    const int D = L < 2 * SLIP_D ? L / 2 : SLIP_D;
+    struct str_src p = *s;
+    p.lo = 0;
+    p.len = s->me;
+    for (int k = 0; k < n;) {
+        const int32_t v = pos + k;
+        int32_t o = (s->ms - v - s->ws) % L;
+        if (o < 0) o += L;
+        const int run = o + 1 < n - k ? o + 1 : n - k, j = L - 1 - o;      /* j: frames since the joint */
+        float *a = l + k, *b = r ? r + k : 0;
+        fw_src_fetch(&p, a, b, run, s->ws + o - run + 1);
+        rev_words(a, run);
+        if (b) rev_words(b, run);
+        if (j < D && v >= s->q0) {
+            float x[2] = {0.0f, 0.0f}, y[2] = {0.0f, 0.0f};
+            fw_src_fetch(&p, &x[0], r ? &x[1] : 0, 1, s->ws);
+            fw_src_fetch(&p, &y[0], r ? &y[1] : 0, 1, s->we - 1);
+            const float inv = 1.0f / (float)D, dl = (x[0] - y[0]) * inv, dr = (x[1] - y[1]) * inv;
+            const int e = D - j < run ? D - j : run;
+            for (int i = 0; i < e; i++) {
+                const float g = (float)(D - j - i);
+                a[i] += dl * g;
+                if (b) b[i] += dr * g;
+            }
+        }
+        k += run;
+    }
+}
+
 static uint32_t dir_roll(struct str_bank *b)
 {
     uint32_t x = b->rng;
@@ -1040,18 +1083,18 @@ static const uint8_t dir_wk[0x80] = {
 
 /* The pad's word k (0 = none). Only stock's defaults add to a pad's store (every stock store_add is in the defaults
    FUN_08093f20 / FUN_08094xxx, after the re-default's reset) and a Direction word is added after them (chopmode_b2.c
-   chop_dir_set, eqx.c's load), so a store's words are the run of Direction words at its end: read back from the end
-   while the entries are words (a store with none stops at its last entry, one test). Raw copies keep the order. */
+   chop_dir_set, eqx.c's load) - the pad filter's and delay's settings go in front of them (padfx.c pf_ensure) - so a
+   store's words are the run of Direction words at its end: read back from the end while the entries are words (a store
+   with none stops at its last entry, one test). Raw copies keep the order. */
 static inline __attribute__((always_inline)) uint32_t dir_word(const uint8_t *store, int k)
 {
-    const uint16_t *en = *(const uint16_t *const *)(store + 4);
-    unsigned c = *(const uint16_t *)(store + 10);
-    while (c--) {
-        unsigned t = (unsigned)en[c * 4] - DIR_WK0, w;
+    const uint16_t *en = *(const uint16_t *const *)(store + 4), *e = en + 4u * *(const uint16_t *)(store + 10);
+    while (e != en) {
+        unsigned t = (unsigned)*(e -= 4) - DIR_WK0, w;
         if (t >= 0x80u || !(w = dir_wk[t]))
             return 0;
         if ((int)w == k + 1)
-            return *(const uint32_t *)(en + c * 4 + 2);
+            return *(const uint32_t *)(e + 2);
     }
     return 0;
 }
@@ -1128,9 +1171,13 @@ static inline __attribute__((always_inline)) const struct str_dir *dir_latch(str
 static void dir_fetch(const struct str_dir *ds, void *obj, int32_t len, int stereo, float *l, float *r, int n,
                       int32_t pos)
 {
-    struct str_src s = {obj, 0, len, stereo, fw_src_fetch, 0, ds->s, ds->e < len ? ds->e : len};   /* a latch whose
+    struct str_src s = {obj, 0, len, stereo, fw_src_fetch, 0, ds->s, ds->e < len ? ds->e : len, 0, 0, 0};   /* a latch whose
                                                        file got shorter reads nothing past the file's end */
-    if (ds->dir == DIR_REV) fetch_rev(&s, l, stereo ? r : 0, n, pos);
+    if (ds->dir == DIR_SLIP) {                       /* a Clip's Reverse: s, e the clip, l the centre, slice q0 */
+        s.ms = ds->l; s.ws = ds->s; s.we = ds->e; s.q0 = ds->slice;
+        fetch_slip(&s, l, stereo ? r : 0, n, pos);
+    } else if (ds->dir == DIR_FWD) fw_src_fetch(&s, l, stereo ? r : 0, n, pos);
+    else if (ds->dir == DIR_REV) fetch_rev(&s, l, stereo ? r : 0, n, pos);
     else fetch_glitch(&s, ds, l, stereo ? r : 0, n, pos);
 }
 
@@ -1194,8 +1241,8 @@ static int dir_read(struct str_bank *b, uint8_t *pad, void *obj, const struct st
  * Two kinds of slice: a Clip pad's grid slice (Sync on, n slices: sized from pad+0x1fc / 0x204), and a marker slice
  * (Slicer with Sync on, Clip on Sync = Slice: sized by stock at the spawn, recorded by stretch.c mk_spawn).
  */
-int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int n, int *used, float *frac, void *out,
-             void **result)
+static inline __attribute__((always_inline)) int str_clip_m(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int n, int *used, float *frac,
+                      void *out, void **result, struct slip_map *mp, const struct slip_map *from)
 {
     struct str_bank *b = (struct str_bank *)mem;
     if (model >= STR_MODELS || !(rate > 0.0f) || n <= 0)
@@ -1216,6 +1263,8 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
             m = c;
         if (pad[PAD_SLICER])
             ds = dir_latch(b, pad, seg, q, d / 0x70, pos, *frac, rate, obj);
+        if (mp && mp->on)
+            ds = 0;                                  /* Reverse on: the slice's own Direction waits */
     }
     if (ds && (ds->dir == DIR_GLITCH || !m))
         return dir_read(b, pad, obj, ds, rate, pos, n, used, frac, out, result);   /* Glitch bypasses the models */
@@ -1272,12 +1321,13 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
         return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;
     b->seq++;
     /* this segment's slot: the one that has it, else the stalest free one */
+    const uint8_t *key = seg + (mp ? mp->tag : 0);   /* while a turn fades, the segment has two slots */
     int k = -1, oldest = -1;
     uint32_t age = 0;
     for (int i = 0; i < STR_SLOTS; i++) {
         struct str_own *o = &b->own[i];
         uint32_t a = o->seg ? b->seq - o->seq : 0xffffffffu;   /* never used = the stalest */
-        if (o->seg == seg && a < STR_STALE) { k = i; break; }
+        if (o->seg == key && a < STR_STALE) { k = i; break; }
         if (a >= STR_STALE && a >= age) { age = a; oldest = i; }
     }
     struct str_own *o;
@@ -1296,13 +1346,28 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
         if (k < 0)
             return quiet ? str_quiet(out, obj, rate, n, used, frac, result) : STOCK_OR_DIR;   /* every slot busy: stock */
         o = &b->own[k];
-        o->seg = seg;
+        o->seg = key;
         o->slice = slice;
         o->model = (uint8_t)model;
         o->stock = (uint8_t)(pos - start > 2 || start - pos > 2);   /* joined mid-slice (model switched on): stock
                                                                        until the next slice */
         b->st[k].magic = 0;
         o->start = pos;
+        if (from)                                    /* a turn: a new run of the model from the place it had reached */
+            for (int i = 0; i < STR_SLOTS; i++) {
+                const struct str_own *w = &b->own[i];
+                if (w->seg != seg + from->tag || b->seq - w->seq >= STR_STALE || w->next != pos || w->slice != slice ||
+                    w->stock)
+                    continue;
+                o->start = w->start + (int32_t)((float)b->st[i].t * ref);
+                o->stock = 0;
+                o->model = w->model;
+                model = w->model;
+                span -= (float)(o->start - start);
+                if (span < 1.0f) span = 1.0f;
+                mp->c = 2 * o->start - 1;
+                break;
+            }
         if (o->stock) {
             o->next = pos + (int32_t)(*frac + (float)n * rate);
             o->seq = b->seq;
@@ -1312,8 +1377,14 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
     o->seq = b->seq;
     uint32_t t0 = DWT_CYCCNT;
     struct str_src src = { obj, lo, hi, fw_src_stereo(obj), ds ? fetch_rev : fw_src_fetch, b->prof, ds ? ds->s : 0,
-                           ds ? (ds->e < len ? ds->e : len) : 0 };    /* ds here: Reversed (Glitch went to dir_read);
-                                                                         never past the file's end */
+                           ds ? (ds->e < len ? ds->e : len) : 0, 0, 0, 0 };    /* ds here: Reversed (Glitch went to
+                                                                         dir_read); never past the file's end */
+    if (mp && mp->on) {
+        src.lo = -0x40000000;
+        src.len = 0x40000000;
+        src.fetch = fetch_slip;
+        src.ms = mp->c; src.ws = mp->s; src.we = mp->e; src.q0 = mp->q0; src.me = len;
+    }
     float *ol, *orr = 0;
     if (src.stereo) fw_buf_pair(out, &ol, &orr);
     else ol = fw_buf_mono(out);
@@ -1328,14 +1399,20 @@ int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int
     *result = out;
     return 1;
 }
+int str_clip(uint8_t *mem, uint8_t *pad, int model, float rate, int32_t pos, int n, int *used, float *frac, void *out,
+             void **result)
+{
+    return str_clip_m(mem, pad, model, rate, pos, n, used, frac, out, result, 0, 0);
+}
 /* stretch.c bank(), as bank 2 finds the area: master.c master_block (od.c bkp_enable, then the block's check) and the
    area's word in it; an area not set up yet is cleared here exactly as bank() clears it */
-#define RCC_AHB4ENR_B2 (*(volatile uint32_t *)0x580244e0u)
+#define PWR_RCC_B2 ((volatile uint32_t *)0x58024400u)
+#define RCC_AHB4ENR_B2 (r[0xe0 / 4])
 #define BKPRAMEN_B2    (1u << 28)
-#define PWR_CR1_B2     (*(volatile uint32_t *)0x58024800u)
+#define PWR_CR1_B2     (r[0x400 / 4])
 #define DBP_B2         (1u << 8)
 #define STR_BYTES_B2   ((sizeof(struct str_bank) + 0xfffu) & ~0xfffu)
-static struct str_bank *str_bank_b2(void)
+static __attribute__((noinline)) void bank_power(volatile uint32_t *r)
 {
     if (!(RCC_AHB4ENR_B2 & BKPRAMEN_B2)) {
         RCC_AHB4ENR_B2 |= BKPRAMEN_B2;
@@ -1343,30 +1420,295 @@ static struct str_bank *str_bank_b2(void)
     }
     if (!(PWR_CR1_B2 & DBP_B2))
         PWR_CR1_B2 |= DBP_B2;
+}
+static __attribute__((noinline)) void bank_setup(struct str_bank *b)
+{
+    uint32_t *w = (uint32_t *)b;
+    for (unsigned i = 0; i < ((uint8_t *)b->scratch - (uint8_t *)b) / 4; i++)
+        w[i] = 0;
+    for (int i = 0; i < STR_SLOTS; i++)
+        b->st[i].magic = 0;
+    for (int q = 0; q < 16; q++)
+        for (int i = 0; i < 4; i++)
+            b->mk[q][i].kind = MK_NONE;
+    b->cj.state = CHOP_IDLE;
+    b->cr.op = CHOP_OP_NONE;
+    b->cr.phase = CHOP_PH_IDLE;
+    b->tj.state = TEMPO_IDLE;
+    b->tj.req = b->tj.served = 0;
+    b->magic = STR_BANK_MAGIC;
+}
+static inline __attribute__((always_inline)) struct str_bank *str_bank_b2(void)
+{
     uint8_t *m = master_block_b2();
-    if (!m)
-        return 0;
+    if (__builtin_expect(!m, 0)) {
+        bank_power(PWR_RCC_B2);
+        if (!(m = master_block_b2()))
+            return 0;
+    }
     uint32_t a = *(volatile uint32_t *)(m + STR_PTR_OFFSET);
     if (a < 0xc0000000u || a > 0xc4000000u - STR_BYTES_B2)
         return 0;
     struct str_bank *b = (struct str_bank *)a;
-    if (b->magic != STR_BANK_MAGIC) {
-        uint32_t *w = (uint32_t *)b;
-        for (unsigned i = 0; i < ((uint8_t *)b->scratch - (uint8_t *)b) / 4; i++)
-            w[i] = 0;
-        for (int i = 0; i < STR_SLOTS; i++)
-            b->st[i].magic = 0;
-        for (int q = 0; q < 16; q++)
-            for (int i = 0; i < 4; i++)
-                b->mk[q][i].kind = MK_NONE;
-        b->cj.state = CHOP_IDLE;
-        b->cr.op = CHOP_OP_NONE;
-        b->cr.phase = CHOP_PH_IDLE;
-        b->tj.state = TEMPO_IDLE;
-        b->tj.req = b->tj.served = 0;
-        b->magic = STR_BANK_MAGIC;
-    }
+    if (__builtin_expect(b->magic != STR_BANK_MAGIC, 0))
+        bank_setup(b);
     return b;
+}
+
+/* ---------------------------------------------------------------- Reverse, live (slip.h), 2.11
+ * While Reverse is on a segment reads the file's frame c - v (fetch_slip). c is set where it turned, so that it goes back from
+ * what was sounding, and every later slice of the note uses it too. Off again: v, where the clip would be. Every change is a
+ * fade of SLIP_F frames between the two reads of the same moment; one that comes during a fade waits for its end.
+ * A note that starts On: c = 2 x its start - 1, the clip from its last frame down (a turn at its start gives the same).
+ * A Slicer's slice that starts On: from its own last frame down, as the Direction Reversed; its Direction is there again
+ * when it is Off. One turned On in its first 4 blocks: the same, from where that would be by then.
+ */
+#define PAD_LAY      0x260       /* + 0x410: the two layers (notes) */
+#define LAY_STEP     0x410
+#define LAY_LIST     0xc8        /* their segments (4 ints), + 0xd8 of them */
+#define LAY_NOTE     0xe0        /* s64: when the note started */
+#define SEG_WAIT     0x20        /* frames until it begins (Launch Quant) */
+#define SEG_HOLD     0x28        /* frames until stock lets the slice go; 0: it goes */
+int rv_side(unsigned p, const uint8_t *B, unsigned L, struct slip_lay *y, int start);     /* revmod.c: 1 backwards, 0 the clip (the slice) as it is */
+
+/* one side of a turn, or all of a read: map mp of the segment. from: the first read after a turn away from it. must: stock's
+   own read is given here too (a fade needs it), else -1 = stock reads it */
+static int slip_side(struct str_bank *b, uint8_t *pad, int q, int model, struct slip_map *mp, const struct slip_map *from,
+                     int must, float rate, int32_t pos, int n, int *used, float *frac, void *out, void **result)
+{
+    uint8_t *seg = (uint8_t *)frac - 0x1c;
+    const int si = (int)((uint32_t)(seg - (pad + PAD_SEG)) / 0x70u);
+    if (model | seg[SEG_FOLD]) {
+        int r = str_clip_m((uint8_t *)b, pad, model, rate, pos, n, used, frac, out, result, mp, from);
+        if (r > 0)
+            return r;
+    }
+    struct str_dir d;
+    const struct str_dir *ds = &d;
+    if (mp->on) {
+        d.dir = DIR_SLIP;
+        d.s = mp->s;
+        d.e = mp->e;
+        d.l = mp->c;
+        d.slice = mp->q0;
+    } else if (pad[PAD_SLICER] && b->dhot[q] >> si & 1)
+        ds = &b->dl[q][si];
+    else if (!must)
+        return -1;
+    else {
+        d.dir = DIR_FWD;
+        d.s = 0;
+        d.e = 0x7fffffff;
+    }
+    return dir_read(b, pad, *(void **)(pad + PAD_SOURCE), ds, rate, pos, n, used, frac, out, result);
+}
+
+/* a clip with no usable selection: the whole file, as stock (clipsel.c) */
+static inline __attribute__((always_inline)) void slip_window(const uint8_t *pad, int32_t len, int32_t *S, int32_t *E)
+{
+    *S = *(const int32_t *)(pad + PAD_SEL_S);
+    *E = *(const int32_t *)(pad + PAD_SEL_E);
+    if (*S < 0 || *E > len || *E - *S < 2) {
+        *S = 0;
+        *E = len;
+    }
+}
+static int32_t back(int32_t frame, int32_t by, int32_t lo) { return frame - lo > by ? frame - by : lo; }
+
+/* a read of a pad whose bit is in aud.slip */
+static __attribute__((noinline)) int slip_read(struct str_bank *b, uint8_t *pad, int q, int model, float rate, int32_t pos,
+                                               int n, int *used, float *frac, void *out, void **result)
+{
+    uint8_t *seg = (uint8_t *)frac - 0x1c;
+    const uint32_t dd = (uint32_t)(seg - (pad + PAD_SEG));
+    void *obj = *(void **)(pad + PAD_SOURCE);
+    if (dd > 3 * 0x70 || dd % 0x70 || !(rate > 0.0f) || n <= 0 || n > 128 || !obj)
+        return -1;
+    struct slip_bank *z = (struct slip_bank *)b->slp;
+    const int si = (int)(dd / 0x70), slicer = pad[PAD_SLICER];
+    const int32_t len = fw_src_len(obj);
+    if (len < 2)
+        return -1;
+    int32_t S = -SLIP_ALL, E = SLIP_ALL;
+    if (!slicer)
+        slip_window(pad, len, &S, &E);
+    const uint8_t *lay = pad + PAD_LAY + LAY_STEP;
+    int ly = 0;
+    for (int i = 0; i < *(const int32_t *)(lay + LAY_LIST + 16) && i < 4; i++)
+        ly |= *(const int32_t *)(lay + LAY_LIST + 4 * i) == si;
+    if (!ly)
+        lay = pad + PAD_LAY;
+    struct slip_seg *g = &z->p[q].g[si];
+    struct slip_lay *y = &z->p[q].lay[ly];
+    const uint32_t note = *(const uint32_t *)(lay + LAY_NOTE);
+    const int first = !seg[SEG_MARK], start = first && (slicer || y->note != note);     /* the note's start (a Slicer: every slice's) */
+    const int want = rv_side((unsigned)q, pad, (unsigned)ly, y, start);
+    int turned = 0;
+    if (first) {                                     /* a spawn's first read: stock fades it in, nothing to join */
+        int32_t q0 = -0x7fffffff;
+        if (slicer)
+            dir_latch(b, pad, seg, q, si, pos, *frac, rate, obj);
+        seg[SEG_MARK] = 1;
+        if (start) {
+            y->note = note;
+            y->on = (uint32_t)want;
+            y->c = 2 * pos - 1;
+            q0 = pos + 256;
+            if (slicer) {
+                const int32_t sl = *(int32_t *)(seg + SEG_SLICE), cnt = *(int32_t *)(pad + PAD_NSLICES);
+                const int32_t *list = *(const int32_t *const *)(pad + PAD_SLICES);
+                if (list && (uint32_t)sl < (uint32_t)cnt && list[sl] == pos)
+                    y->c = pos + (sl + 1 < cnt ? list[sl + 1] : len) - 1;
+            }
+        } else if ((uint32_t)want != y->on) {        /* turned in the very block a slice starts */
+            y->on = (uint32_t)want;
+            y->c = 2 * (pos - (int32_t)((float)(128 - n) * rate)) - 1;
+        }
+        g->now = (struct slip_map){y->c, S, E, q0, (uint8_t)y->on, 0};
+        g->fading = 0;
+        turned = 1;
+    } else if (!g->fading) {
+        if (want != g->now.on) {
+            g->was = g->now;
+            /* (a slice that has just begun: itself from its end, not back into the one before) */
+            const int own = slicer && z->beat - y->beat <= 4u && *(int32_t *)(seg + SEG_HOLD) != 0;
+            g->now = (struct slip_map){own ? g->was.c : 2 * pos - 1, S, E, -0x7fffffff, (uint8_t)want, g->was.tag ^ 1};
+            g->fading = 1;
+            g->w = 0;
+            turned = 2;
+        } else if (g->now.on && (g->now.s != S || g->now.e != E)) {   /* the clip's bounds edited: what sounds stays */
+            const int32_t L0 = g->now.e - g->now.s;
+            int32_t o = (g->now.c - pos - g->now.s) % L0;
+            if (o < 0) o += L0;
+            o += g->now.s;                           /* the file's frame that comes next */
+            if (o >= S && o < E) {
+                g->now.c = o + pos;
+                g->now.s = S;
+                g->now.e = E;
+            } else {
+                g->was = g->now;
+                g->now = (struct slip_map){g->now.c, S, E, -0x7fffffff, 1, g->was.tag ^ 1};
+                g->fading = 1;
+                g->w = 0;
+            }
+        }
+    }
+    int r;
+    if (!g->fading)
+        r = slip_side(b, pad, q, model, &g->now, 0, 0, rate, pos, n, used, frac, out, result);
+    else {
+        const float f0 = *frac;
+        const int u0 = *used;
+        float *l, *rr = 0;
+        r = slip_side(b, pad, q, model, &g->was, 0, 1, rate, pos, n, used, frac, out, result);
+        if (r != 1)
+            return r;
+        if (fw_src_stereo(obj)) fw_buf_pair(out, &l, &rr);
+        else l = fw_buf_mono(out);
+        for (int k = 0; k < n; k++) {
+            z->mix[0][k] = l[k];
+            if (rr) z->mix[1][k] = rr[k];
+        }
+        *frac = f0;
+        *used = u0;
+        r = slip_side(b, pad, q, model, &g->now, turned == 2 ? &g->was : 0, 1, rate, pos, n, used, frac, out, result);
+        if (r != 1)
+            return r;
+        for (int k = 0; k < n; k++) {
+            float a = (float)(g->w + k + 1) * (1.0f / (float)SLIP_F);
+            if (a >= 1.0f) break;
+            a = a * a * (3.0f - 2.0f * a);
+            l[k] = z->mix[0][k] + (l[k] - z->mix[0][k]) * a;
+            if (rr) rr[k] = z->mix[1][k] + (rr[k] - z->mix[1][k]) * a;
+        }
+        g->w += n;
+        if (g->w >= SLIP_F) {                        /* done: the model slot it came from is free, the new one the segment's */
+            g->fading = 0;
+            for (int i = 0; i < STR_SLOTS; i++) {
+                struct str_own *o = &b->own[i];
+                if (o->seg == seg + g->was.tag) o->seg = 0;
+                else if (o->seg == seg + g->now.tag) o->seg = seg;
+            }
+            g->now.tag = 0;
+        }
+    }
+    /* the layer follows its newest slice (one that still holds): the slices to come take its centre */
+    if (turned == 2 && *(int32_t *)(seg + SEG_HOLD) != 0) {
+        y->on = g->now.on;
+        y->c = g->now.c;
+    }
+    if (turned || !((z->beat + (unsigned)(q * 4 + si)) & 7u)) {   /* the card: what comes next both ways is asked for, 21 ms apart */
+        const int32_t lo = slicer ? 0 : S;
+        int32_t o = pos;                             /* the file's frame that sounds */
+        if (g->now.on) {
+            o = g->now.c - pos;
+            if (!slicer) {
+                o = (o - S) % (E - S);
+                o += o < 0 ? E : S;
+            }
+        }
+        fw_hint(obj, back(o, 0x6000, lo));
+        if (!slicer && o - S < 0x6000)
+            fw_hint(obj, back(E, 0x4000, S));
+        if (g->now.on)
+            fw_hint(obj, pos);
+    }
+    return r;
+}
+
+/* revmod.c rv_block, once a block before its notes: pad q (its Clip / Slicer part) has slots on Reverse, or its row is On
+   (on), or not any more. mem: struct slip_bank. -> 1: not done with it (it is, once nothing is backwards or fading). pad 0: the
+   pad does not play with that part any more: done with it now */
+int slip_pad(void *mem, uint32_t beat, unsigned q, uint8_t *pad, int on)
+{
+    struct str_bank *b = str_bank_b2();
+    struct slip_bank *z = (struct slip_bank *)mem;
+    if (!b)
+        return 0;
+    if (b->slmagic != SLIP_MAGIC || b->slp != (uint32_t)mem) {     /* (what the power-on left is noise) */
+        if (!on)
+            return 0;
+        b->aud.slip = 0;
+        b->slp = (uint32_t)mem;
+        b->slmagic = SLIP_MAGIC;
+    }
+    z->beat = beat;
+    const unsigned bit = 1u << q;
+    struct slip_pad *s = &z->p[q];
+    if (!on) {
+        unsigned busy = 0;
+        if (!(b->aud.slip & bit))
+            return 0;
+        for (unsigned i = 0; pad && i < 4u; i++)
+            busy |= pad[PAD_SEG + i * 0x70u] && (s->g[i].now.on | s->g[i].fading);
+        if (!busy)
+            b->aud.slip &= (uint16_t)~bit;
+        return (int)busy;
+    }
+    if (!(b->aud.slip & bit)) {                      /* the pad's first: its notes go on as they are, until rv_side says else */
+        if (b->dmagic != DIR_MAGIC)
+            dir_init(b);
+        for (unsigned i = 0; i < 4u; i++) {
+            uint8_t *seg = pad + PAD_SEG + i * 0x70u;
+            if (seg[SEG_ACTIVE] && !pad[PAD_SLICER] && *(int32_t *)(seg + SEG_WAIT) <= 0)
+                seg[SEG_MARK] = 1;                   /* (a Slicer's reads mark theirs; one that has not begun is a new one) */
+            s->g[i].now.on = s->g[i].now.tag = s->g[i].fading = 0;
+        }
+        for (unsigned i = 0; i < 2u; i++) {
+            s->lay[i].note = *(uint32_t *)(pad + PAD_LAY + i * LAY_STEP + LAY_NOTE);
+            s->lay[i].on = s->lay[i].held = 0;
+            s->lay[i].beat = beat - 4u;
+        }
+        b->aud.slip |= (uint16_t)bit;
+    }
+    void *obj = *(void **)(pad + PAD_SOURCE);
+    if (!((beat + q * 4u) & 63u) && obj && !pad[PAD_SLICER]) {     /* at rest too: the clip's two ends stay loaded */
+        int32_t S, E;
+        slip_window(pad, fw_src_len(obj), &S, &E);
+        fw_hint(obj, S);
+        fw_hint(obj, back(E, 0x4000, S));
+    }
+    return 1;
 }
 
 /*
@@ -1381,12 +1723,21 @@ int str_read_b2(float rate, uint8_t *pad, int32_t pos, int n, int *used, float *
     if (!b)
         return -1;
     uint32_t id = *(const uint32_t *)(pad + 0x18);       /* col | row << 8 */
-    unsigned q = ((id >> 8) & 3) * 4 + (id & 3);
+    unsigned q = (id | id >> 6) & 15u;                   /* row x 4 + column */
     int model = b->model[q];
     /* frac = &seg->frac (seg + 0x1c, see below): a note a model read folded (seg + SEG_FOLD) goes on through str_clip
        on Stock too, for its quiet tail past the source end (owner 25 Dec: +2 instructions a Stock read at most) */
-    if ((model | ((const uint8_t *)frac)[SEG_FOLD - 0x1c]) != 0)
+    const unsigned slip = b->aud.slip;
+    if ((model | ((const uint8_t *)frac)[SEG_FOLD - 0x1c] | slip) != 0) {
+        if (slip) {
+            if (slip >> q & 1u)
+                return slip_read(b, pad, (int)q, model, rate, pos, n, used, frac, out, result);
+            if ((model | ((const uint8_t *)frac)[SEG_FOLD - 0x1c]) == 0)
+                goto stock;
+        }
         return str_clip((uint8_t *)b, pad, model, rate, pos, n, used, frac, out, result);
+    }
+stock:
     if (!pad[PAD_SLICER])
         return -1;
     /* frac is the reading segment's + 0x1c: this hook's one caller is stock's segment render (BL @0x08066622,

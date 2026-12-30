@@ -1,7 +1,7 @@
 """The .clip / .seq screens (src/saveload_ui.c), third part: one round of each kind with nothing answered by the test. The
 screens, the engine side (saveload.c, clipfile.c, seqfile.c), stock's FatFs and an exFAT card in memory (cardrig.py), driven
 with fingers only: the rig is test_saveload_ui.py's, its stand-ins for the card's listing and for the engine side left out.
-Checked: a pad with a WAV saved from its Mode list and a second time (" 2"), the messages, the files on the card; CLIP on an
+Checked: a pad with a WAV saved from its Mode list and a second time (the question: KEEP BOTH, " 2"; then REPLACE and CANCEL), the messages, the files on the card; CLIP on an
 empty pad's Record page lists them, LOAD puts one on the pad and opens its Waveform screen; Rename and Delete on the card;
 the WAV gone from the card: the message, the pad empty as before; a project's own files not in either list. A sequence
 saved from the roll, loaded on another cell from the grid's LOAD.
@@ -52,17 +52,49 @@ def main():
     u.on(u.gui + REC + 0x97C, 20)
     u.pick("\\Loops"), u.head(4, 20)
     u.pick("My.loop.wav"), u.head(4, 40)
-    said = []
-    for _ in range(2):
+    said, on_card = [], []
+
+    def save(answer=None):
+        ends = lambda: u.until(lambda: (u.lines() or [""])[0].startswith(("Saved", "Not", "Busy")) or u.buttons())
         u.tap(60, 201, 3)
         u.on(pop + 0x34 + 9 * 0xA0)
         u.tap(285, 201, 2)
-        u.until(lambda: (u.lines() or [""])[0].startswith(("Saved", "Not", "Busy")))
+        ends()
+        if answer:
+            said.append((u.screen(), u.lines(), sorted(u.buttons())))
+            on_card.append(u.names_on_card("\\Clips"))
+            u.answer(answer, 2)
+            if answer != "CANCEL":
+                ends()
         said.append((u.screen(), u.lines()))
+        on_card.append(u.names_on_card("\\Clips"))
         u.tap(300, 5, 3)
-    check("a pad saved twice from its Mode list: \\Clips made, My loop.clip and My loop 2.clip on the card, each named on "
-          "the screen", said == [(6, ["Saved: My loop.clip"]), (6, ["Saved: My loop 2.clip"])]
-          and u.names_on_card("\\Clips") == ["My loop 2.clip", "My loop.clip"] and u.card.check(), (said, list(u.card.tree())))
+    save()
+    save("KEEP BOTH")
+    asked = (6, ["My loop.clip", "exists already"], ["CANCEL", "KEEP BOTH", "REPLACE"])
+    one, two = ["My loop.clip"], ["My loop 2.clip", "My loop.clip"]
+    check("a pad saved twice from its Mode list: \\Clips made, My loop.clip; the second time it asks, nothing written; KEEP BOTH: "
+          "My loop 2.clip beside it, each named on the screen", said == [(6, ["Saved: My loop.clip"]), asked, (6, ["Saved: My loop 2.clip"])]
+          and on_card == [one, one, two] and u.card.check(), (said, on_card, list(u.card.tree())))
+    said.clear(), on_card.clear()
+    st = u.store(0, 0)
+    IDS = {}
+    for p in range(0x1F4):
+        a = u.s.call(0x0808E33C, p, on="gui")[1]
+        if a:
+            IDS.setdefault(u.cstr(a), p)
+    gain = u.s.call(0x08093E9C, st, IDS["gaindb"])[1]
+    u.s.setting(st, IDS["gaindb"], gain - 3000)               # (another content than the file's)
+    was = dict(u.card.tree())
+    save("CANCEL")
+    cancelled = dict(u.card.tree()) == was
+    save("REPLACE")
+    now = u.card.tree()
+    check("CANCEL: nothing on the card has changed; REPLACE: the same name with what the pad is now, the other file as it was, "
+          "nothing beside them", cancelled and said == [asked, (6, None), asked, (6, ["Saved: My loop.clip"])]
+          and on_card == [two] * 4 and now["\\Clips\\My loop.clip"] != was["\\Clips\\My loop.clip"]
+          and now["\\Clips\\My loop 2.clip"] == was["\\Clips\\My loop 2.clip"] and u.card.check(), (cancelled, said, on_card))
+    u.s.setting(st, IDS["gaindb"], gain)
     was = name(0, 0)
 
     def load(what):
@@ -90,8 +122,9 @@ def main():
     u.pick("My loop 2.clip"), u.head(2), u.tap(270, 100)
     u.on(next(k for k in u.kids(u.bv + 0x20E0) if u.r32(k + 0x14) == 0x125), 40)
     both = ["My loop 2 2.clip", "My loop 2.clip"]
+    kept = [".undo1.clipgrp"]                                 # the pad before its .clip, for UNDO (2.11): on the card, in no list
     check("Rename onto a taken name (\" 2\" after it, nothing lost), Delete: on the card and in the list",
-          ren == (both, both, both[0]) and u.names_on_card("\\Clips") == both[:1] == u.names() and u.card.check(), (ren, u.names()))
+          ren == (kept + both, both, both[0]) and u.names_on_card("\\Clips") == kept + both[:1] and u.names() == both[:1] and u.card.check(), (ren, u.names()))
     # the WAV goes: its entry in \Loops marked free, as another device deletes it
     d = u.card.img.d
     k = d.index("My.loop.wav".encode("utf-16le")) // 32 * 32 - 64

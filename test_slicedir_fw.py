@@ -2,7 +2,7 @@
 blocks, the disk task, savexml): a Slicer pad on a streamed 20 s file, 20 slices, notes on it.
 
 Checked:
-  LOAD / SAVE: a preset.xml with slicedir0..7 on the pad (all 8 words: the store at its new 118; one negative: slice
+  LOAD / SAVE: a preset.xml with slicedir0..7 on the pad (all 8 words: 118 of the store's 127; one negative: slice
     127 on Random) loads them into the pad's store through the loader's patched pad-cell call (0x08096e7c -> eqx_cell
     -> chop_dir_load) and saves them back unchanged; a project without them stores and saves none (and saves the
     pad's cell exactly as the no-words project does).
@@ -157,8 +157,8 @@ for k in range(128):                        # all 8 words: Reversed / Glitch / R
 w[7] |= 3 << 30
 words = {k: signed(v) for k, v in w.items()}
 B = run(words, booted=A["booted"])
-check(f"load: the 8 words land in the pad's store as written, the store full at its 118 ({B['count']} / {B['cap']})",
-      {k: signed(v) for k, v in B["stored"].items()} == words and B["count"] == B["cap"] == 118 == A["count"] + 8,
+check(f"load: the 8 words land in the pad's store as written, which leaves the pad filter's and delay's 9 places free (2.10) ({B['count']} / {B['cap']})",
+      {k: signed(v) for k, v in B["stored"].items()} == words and B["count"] == 118 == A["count"] + 8 and B["cap"] == 127,
       (B["stored"], B["count"], B["cap"]))
 check(f"save: the same words back, the negative one too ({B['saved']})", B["saved"] == words, B["saved"])
 check("save: the rest of the pad's cell as the no-words project saves it", B["cellxml"] == A["cellxml"])

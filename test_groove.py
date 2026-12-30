@@ -8,20 +8,30 @@ Checked: Stock calls stock with the same arguments; where the swung note lands f
 classic settings (their own ticks: 96, 48, 24 PPQN); the window (16ths, or 8ths on the SP-1200); clamping; that the
 two directions are inverses on every grid point and the map never runs backwards; negative ticks; the three player
 calls and seqfix's call are redirected; "Groove:" registered with four names and on the Tools Clock tab (Main until beta 1).
-NOT run: the player and the engine clock on the unit (the real converters, tempo changes), the swung note-on offset
-inside a block (stock behaviour, unchanged), how it feels.
+The kept conversion (2.10: DTCM 0x2001f7d0..0x2001f7ff, backup SRAM before): nothing found there is an answer until this
+block has written it (noise, a previous block, a key that happens to match), no backup SRAM or clock register is touched.
+Then the whole firmware from a power-on full of noise, two project loads, sixteen sequences, FX 3 / FX 4 and an EQ edited as
+it plays: those 48 bytes are read and written by groove_s2t alone, and the output and every note-on are what they are when
+the kept answer is taken away before each call.
+NOT run: tempo changes on the unit, the swung note-on offset inside a block (stock behaviour, unchanged), how it feels.
 """
+import hashlib
+import random
+import re
 import struct
 import sys
 
-from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn.arm_const import UC_ARM_REG_FPSCR, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, \
+    UC_ARM_REG_SP
 
+import fwrig
 from emu import Emu
 
 IMG = "out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin"
 e = Emu(IMG, "out/cave.elf")
-e.uc.mem_map(0x38800000, 0x1000)                 # backup SRAM (the kept conversion) and its clock / write enable
-e.uc.mem_map(0x58024000, 0x1000)
+MEMO = 0x2001F7D0                                # groove.c: the kept conversion, {answer, pad, time, clock, its words}; backup
+e.uc.mem_map(0x2001F000, 0x1000)                 # SRAM (its home up to 2.9) and its clock are not mapped: reaching them faults
 fw = open(IMG, "rb").read()
 BLK = 0x2405FF70 + 13                            # duck.c duck_state.blk
 CLOCK, OUT, TICKS = 0x24060000, 0x24061000, 0x24061100
@@ -207,12 +217,44 @@ new_block()
 log.clear()
 for v in (1000, 1000):
     s2t(v, False)
-check("bank 1 keeps the answer where seqfix.c's clock slots end (backup SRAM 0x38800818: clock, time, Swing and tempo "
-      "words, answer at + 40)",
-      e.r32(0x38800818) & 0xFFFFFFFF == CLOCK and e.r32(0x3880081C) == 1000 and e.r32(0x38800820) == 0
-      and e.r32(0x38800824) & 0xFFFFFFFF == e.r32(CLOCK + 0x148) & 0xFFFFFFFF
-      and [e.r32(0x38800828 + 4 * k) & 0xFFFFFFFF for k in range(5)] == [e.r32(CLOCK + 8 + 4 * k) & 0xFFFFFFFF for k in range(5)]
-      and struct.unpack("<q", bytes(e.uc.mem_read(0x38800818 + 40, 8)))[0] == -7 and len(log) == 1, len(log))
+KEY = MEMO + 12
+u32 = lambda a: e.r32(a) & 0xFFFFFFFF  # noqa: E731
+check("the answer is kept in DTCM, in the last 48 bytes of eqx.h's block (0x2001f7d0: answer, then at + 12 time, clock, Swing and "
+      "tempo words)",
+      struct.unpack("<q", bytes(e.uc.mem_read(MEMO, 8)))[0] == -7 and [u32(KEY + 4 * k) for k in range(3)] == [1000, 0, CLOCK]
+      and u32(KEY + 12) == u32(CLOCK + 0x148)
+      and [u32(KEY + 16 + 4 * k) for k in range(5)] == [u32(CLOCK + 8 + 4 * k) for k in range(5)] and len(log) == 1, len(log))
+
+# what a power-on or an earlier block left there is not an answer: the exact key of the next call with a wrong answer, noise,
+# zeros, ones; the converters run, and the answer is theirs. In the block that wrote it, a key one bit off is converted again
+wrong = []
+rnd = random.Random(210)
+for g in (0, 1):
+    state["groove"] = g
+    for what in ("the next call's key", "noise", "zeros", "ones"):
+        state["raw"] = 0
+        log.clear()
+        new_block()
+        want = s2t(300, False)
+        full = bytes(e.uc.mem_read(MEMO, 48))
+        new_block()
+        e.uc.mem_write(MEMO, struct.pack("<q", 123456789) + full[8:] if what == "the next call's key" else
+                       rnd.randbytes(48) if what == "noise" else bytes(48) if what == "zeros" else b"\xFF" * 48)
+        got = s2t(300, False)
+        if got != want or len(log) + state["raw"] != 2 or bytes(e.uc.mem_read(MEMO, 8)) != full[:8] or bytes(e.uc.mem_read(KEY, 36)) != full[12:]:
+            wrong.append((g, what, got, want))
+    for bit in range(9 * 32):
+        state["raw"] = 0
+        log.clear()
+        new_block()
+        s2t(300, False)
+        w = e.r32(KEY + bit // 32 * 4) & 0xFFFFFFFF
+        e.w32(KEY + bit // 32 * 4, w ^ 1 << bit % 32)
+        if s2t(300, False) != want or len(log) + state["raw"] != 2:
+            wrong.append((g, "bit", bit))
+check("at a block's first conversion what the 48 bytes hold is never used: the very key of that call with a wrong answer, noise, "
+      "zeros, ones; inside a block any bit of the key changed converts again", not wrong, wrong[:4])
+state["groove"] = 0
 
 # --- the kept answer is keyed on the clock words it reads: inside one audio block Note Repeat converts before the engine
 # handles its messages, which rewrite the Swing (+0x148) and the tempo base (+8 .. +0x1b); the sequencer then converts the
@@ -261,6 +303,110 @@ e.stub(0x0808C0D8, lambda: regs.append((e.arg(1), e.cstr(e.arg(2)), [e.cstr(e.r3
                                                                       for i in range(e.r32(e.uc.reg_read(UC_ARM_REG_SP)))])))
 e.call("groove_register", 0x24062000)
 check('registered: 0x145 "Groove:" Stock / MPC-60/3K / Linn/909 / SP-1200', regs == [(0x145, "Groove:", ["Stock", "MPC-60/3K", "Linn/909", "SP-1200"])], regs)
+
+# --- the whole firmware: who touches the 48 bytes, and the same sound and note-ons with the kept answer as without it
+FN = e.sym["groove_s2t"] & ~1
+FN_END = min(v & ~1 for v in e.sym.values() if FN < v & ~1 < 0x08200000)
+SETTINGS, CLK = fwrig.APP + 0x8C90, 0x24037038
+_boot = fwrig.Boot.boot
+XML = [None]
+
+
+def project(x):                    # sixteen sequences on eight pads, a send to FX 3 or FX 4 each
+    for k in range(8):
+        r, c = k // 4, k % 4
+        m = re.search(rf'<cell row="{r}" column="{c}" layer="0" filename="" type="samtempl">\n( *)<params ([^\n]*)/>', x)
+        prm = re.sub(r'\bpolymode="[^"]*"', 'polymode="2"', m.group(2))
+        x = x.replace(m.group(0), f'<cell row="{r}" column="{c}" layer="0" filename="\\\\Kit\\\\g{k}.wav" type="sample">\n{m.group(1)}<params {prm}/>')
+    ev = '<seqevent step="{j}" type="note" strtks="{t}" pitch="{p}" lencount="1" lentks="{n}"/>'
+    for k in range(16):
+        cell = f'<cell row="{k // 4}" column="{k % 4}" layer="1" seqsublayer="0" type="noteseq">'
+        m = re.search(re.escape(cell) + r'(\s*<params [^\n]*/>\s*)<sequence/>', x)
+        prm = m.group(1).replace('dispmode="0"', 'dispmode="1"').replace('seqpadmapdest="0"', f'seqpadmapdest="{k % 8}"') \
+            .replace('seqplayenable="0"', 'seqplayenable="1"')
+        x = x.replace(m.group(0), cell + prm + "<sequence>" + "".join(
+            ev.format(j=j, t=j * 240 + 10 * (k % 5), p=48 + (j * 5 + k) % 24, n=120 + 60 * (j % 3)) for j in range(32)) + "</sequence>")
+    for row, what, pads in ((3, 'fx3bits="8" fx3drive="300"', (1, 3, 5, 7)), (4, 'fx4depth="600" fx4feedback="500"', (2, 4, 6, 8))):
+        old = f'<cell row="{row}" layer="3" type="null">\n            <params/>'
+        assert old in x
+        x = x.replace(old, old[:-2] + " " + what + " " + " ".join(f'fx34s{q}="400"' for q in pads) + "/>")
+    return x
+
+
+def scene(kept):
+    touched, notes, dig, n = set(), [], [], {"in": 0, "conv": 0}
+
+    def boot(b):
+        u = b.uc
+        u.reg_write(UC_ARM_REG_FPSCR, u.reg_read(UC_ARM_REG_FPSCR) | 0x03000000)
+
+        def who(uu, acc, a, sz, v, _):
+            pc = uu.reg_read(UC_ARM_REG_PC)
+            if not FN <= pc < FN_END or a < MEMO or a + sz > MEMO + 48:
+                touched.add((b.stage, hex(pc), hex(a)))
+        u.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, who, begin=MEMO, end=MEMO + 47)
+        return _boot(b)
+    fwrig.Boot.boot = boot
+    try:
+        s = fwrig.Sim(IMG, True, {f"g{k}.wav": fwrig.wav16(12000, seed=30 + k) for k in range(8)})
+    finally:
+        fwrig.Boot.boot = _boot
+    assert s.ok, s.b.crashes
+    ee, uc = s.e, s.uc
+
+    def entry(u, a, sz, _):
+        n["in"] += 1
+        if not kept:
+            u.mem_write(BLK, bytes([ee.r8(BLK) & ~4]))
+    uc.hook_add(UC_HOOK_CODE, entry, begin=FN, end=FN)
+    for a in (0x08069C94, 0x0804D708):                 # stock's conversion, the raw one, called from groove_s2t
+        uc.hook_add(UC_HOOK_CODE, lambda u, _a, _s, _d: n.__setitem__("conv", n["conv"] + (FN <= (u.reg_read(UC_ARM_REG_LR) & ~1) < FN_END)),
+                    begin=a, end=a)
+
+    def note(u, a, sz, _):
+        sp = u.reg_read(UC_ARM_REG_SP)
+        notes.append((s.blocks, u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2), u.reg_read(UC_ARM_REG_R3), ee.r32(sp), ee.r32(sp + 4)))
+    uc.hook_add(UC_HOOK_CODE, note, begin=0x0805CEF4, end=0x0805CEF4)
+    s.settle(3)
+    if XML[0] is None:
+        XML[0] = project(s.save_project()[2].decode())
+    for load in range(2):                              # the second one over the first, playing
+        assert s.request_load(XML[0].encode())[0]
+        for _ in range(40):
+            assert s.step(gui=True), s.b.crashes
+        mem, i, w = bytes(uc.mem_read(0xC0000000, 0x2000000)), 0, struct.pack("<I", 0x080D0744)
+        seqs = {}
+        while (i := mem.find(w, i)) >= 0:              # the sequences' objects (the last ones are this load's), set playing
+            if i % 4 == 0 and struct.unpack_from("<I", mem, i + 0x18)[0] & ~0x303 == 0x10000:
+                seqs[struct.unpack_from("<I", mem, i + 0x18)[0] & 0x303] = 0xC0000000 + i
+            i += 4
+        now = struct.unpack("<q", uc.mem_read(CLK, 8))[0]
+        s.call(0x08069C94, 0x24063F00, CLK, now & 0xFFFFFFFF, now >> 32, on="audio")
+        t = struct.unpack("<q", uc.mem_read(0x24063F00, 8))[0]
+        for k, q in sorted(seqs.items()):
+            uc.mem_write(q + 0x58, b"\1"); uc.mem_write(q + 0x30, b"\1"); uc.mem_write(q + 0x60, b"\0")
+            uc.mem_write(q + 0xC20, struct.pack("<I", q + 0x320))
+            uc.mem_write(q + 0x320 + 0x38, struct.pack("<q", t + 20 + 3 * (k & 3) + 7 * (k >> 8)))
+            uc.mem_write(q + 0x320 + 0x14, b"\0\0\0\0")
+        for b in range(48):
+            if b % 12 == 0:
+                s.setting(SETTINGS, 0x145, (b // 12 + load) % 4)
+                uc.mem_write(CLK + 0x148, struct.pack("<f", (0.62, 0.5, 0.71, 0.58)[b // 12]))
+            assert s.audio_block() and s.disk_step(), s.b.crashes
+            dig.append(hashlib.sha256(s.out()).hexdigest())
+            if b % 8 == 0:
+                assert s.gui_frame(), s.b.crashes
+    return touched, notes, dig, n, len(seqs)
+
+
+A, B = scene(True), scene(False)
+print(f"  (whole firmware: {A[4]} sequences, {len(A[1])} note-ons; {A[3]['in']} conversions asked, {A[3]['conv']} made, {B[3]['conv']} without "
+      f"the kept answer; output {hashlib.sha256(''.join(A[2]).encode()).hexdigest()[:12]})")
+check("whole firmware (RAM noise at power-on, two project loads, 16 sequences, FX 3 / FX 4): the 48 bytes are read and written by "
+      "groove_s2t alone, from the reset on", not A[0] and not B[0], sorted(A[0] | B[0])[:5])
+check("... the output of every block and every note-on are the same when each conversion is made again", A[1:3] == B[1:3] and len(A[1]) > 100
+      and len(set(A[2])) >= 0.8 * len(A[2]), (len(A[1]), len(B[1]), sum(p != q for p, q in zip(A[2], B[2])), len(set(A[2])), len(A[2])))
+check("... and the kept answer does save conversions", A[3]["in"] == B[3]["in"] == B[3]["conv"] and A[3]["conv"] <= 0.6 * B[3]["conv"], (A[3], B[3]))
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

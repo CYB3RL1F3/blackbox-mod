@@ -5,8 +5,8 @@ value}. Its capacity is fixed by the site that first allocates it (FUN_08093e6a:
 store_add 0x08093EF6 SILENTLY DROPS an add when count >= cap: a setting past the capacity is simply not there, no error.
 Stock copies stores with raw memcpys of the source's count and no capacity check (pad copy / paste, mode switches, the
 block copy FUN_08090704, slot for slot), and a pad cell holds type 3 or 0x4c in turn, so every store a pad's settings can
-reach has the pads' capacity, 118 (2.6: 110 + 8 for a Slicer's slice Directions); the others (layers, sections, FX, seqmod, UNDO / scratch / clipboard) have 96, JOEBOX
-2's: FUN_080949e4 has two entries, 0x080949e4 (118, stock's, so any caller not moved keeps 118) and 0x080949e8 (96).
+reach has the pads' capacity, 127 (110 + 8 for a Slicer's slice Directions, 2.6, + 9 for a pad's filter and delay, 2.10); the others (layers, sections, FX, seqmod, UNDO / scratch / clipboard) have 96, JOEBOX
+2's: FUN_080949e4 has two entries, 0x080949e4 (127, stock's, so any caller not moved keeps 127) and 0x080949e8 (96).
 test_storecopy.py proves, in a full boot and every copy path, that no raw copy goes from a 110-entry store into a smaller
 one.
 
@@ -129,10 +129,10 @@ CAP = {site: imm8(at, reg) for site, (at, reg, _) in SITES.items()}
 for site, (at, reg, what) in SITES.items():
     print(f"     create site {site:#010x}: capacity {CAP[site]} (set at {at:#010x}) - {what}")
 CELL_CAP, CAP96 = CAP[CELL_SITE], imm8(ENTRY_96, 1)
-check("the cell create FUN_080949e4 has two entries: 0x080949e4 movs r1,#118 then b to the shared body, 0x080949e8 "
-      "movs r1,#96; FUN_08093f20's own site 0x08093F26 stays at the pads' 118 (the fail-safe: today it first-creates only "
+check("the cell create FUN_080949e4 has two entries: 0x080949e4 movs r1,#127 then b to the shared body, 0x080949e8 "
+      "movs r1,#96; FUN_08093f20's own site 0x08093F26 stays at the pads' 127 (the fail-safe: today it first-creates only "
       "the 3 song cells)",
-      CELL_CAP == CAP[0x08093F28] == 118 and CAP96 == 96 and img[ENTRY_PAD + 2 - BASE:ENTRY_PAD + 4 - BASE] == b"\x00\xe0",
+      CELL_CAP == CAP[0x08093F28] == 127 and CAP96 == 96 and img[ENTRY_PAD + 2 - BASE:ENTRY_PAD + 4 - BASE] == b"\x00\xe0",
       (CELL_CAP, CAP96, CAP[0x08093F28]))
 # every branch into FUN_080949e4 (bl / b.w / b<c>.w anywhere in bank 1 or 2, b.n / b<c>.n from outside it, a pointer)
 into, ptrs, shorts = collections.defaultdict(list), [], []
@@ -188,7 +188,7 @@ def on_entry(cap):
 
 e.stubs[STORE_ADD] = on_add                         # observers only: they leave pc alone, the real code runs
 e.stubs[STORE_ALLOC] = on_alloc
-e.stubs[ENTRY_PAD] = on_entry(118)                  # 0x080949e8 is past 0x080949e4's b: each fires alone
+e.stubs[ENTRY_PAD] = on_entry(127)                  # 0x080949e8 is past 0x080949e4's b: each fires alone
 e.stubs[ENTRY_96] = on_entry(96)
 
 
@@ -293,9 +293,9 @@ for t in range(256):
         bad96.append(f"{t:#x}: first {[(c, hex(a)) for c, a in first]} cap {s96['cap']} type {s96['type']:#x}")
     if dropped:
         over96[t] = (s96["count"], len(dropped))
-check("the 96 entry: a store created there is 96 for good (FUN_08093f20's own 118 does not grow it), and holds every "
+check("the 96 entry: a store created there is 96 for good (FUN_08093f20's own 127 does not grow it), and holds every "
       "type's settings but a Sample pad's (type 3: 96 kept, 14 dropped): why every store a pad's settings can reach is "
-      "created through the 118 entry (the largest other type, 0x4c, is 88: 94 with LFO 1)",
+      "created through the 127 entry (the largest other type, 0x4c, is 88: 94 with LFO 1)",
       not bad96 and over96 == {3: (96, 14)}, (bad96[:4], {hex(t): v for t, v in over96.items()}))
 
 # ---- FUN_080949e4's rewritten body on dirty SDRAM, as the unit has it ----
@@ -305,7 +305,7 @@ check("the 96 entry: a store created there is 96 for good (FUN_08093f20's own 11
 # store at its entry's capacity, r4..r11 and sp as they were; the same cell again (a re-default) takes no more SDRAM.
 CALLEE = [getattr(arm_const, f"UC_ARM_REG_R{n}") for n in range(4, 12)]
 bad = []
-for entry, cap in ((ENTRY_PAD, 118), (ENTRY_96, 96)):
+for entry, cap in ((ENTRY_PAD, 127), (ENTRY_96, 96)):
     cell = next(cells)
     e.uc.mem_write(cell, bytes(0x40))
     low = e.r32(PERM_LOW) & 0xFFFFFFFF
@@ -319,18 +319,19 @@ for entry, cap in ((ENTRY_PAD, 118), (ENTRY_96, 96)):
     e.call(entry, cell)
     again = ((e.r32(PERM_LOW) & 0xFFFFFFFF) - low, e.r32(cell + 0x10) & 0xFFFFFFFF)
     if raw != bytes(0x90) or e.r16(cell + 0x14) or e.r16(cell + 0xC) != cap or e.r16(cell + 0xA) \
-            or regs != [0x5EED0000 + n for n in range(8)] + [STACK] or taken != 0x90 + cap * 8 or again != (taken, tab):
+            or regs != [0x5EED0000 + n for n in range(8)] + [STACK] or taken != 0x90 + (cap * 8 + 15 & ~15) or again != (taken, tab):       # (the allocator takes sixteens)
         bad.append((hex(entry), hex(tab), raw.hex()[:48], e.r16(cell + 0x14), e.r16(cell + 0xC), [hex(r) for r in regs],
                     taken, again))
 check("FUN_080949e4's two entries on dirty SDRAM: the cell's 0x90-byte table zeroed (stock's memset), its count 0, the "
-      "store at the entry's capacity (118 / 96), r4..r11 and sp kept; called again on the same cell (a re-default) it "
+      "store at the entry's capacity (127 / 96), r4..r11 and sp kept; called again on the same cell (a re-default) it "
       "takes no more SDRAM and keeps the table", not bad, bad)
 
 for t, n in EXPECT.items():
     check(f"type {t:#04x} {NAMES.get(t, '')}: {n} settings", via[t]["count"] == n, via[t]["count"])
 check("pad stores (3, 0x4c) and pattern layers (0x47) fit: count <= capacity, every add kept (a Sample pad's 110 "
-      "defaults in its 118: the 8 left hold a Slicer's slice Directions, src/slicedir.h, added only when set)",
-      all(via[t]["count"] <= via[t]["cap"] for t in EXPECT) and via[3]["count"] == 110 and via[3]["cap"] == 118,
+      "defaults in its 127: the 17 left hold a Slicer's slice Directions, src/slicedir.h, and a pad's"
+      " filter and delay, src/padfx.h, added only when set)",
+      all(via[t]["count"] <= via[t]["cap"] for t in EXPECT) and via[3]["count"] == 110 and via[3]["cap"] == 127,
       {hex(t): (via[t]["count"], via[t]["cap"]) for t in EXPECT})
 # an empty pad a project makes Wavetable: the loader's walk (FUN_080947ec, hooked at 0x08095a40) reaches its end and
 # lfo1_entry adds LFO 1 there, through store_add (watched)
@@ -411,10 +412,10 @@ check("... every pad, pattern layer and asset store at its type's count",
 at110 = sorted(st - DATA for st, cap, _ in first if cap == CELL_CAP)
 PADS, SONG = [0x30 * k for k in range(20)], 0x17F8
 # the reverb store holds 12: Hi Cut (fxout.c fxout_defaults) is its twelfth setting; the delay's 32: Hi Cut its last
-check("... its 118-entry stores are exactly its 20 pads (DATA+0..0x3c0, through the 118 entry) and its song "
+check("... its 127-entry stores are exactly its 20 pads (DATA+0..0x3c0, through the 127 entry) and its song "
       "(DATA+0x17f8, FUN_08093f20's site); pattern layers, sections, FX and seqmod 96 (the 96 entry); assets 10",
       at110 == PADS + [SONG] and all(born.get(DATA + o, (0, 0))[1] == 0x0808FD8A for o in PADS) and
-      census == {(0x4C, 88, 118): 20, (0x1F, 7, 118): 1, (0x47, 16, 96): 80, (0x4E, 1, 96): 32, (0x26, 32, 96): 1,
+      census == {(0x4C, 88, 127): 20, (0x1F, 7, 127): 1, (0x47, 16, 96): 80, (0x4E, 1, 96): 32, (0x26, 32, 96): 1,
                  (0x4B, 12, 96): 1, (0x36, 22, 96): 1, (0x4D, 4, 96): 1, (0, 0, 96): 2, (1, 9, 10): 576},
       ([hex(o) for o in at110], dict(census)))
 

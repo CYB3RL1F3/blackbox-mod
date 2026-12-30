@@ -71,6 +71,8 @@ STOCK_WRITER = 0x08096754
 # DEAD2: nothing else reaches them, test_deadcode.py). The reference run below puts stock's bytes back for its call.
 STOCK_FW = open("firmware/BLACKBOX-3.1.9.bin", "rb").read()
 DEAD = ((0x08095328, 0x5E8), (0x08096754, 0x380))   # DEAD1: 0x388 until 12-22 (test_room.py)
+DEAD += tuple((int(f[1], 16), int(f[2], 16)) for f in map(str.split, open("src/dead.list"))
+              if f and f[0].startswith("dead"))   # ... and the smaller pieces: the writer calls two of them
 # ... and stock's own call where a patch now calls code of ours (the EQ record's defaults -> eqx_thunk.S)
 STOCK_CALLS = ((0x080946D8, 4),)
 SITES = (0x08091968, 0x080921F2, 0x08092290, 0x08092750, 0x08092E14)

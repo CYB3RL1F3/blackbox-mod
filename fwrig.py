@@ -182,6 +182,8 @@ class Boot:
         uc = self.uc
         for reg, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
             uc.reg_write(reg, v & 0xFFFFFFFF)
+        for i, v in enumerate(args[4:]):                     # the rest of them on the stack
+            uc.mem_write(sp + 4 * i, (v & 0xFFFFFFFF).to_bytes(4, "little"))
         uc.reg_write(UC_ARM_REG_SP, sp)
         uc.reg_write(UC_ARM_REG_LR, RET | 1)
         self.stage = stage

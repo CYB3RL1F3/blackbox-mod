@@ -23,7 +23,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*draw_fn)(void *view, void *arg);     /* the generic draw passes (child, arg) on, nothing else */
 typedef int (*clut_cfg_fn)(void *dma2d, const volatile uint32_t *clut, int mode, int size, int layer);

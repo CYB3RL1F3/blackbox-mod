@@ -14,7 +14,7 @@
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*register_fn)(void *table, int param, const char *label, const char *const *names, int count,
                             const char *xml);
 typedef void (*store_add_fn)(void *store, int param, int value);

@@ -157,7 +157,11 @@ KNOBS = {"gaindb": (0x04, -96000, 12000), "dualfilcutoff": (0xC8, -1000, 1000), 
          "notesteplen": (0x85, 0, 14), "notestepcount": (0x86, 1, 256), "lforatebeatsync": (0x0A, 0, 14),
          "samstart": (0x8F, 0, 1000), "samlen": (0x90, 0, 1000), "loopstart": (0x91, 0, 1000), "loopend": (0x92, 0, 1000),
          "actslice": (0x4E, 1, 128), "slicestepmode": (0xA2, 0, 4)}
-LISTS = {0x85: 15, 0x0A: 15, 0xA2: 5}
+# (2.9, 2.10: Main+'s five lists, src/padfx.h; the laws of its nine settings are test_padfx_cc.py's)
+MAIN2 = {"pfmode": (0xED, 0, 3), "pfilter": (0xEE, 0, 2), "pddiv": (0x182, 0, 16), "pdtype": (0x17D, 0, 4)}
+ROWS = {"reverse": (0x6C, 0, 1)}      # (2.11: POS's Reverse, src/revmod.h: 0 Off, 1 and up On; its law: test_reverse_ui.py, test_reverse_mod.py)
+TIME = {"pdtime": (0x184, 0, 535)}   # (the delay's Time: its row is the function's own, no table's)
+LISTS = {0x85: 15, 0x0A: 15, 0xA2: 5, 0xED: 4, 0xEE: 3, 0x182: 17, 0x17D: 5, 0x184: 536}
 POS4 = {0x8F, 0x90, 0x91, 0x92}      # Start, Length, Loop Start, Loop End: 0 .. the sample's frames (not the registry's)
 # the CC slots that keep 2.6's law (the owner, 27 Dec): their ids
 KEEP = {"delay": 0x32, "feedback": 0x38, "cutoff": 0x0E, "decay": 0x37, "damping": 0x3A, "predelay": 0x3B,
@@ -394,16 +398,16 @@ N = Unit(True)
 H = Unit(True)
 reg = N.e.r32(0x2401F4FC) & 0xFFFFFFFF
 bad = []
-for name, (pid, lo, hi) in KNOBS.items():
+for name, (pid, lo, hi) in {**KNOBS, **MAIN2, **ROWS, **TIME}.items():
     w = struct.unpack("<7i", bytes(N.uc.mem_read(reg + pid * 0x1C, 0x1C)))
-    rlo, rhi = (0, w[3] - 1) if (w[0] >> 16 & 0xFF) == 5 else (w[4], w[5])
+    rlo, rhi = (0, w[3] - 1) if (w[0] >> 16 & 0xFF) == 5 else (0, 1) if (w[0] >> 16 & 0xFF) == 4 else (w[4], w[5])    # (5: a list, 4: On / Off)
     if (w[0] & 0xFFFF) != pid or (rlo, rhi) != (lo, hi) or LISTS.get(pid, w[3]) != w[3]:
         bad.append((name, hex(pid), (lo, hi), (rlo, rhi)))
 tg = syms.get("cca_tgts")
 tb = bytes(N.uc.mem_read(tg[0], tg[1])) if tg else b""
 fwt = {struct.unpack_from("<H", tb, i)[0]: struct.unpack_from("<ii", tb, i + 4) for i in range(0, len(tb), 12)}
 check("every knob's range = the registry's (a list: 0 .. n - 1), and ccabs.c's table holds exactly these knobs and "
-      "ranges", not bad and fwt == {i: (lo, hi) for i, lo, hi in KNOBS.values()}, (bad, fwt))
+      "ranges", not bad and fwt == {i: (lo, hi) for i, lo, hi in [*KNOBS.values(), *MAIN2.values(), *ROWS.values()]}, (bad, fwt))
 X = main_project(N.booted)
 for u in (N, H):
     u.load(X)

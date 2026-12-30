@@ -10,10 +10,11 @@
  * keeping only its own play state. UNDO undoes the paste (or the cut). PSTE lights while the clipboard holds one; a
  * tap on that page only selects (it never starts or stops a sequence). The clipboard is empty at every boot and lives
  * through screen changes and project loads, as stock's clipboards do.
+ * A fourth position has COLOR, the selected sequence's (2.11, colmenu.c). A tap there only selects too.
  * The knob keeps stock's two positions (the grid ctor's count of 2 at 0x080b5256 is stock's) until the clipboard is
- * there: sc_knob gives it its third one on each turn, and takes it away again if the clipboard is not. A selection
+ * there: sc_knob gives it the other two on each turn, and takes them away again if the clipboard is not. A selection
  * resets the knob as stock does (FUN_080b4c80's FUN_080b074c(view + 0x1ae0, 0)) on pages 0 and 1; only while the
- * clipboard page is shown does sc_reset skip it, so a tap there leaves the knob on that page.
+ * clipboard page or COLOR's is shown does sc_reset skip it, so a tap there leaves the knob on that page.
  * Without bank 2 (or without the J3 block) the grid is stock: two positions, stock's reset, stock's buttons.
  *   sc_panels : bl @0x080b5542 (the 8 bytes @0x080b5540 become `mov r0,r5; bl sc_panels; mov r3,r0`)
  *   sc_child  : grid vtable word 0x080f0ec0 (stock 0x080b4ded)
@@ -22,7 +23,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef int (*child_fn)(uint8_t *view, const uint16_t *msg);
 typedef void (*step_fn)(uint8_t *stepper, int value);
 #define fw_grid_child ((child_fn)FN(0x080b4dec))
@@ -54,7 +55,7 @@ int sc_panels(uint8_t *view)
     if (!c)
         return (int)pos; /* stock (sc_knob keeps it to positions 0 and 1) */
     sc_relabel_b2(view, c);
-    return pos == 1; /* positions 0 and 2 both show panel 0x3d5c */
+    return pos == 1; /* positions 0, 2 and 3 show panel 0x3d5c */
 }
 
 int sc_child(uint8_t *view, const uint16_t *msg)
@@ -66,11 +67,11 @@ int sc_child(uint8_t *view, const uint16_t *msg)
     return sc_child_b2(view, msg, c);
 }
 
-/* bl @0x080b5528: the lower-right knob's turn. Its count is 3 (the clipboard page) only while the clipboard is there,
+/* bl @0x080b5528: the lower-right knob's turn. Its count is 4 (the clipboard, COLOR) only while the clipboard is there,
    else stock's 2, so the right-hand stop and the clamp are stock's without it. st = view + 0x1ae0 */
 void sc_knob(uint8_t *st, int turn)
 {
-    fw_step_count(st, clip() ? 3 : 2);
+    fw_step_count(st, clip() ? 4 : 2);
     fw_step_turn(st, turn);
 }
 
@@ -78,6 +79,6 @@ void sc_knob(uint8_t *st, int turn)
    (st + 0x18 = view + 0x1af8, the page shown) */
 void sc_reset(uint8_t *st, int pos)
 {
-    if (st[0x18] != 2 || !clip())
+    if (st[0x18] < 2 || !clip())
         fw_step_set(st, pos);
 }

@@ -57,6 +57,9 @@ class Rig:
         uc.mem_map(MEM, 0x40000)
         uc.mem_map(0x38800000, 0x1000)                    # backup SRAM and RCC: b2_live()'s first pairing check
         uc.mem_map(0x58024000, 0x1000)
+        if "b2_live" in self.sym:                         # its checksum: once a boot, before any grain
+            e.call("b2_live")
+            assert uc.reg_read(R[0]) == 1
         self.patched = bytes(uc.mem_read(CALL, 4))
         for a, f in ((FRAMES, self._frames), (CHANNELS, self._channels), (READER, self._reader), (RESTART, self._restart)):
             e.stub(a, f)

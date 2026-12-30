@@ -150,13 +150,14 @@ uint8_t *master_block(void);     /* master.c: the SDRAM block taken at boot, or 
 #define PRIME      224u          /* frames in the ring before the first real packet */
 #define LOW        96u
 #define HIGH       352u
+#include "stock.h"
 typedef void (*to_dac_fn)(const float *a, const float *b, const float *c, int frames, uint32_t *dst, int stride);
-#define fw_to_dac ((to_dac_fn)(0x0806002cu | 1u))
+#define fw_to_dac ((to_dac_fn)FN(0x0806002c))
 
 typedef void (*midi_in_fn)(void *manager, const uint8_t *events, unsigned bytes);
 typedef int (*midi_pack_fn)(void *manager, uint8_t *queue, uint8_t *out, unsigned max, unsigned *len);
-#define fw_midi_usb_in ((midi_in_fn)(0x08044708u | 1u))
-#define fw_midi_pack   ((midi_pack_fn)(0x08044896u | 1u))
+#define fw_midi_usb_in ((midi_in_fn)FN(0x08044708))
+#define fw_midi_pack   ((midi_pack_fn)FN(0x08044896))
 #define MIDI_MANAGER   ((void *)0x24002e88u)
 #define Q_READ   0x500           /* a message queue: 256 x 5 bytes (up to 4 of message, then its length), two counters */
 #define Q_WRITE  0x504
@@ -512,7 +513,7 @@ void usbaud_tap(const float *a, const float *b, const float *c, int frames, uint
 }
 
 typedef void (*to_dac1_fn)(const float *src, int frames, uint32_t *dst, int zero, int stride);
-#define fw_to_dac1 ((to_dac1_fn)(0x0805feb4u | 1u))
+#define fw_to_dac1 ((to_dac1_fn)FN(0x0805feb4))
 
 void usbaud_tap1(const float *src, int frames, uint32_t *dst, int zero, int stride)
 {

@@ -26,7 +26,7 @@
                                     reads only its own id off the queue it shares with sequence 0x10001 (0x08068d40), so
                                     pads and sequences are safe; chopmode.c chop_set lets no other cell be given one */
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*register_list_fn)(void *table, int param, const char *label, const char *const *names, int count,
                                  const char *xml);
 typedef void (*store_add_fn)(void *store, int param, int value);

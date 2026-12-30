@@ -71,7 +71,7 @@ blackbox-mod is a firmware mod for the original 1010music Blackbox, built on sto
 | SDRAM | 64 MB, MPU write-back cached. At boot, stock reserves almost all of it, about 40 MB of that as 615 × 2 × 32 KB sample-stream buffers |
 | Free working memory after boot | ≈ 1.04 MB in 2.4. The 2.5 reverb pre-delay rewrite gives back 464 KB |
 | DTCM pool | 0xEA30 B used after boot. The pool ends at 0x1D800 up to 2.4 (60,880 B free; the EQ's 8 KB is above it) and at 0x1C800 from 2.5 (the FX3/FX4 buses take 4 KB: 56,784 B free) |
-| Bank-1 cave | Starts at 0x080F1E78. The image must be ≤ 785,651 B for EVERY build: CAVE LENGTH 0xDE7B holds dev and RELEASE alike. 2.4: RELEASE 785,007 B (644 B left); the dev cave was about 124 B bigger (520 B left). **Since 2.6 the RELEASE build is the tighter one:** RELEASE 785,584 B (67 B left), dev 785,527 B (124 B left). Check both builds |
+| Bank-1 cave | Starts at 0x080F1E78. The image must be ≤ 785,651 B for EVERY build: CAVE LENGTH 0xDE7B holds dev and RELEASE alike. 2.4: RELEASE 785,007 B (644 B left); the dev cave was about 124 B bigger (520 B left). **Since 2.6 the RELEASE build is the tighter one:** 2.6 to 2.10 RELEASE 785,584 B (67 B left); 2.11 (short calls and five more dead stock ranges): RELEASE 783,468 B (2,183 B left), dev 783,401 B (2,250 B left). Check both builds |
 | Bank 2 | The payload goes in sectors 0-5: 0x08100000..0x081BFFFF (`B2_LIMIT` 0xC0000 = 768 KiB, header included). The BANK2 region in `src/cave.ld.in` fails the link above that. Sector 6 (0x081C0000) holds the loader's claim word; sector 7 (0x081E0000) holds the factory calibration. Neither may hold code |
 | DEAD1 / DEAD2 | 0x08095328 / 0x08096754: stock's dead preset writer, reused for mod code (`test_deadcode.py`) |
 

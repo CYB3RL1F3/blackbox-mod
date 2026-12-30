@@ -24,7 +24,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*children_fn)(uint8_t *widget, const uint8_t *dc);
 typedef int (*row_note_fn)(uint8_t *roll, int row);

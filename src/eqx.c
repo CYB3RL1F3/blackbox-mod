@@ -35,6 +35,8 @@
 #include <stdint.h>
 #include "eqx.h"
 #include "slicedir.h"
+#include "padfx.h"
+#include "pgm.h"
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
@@ -478,6 +480,7 @@ typedef void (*sd_set_fn)(void *store, int param, int value);
 #define sd_set     ((sd_set_fn)FN(0x08093ecc))         /* writes only an id that is there */
 #define sd_add     ((sd_set_fn)FN(0x08093ef6))         /* store_add */
 #define TYPE_PAD   3
+#define TYPE_EMPTY 0x4c                              /* a pad without a sample: empty, an Oscillator, a Wavetable */
 #define S_PARAMS   ((const char *)0x080ceb68u)       /* stock's "params" */
 
 static void chop_dir_load(void *cell, uint8_t *store)
@@ -494,13 +497,67 @@ static void chop_dir_load(void *cell, uint8_t *store)
     }
 }
 
+/* The pad filter's and pad delay's settings (padfx.c), in the same <params> under their registered names: those that are
+   not the default go into the pad's store, as when a knob is turned (the file says no other one). A value out of the
+   knob's range - a file changed by hand - stops at its end. The slots on them are in the store by now: they too tell
+   padfx.c that this pad has something of it. After a project load, and a .clip's (clipfile.c). Disk task.
+   A file of 2.9 has the delay's Ping-Pong switch and its Sync of ten times under names of their own (padfx.h): the Mode and
+   the time they are now, unless the file has the new name too. And one that says something of the delay (used: a slot on it)
+   but no Mode is an older one, whose delay is on: Sync, as it was there */
+static int says(void *el, const char *name) { return fw_attr(el, name) != 0; }
+static int old_value(void *el, unsigned k, unsigned used)
+{
+    static const uint8_t sync[10] = {0, 1, 2, 5, 8, 11, 13, 14, 15, 16};     /* 1/64 1/32 1/16 1/8 1/4 1/2, 1 2 4 8 bar */
+    if (k == PF_DMODE) {
+        if (says(el, PF_OLD_MODE))
+            return read_int(el, PF_OLD_MODE, DM_SYNCED - 1) + 1;
+        for (unsigned i = PF_SYNC; i < PF_N; i++)
+            used |= (unsigned)says(el, pf_xml[i]);               /* (the Mode's new name is not there) */
+        return read_int(el, PF_OLD_PING, 0) > 0 ? DM_PPSYNC
+             : used || says(el, PF_OLD_PING) || says(el, PF_OLD_SYNC) ? DM_SYNCED : DM_OFF;
+    }
+    if (k == PF_SYNC) {
+        int32_t v = read_int(el, PF_OLD_SYNC, 4);
+        return sync[v < 0 ? 0 : v > 9 ? 9 : v];
+    }
+    return pf_def[k];
+}
+static void pf_load(void *cell, uint8_t *store)
+{
+    void *el = fw_child(cell, S_PARAMS);
+    const uint8_t *m = *(const uint8_t *const *)(store + 0x10);        /* its slots, 12 bytes each, the target at + 6 */
+    unsigned slots = 0;
+    for (unsigned i = 0, n = m ? *(const uint16_t *)(store + 0x14) : 0u; i < n && i < 12u; i++) {
+        unsigned id = *(const uint16_t *)(m + 12u * i + 6u);
+        int k = pf_index(id);
+        slots |= k >= 0 ? 1u << k : id == P_REVERSE ? 1u << PF_N : 0u;     /* (revmod.c's) */
+    }
+    if (slots)
+        pf_touch(store);
+    if (el && read_int(el, "cliprev", 0) > 0) {                         /* a Clip's Reverse */
+        pf_ensure(store, P_CREV);
+        sd_set(store, P_CREV, 1);
+    }
+    for (unsigned k = 0; el && k < PF_N; k++) {
+        int32_t v = read_int(el, pf_xml[k], old_value(el, k, slots & PF_DELAY)), hi = pf_top[k];
+        v = v < 0 ? 0 : v > hi ? hi : v;
+        if (v == pf_def[k])
+            continue;
+        pf_ensure(store, pf_ids[k]);
+        sd_set(store, pf_ids[k], v);
+    }
+}
+
 int eqx_cell_b2(void *cell, uint8_t *store)
 {
     int r = fw_modsources(cell, store);
     if (store[STORE_TYPE] == TYPE_PAD)
         chop_dir_load(cell, store);
+    if (store[STORE_TYPE] == TYPE_PAD || store[STORE_TYPE] == TYPE_EMPTY)
+        pf_load(cell, store);
     if (store[STORE_TYPE] != TYPE_EQ)
         return r;
+    pgm_load(fw_child(cell, S_PARAMS), store);     /* the project's Program Change (pgm.h) */
     struct eqx *e = eqx_get();
     int k = 0;
     for (void *el = fw_child(cell, S_POINT); el && k < EQX_SLOTS; el = fw_next(el, S_POINT), k++) {

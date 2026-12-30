@@ -101,3 +101,34 @@ int render_segment(const float *l, const float *r, int n_in, int32_t start, floa
     free(seg); free(scratch);
     return 0;
 }
+
+/* A long file read in blocks from `start`, a 220 Hz tone up to `end` and silence after it (no more keyframes but the forced
+   ones): the most frames any block took from the file (test_stretch.py) */
+static long taken;
+static int32_t tone_end;
+
+static void fetch_long(const struct str_src *s, float *l, float *r, int n, int32_t pos)
+{
+    taken += n;
+    for (int k = 0; k < n; k++) {
+        int32_t i = pos + k, ph = i % 2400 * 11 % 2400;            /* 11 cycles in 50 ms */
+        l[k] = i < s->lo || i >= s->len || i >= tone_end ? 0.0f : (ph < 1200 ? ph - 600 : 1800 - ph) / 1200.0f;
+        if (r) r[k] = l[k];
+    }
+}
+
+int most_read(int32_t start, int32_t len, int32_t end, int model, int blocks)
+{
+    struct str_src src = { 0, 0, len, 0, fetch_long };
+    struct str_seg *seg = calloc(1, sizeof *seg);
+    float *scratch = calloc(STR_SCRATCH_ALL, sizeof(float)), out[128];
+    long most = 0;
+    tone_end = end;
+    for (int b = 0; b < blocks; b++) {
+        taken = 0;
+        str_render(seg, model, &src, start, 192000.0f, 1.0f, 1.0f, out, 0, 128, scratch);
+        if (taken > most) most = taken;
+    }
+    free(seg); free(scratch);
+    return (int)most;
+}

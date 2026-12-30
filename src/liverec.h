@@ -236,6 +236,7 @@ uint32_t lr_ui_secs(void);                      /* the length (blocks) of the fr
 /* disk task */
 void lr_fileop(const uint8_t *mgr);             /* file_cmd_b2, first, every pass: a project load next -> LR_L_REQ; the
                                                    load over -> LR_L_IDLE, loads + 1 */
+int lr_unload(void);                            /* ... the lanes a .clipgrp's takes got, before a project load. 1: next pass */
 int lr_lane_load(void);                         /* the decoder: a fresh LR_LOADED lane (gen + 1, LR_EMPTY, its own buffer)
                                                    or -1; during a load it first waits (at most ~10 ms) for LR_L_ACK */
 /* any task but the audio one: the arena, 0 if none; create: take it now if free SDRAM >= its size + LR_MARGIN */

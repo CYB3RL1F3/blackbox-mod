@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include "tempo.h"
 #include "chop.h"
+#include "slip.h"
 
 enum { STR_STOCK, STR_SMOOTH, STR_KEYFRAME, STR_CYCLIC, STR_MODELS };
 
@@ -34,6 +35,8 @@ struct str_src {
     uint64_t *prof;                                  /* firmware: str_bank.prof (cycles in the fetch, frames); host: 0 */
     int32_t ms, me;                                  /* Reversed (stretch_dsp.c fetch_rev): the slice the source is
                                                         mirrored in; 0 / 0 otherwise */
+    int32_t ws, we, q0;                              /* a Clip's Reverse (fetch_slip): ms its centre, me the file's
+                                                        length, ws .. we - 1 the clip in it, q0: slip.h */
 };
 
 struct str_grain {                                   /* a read head: position = i + f */
@@ -105,7 +108,9 @@ struct str_clipinfo {            /* clipsel.c: what the Waveform screen's knobs 
 struct str_audition {             /* clipsel.c: a Clip pad playing while stopped (one block at a time) */
     uint8_t *pad;
     int64_t quant;
-    uint8_t sync, on, spare[2];
+    uint8_t sync, on;
+    uint16_t slip;               /* a bit a pad: its reads go through slip_read (Reverse On, a slot on it, or still turning).
+                                    Here: cleared with the area by bank 1, and one load away from every read */
 };
 /* A slice spawned on the marker path (Slicer with Sync on, Clip with Sync = Slice), as stock sized it at the spawn
    (FUN_08065290's start / span / slot: research/slicer/SLICER_PLAYBACK_RE.md 1.4). kind 0 = none: the old path. */
@@ -120,6 +125,7 @@ struct str_dir {
     int32_t s, e, l, slice;      /* the slice's start / end (source frames), Glitch's loop length, the slice's index */
     uint8_t dir, fade, spare[2]; /* the Direction this trigger plays (Random already rolled); Glitch's fade, frames */
 };
+#define SLIP_MAGIC 0x534c4931u
 #define DIR_MAGIC 0x44495231u    /* "DIR1": dl and rng set up (bank 2; bank 1's clear stops at the scratch) */
 struct str_bank {
     uint32_t magic, seq, scan;
@@ -143,6 +149,7 @@ struct str_bank {
     struct str_dir dl[16][4];    /* per pad, per stock segment */
     uint8_t dhot[16];            /* per pad: bit i = dl[pad][i] plays a Direction (not Forward); 0 = every read of
                                     the pad is stock's but a new note's first */
+    uint32_t slmagic, slp;       /* SLIP_MAGIC: aud.slip and slp are set up; slp: struct slip_bank (revmod.h struct rv) */
 };
 /* A stock segment's byte the spawn clears (patches/filter.py: FUN_08065290's and FUN_08065550's spawn store the +0x3c
    flag as a word, so +0x3d .. +0x3f, which stock never reads or writes, are 0 at every spawn). stretch_dsp.c sets it at

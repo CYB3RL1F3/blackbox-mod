@@ -176,6 +176,10 @@ class Rig:
         e.w32(0x2400A9C0 + 0x9A74, ENGINE)
         uc.mem_write(APP + 0xE988, struct.pack("<q", 23 << 20))
         e.call(0x080AB78C, SB, 0, count=5_000_000)
+        # the rebuild's own first frame (2.9, page2.c p2_frame, from wt_poll): stock's four-tab bar comes back, on the clean
+        # rig too (no Wavetable code in it); it asks for the view, which the rebuild has already asked for on the unit
+        e.call("p2_frame", J3, count=5_000_000)
+        self.tabs = self.tick(), self.tick()
 
     # ---- the app's data, built by stock ----
     def alloc(self, n):
@@ -509,6 +513,8 @@ check("wts_header_draw, wts_poll, pad_shape_points, wt_table_in / out, j3_block_
 # ---- 1. a Wavetable pad (Strings at 25 %): the GUI draws its table, the header asks for one pass ----
 r = Rig()
 cl = Rig(clean=True)
+check(f"a rebuild's first frame puts stock's four tabs back and asks for the view, once ({r.tabs})", r.tabs == ((1, 1), (0, 0))
+      and cl.tabs == r.tabs, (r.tabs, cl.tabs))
 flags = r.settle()
 t, fr, base = r.cache()
 check("the real chain draws the pad's table: wt_poll -> wt_gui_step takes a block from stock's heap and draws a part of "
@@ -1063,15 +1069,16 @@ fpri = r.frame()
 seen = watched(r, lambda: (r.passes(), r.e.call("wts_poll", AREA, count=5_000_000),
                            shape_call(r.e, r.cell, 0, 72), shape_call(r.e, r.cell, 1, 72)))
 hits = code_hits(r, ("wt_table_in", "wt_table_out", "j3_block_b2"),
-                 lambda: (r.passes(), r.e.call("wts_poll", AREA, count=5_000_000), shape_call(r.e, r.cell, 0, 72)))
+                 lambda: (r.draw(0, 1), r.e.call("wts_poll", AREA, count=5_000_000), shape_call(r.e, r.cell, 0, 72)))
+full = code_hits(r, ("wt_table_in", "wt_table_out", "j3_block_b2"), lambda: r.draw(1, 0))   # 1: page2.c's own look, last
 (pf, pp), tp = text_calls(r, r.passes)
 _, p_pri = osc_params({**OSC_ROWS, P_OSC: 2, P_WIDTH: 25})
 miss_p, _, same_p = scope_misses(r, pp, BOX_NAME, ref=lambda k: osc_ref(r.e, p_pri, k))
 check(f"a store with P_OSC (Square, Width 25) AND P_WT (Strings, its table cached) set: the header shows the Oscillator "
       f"({fpri}: 'Square', its cycle), and both passes, a poll and pad_shape_points read nothing of the Wavetable's - "
-      f"the cache {seen[0]}, the table {seen[1]} reads; wt_table_in / wt_table_out / j3_block_b2 run {hits}",
+      f"the cache {seen[0]}, the table {seen[1]} reads; wt_table_in / wt_table_out / j3_block_b2 run {hits}, in a full pass {full} (page2.c p2_draw's)",
       fpri == (0, 1) and ("Square", 93) in [(t_, rc[0]) for t_, rc in tp] and not miss_p and same_p
-      and seen == [0, 0, 0] and not any(hits.values()), (seen, hits, tp, miss_p, same_p))
+      and seen == [0, 0, 0] and not any(hits.values()) and list(full.values()) == [0, 0, 1], (seen, hits, full, tp, miss_p, same_p))
 r.set(P_OSC, 0)
 r.set(P_WIDTH, 50)
 f = r.settle(2)

@@ -152,7 +152,7 @@ def _():
     u.step(40)
     check("UNDO holds the old one", [x[:2] for x in u.dump(UNDO)] == [x[:2] for x in CELL0] and u.cell(T) == CELL_REF)
     t = u.now()
-    u.grid_button(T, 0xD4)
+    u.grid_button(T, "UNDO")
     check("the grid's UNDO button after a .seq load: ours, the cell shows that it waits", u.state() and u.waiting(T) == 1 and u.cell(T) == CELL_REF)
     while u.state() and u.now() < t + 128 * 700:
         u.step()

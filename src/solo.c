@@ -17,7 +17,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*fill_fn)(void *rect, int color, void *fb);
 typedef void (*post_fn)(void *view, void *msg);

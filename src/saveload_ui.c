@@ -1,12 +1,14 @@
 /*
- * .clip and .seq files, the screens (saveload.h): the browser on the two kinds of file, the keyboard for a file's name,
- * SAVE and LOAD in the two pad Mode lists, the messages, the mark on a sequence that waits. GUI task, flash bank 2: stock
- * at fixed addresses, no memset / memcpy. The other buttons are where their neighbours are built: CLIP in emptypad.c, the
- * Sequence Grid's LOAD in seqclip_b2.c, the piano roll's SAVE in euclid.c.
+ * .clip and .seq files, and the pages' .clipgrp and .seqgrp (2.10), the screens (saveload.h): the browser on these files,
+ * the keyboard for a file's name, SAVE and LOAD in the two pad Mode lists, the messages, the questions, the mark on a
+ * sequence that waits. GUI task, flash bank 2: stock at fixed addresses, no memset / memcpy. The other buttons are where
+ * their neighbours are built: CLIP in emptypad.c, the Pads page's LOAD and SAVE in grp_ui.c, the Sequence Grid's in
+ * seqclip_b2.c, the piano roll's SAVE in euclid.c.
  *
  * THE BROWSER is stock's one view (GUI + 0x13cb8, app screen 8; touchload.c has its map), which lists what the app's
- * filter string asks for (app + 0xe990: "*.wav", or "*.mid" from the MIDI Load). slu_clip_browser / slu_seq_browser write
- * "*.clip" / "*.seq" there and open the same screen; touchload.c's vtable sends the view's notify and messages here:
+ * filter string asks for (app + 0xe990: "*.wav", or "*.mid" from the MIDI Load). A page's LOAD (slu_pads_browser,
+ * slu_seq_browser) writes "*.clip*" / "*.seq*" there, one pad's own (slu_clip_browser) "*.clip": a group there would take
+ * the 15 others away. All open the same screen; touchload.c's vtable sends the view's notify and messages here:
  *  - with any other filter both are stock's calls and nothing else, but for one entry: a .clip / .seq name left from the
  *    list before, which Load would take for a sample in the few ms until the WAV list arrives;
  *  - with ours, a show (0xd4) puts this mode's own folder and wanted name where stock keeps the WAV's (view + 0xaca,
@@ -22,23 +24,41 @@
  * While a file is read, Load, "^" and File do nothing.
  *
  * WHERE A LOAD ENDS: a .clip on the screen its LOAD was pressed on, from the empty pad's screen on the pad's Waveform
- * screen, as a WAV; a .seq on the Sequence Grid; a missing WAV on the screen the LOAD was pressed on. Any other failure
+ * screen, as a WAV; a .seq and the groups on their page; a missing WAV on the screen the LOAD was pressed on. Any other failure
  * leaves the browser as it is, for another choice. Another screen shown meanwhile stays, but the Record page of the pad
  * that got a .clip: its Waveform screen.
  *
  * THE MESSAGES are one widget of ours put in front of the current view's children: drawn in the pass of stock's popups
  * only (the view under it is not drawn again), gone after its time, at the next touch, or with its view.
  *
- * THE WAITING MARK: the cell's step-dot overlay gets a vtable copy whose draw adds a strip. Set when a .seq starts to
- * wait, back to stock's when it has ended: one full redraw each, nothing in between but one fill in the popups' passes.
+ * THE QUESTIONS (2.10) are the same widget with two or three of stock's buttons in it. They stay until one is released;
+ * any other touch, or another screen, is CANCEL, as in stock's own ("Del x?": a full-screen button behind the box), and so
+ * are BACK and a page's key (2.11). The answer is taken in the next frame, not inside the button's own release.
+ *   a SAVE whose name is taken: REPLACE (saveload.c: the old file is there until the new one is whole), KEEP BOTH (" 2"
+ *   after the name, what 2.8 did without a word), CANCEL. Nothing is written before the answer; what is saved is the pad
+ *   or the page as it is then
+ *   a .clipgrp over pads that are not all empty, when they could not be kept for UNDO (SL_E_NOUNDO: a full card, ..)
+ *   a page's COLOR (2.11): CANCEL, YES on its right, and the swatches of colmenu.c in place of the text
+ *   FILE on an FX's page (2.11): SAVE, LOAD, UNDO
+ *
+ * THE WAITING MARK: the cell's step-dot overlay gets a vtable copy whose draw adds a strip. Set when a .seq (or all 16 of
+ * a .seqgrp) starts to wait, back to stock's when it has ended: one full redraw each, nothing in between but one fill in
+ * the popups' passes.
  */
 #include <stdint.h>
 #include "saveload.h"
 #include "name.h"
+#include "colmenu.h"
+#include "fxfile.h"
+#define FXU(u) ((struct fxf *)(ST(u) + SL_FX))
+#define KNOWN(u, g) (*((g) == 2u ? &FXU(u)->known : &(u)->known[(g) & 1u]))
+#define SEL(u, g, id) ((g) == 2u ? FXU(u)->sel[(id) & 3u] : (u)->sel[(g) & 1u])
+#define FOLDER(u, g) ((g) == 2u ? FXU(u)->dir : DIR(ST(u), (g) & 1u))
 
 #define FN(a) ((a) | 1u)
 #define APP ((uint8_t *)0x24020088u)
 #define APP_PAD 0x14u              /* u16: the pad selected */
+#define APP_PROJECT 0x8ca0u        /* a string object */
 #define APP_SCREEN 0x8ca4u
 #define APP_FILTER 0xe990u         /* the browser's filter */
 #define APP_FILTER_END 0xea8fu
@@ -133,6 +153,9 @@ typedef void (*text_fn)(const char *text, const int32_t *rect, int colour, void 
 #define fw_fill ((paint_fn)FN(0x0808ea22))
 #define fw_text8 ((text_fn)FN(0x0808f23c))                         /* 6 x 8 */
 #define fw_text16 ((text_fn)FN(0x0808ee54))                        /* 12 x 16 */
+#define fw_btn_new ((void (*)(uint8_t *))FN(0x080a3d34))           /* a stock button, 0xa0 bytes */
+#define fw_btn_over ((flag_fn)FN(0x080a3772))                      /* ... drawn in the popups' pass, as stock's box has its */
+#define fw_children ((draw_fn)FN(0x080aeaf8))                      /* a widget's children drawn */
 #define fw_tick ((uint32_t (*)(void))FN(0x0807794c))               /* ms */
 #define fw_str ((const char *(*)(const void *))FN(0x080460ba))
 #define VT(w) (*(const uint32_t *const *)(w))
@@ -140,6 +163,8 @@ typedef void (*text_fn)(const char *text, const int32_t *rect, int colour, void 
 #define PARENT(w) (*(uint8_t **)((w) + W_PARENT))
 
 uint8_t *j3_block_b2(void);
+void grp_install(uint8_t *gui);                     /* grp_ui.c */
+int pad_empty_b2(const void *name);                 /* emptypad.c */
 void *store_for(unsigned id);                       /* rename.c */
 void seqov_draw_b2(uint8_t *ov, const uint8_t *dc);
 const char *chop_rows_label(const void *store);     /* chopmode_b2.c: an Oscillator's Shape, a Wavetable's Wave, or 0 */
@@ -153,13 +178,13 @@ struct ui {
     union {
         struct {
             uint8_t run;           /* RUN_*: the request under way */
-            uint8_t wait;          /* a .seq waits for its start */
+            uint8_t wait;          /* a .seq waits for its start (1), a .seqgrp (2) */
             uint8_t msg;           /* 1: a message to put up, 2: it is up */
             uint8_t kb;            /* the keyboard is up for a SAVE's name */
         };
         uint32_t any;              /* 0: nothing to do in a frame */
     };
-    uint8_t in;                    /* SL_K_* + 1: the browser is shown with one of ours */
+    uint8_t in;                    /* SL_GRID + 1: the browser is shown with one of ours */
     uint8_t first, fell;           /* the list after a show has yet to come; it was empty: the root instead, not chosen
                                       until a file of it is used or a folder opened */
     uint8_t ren;                   /* the keyboard is up for a Rename */
@@ -167,7 +192,7 @@ struct ui {
     uint8_t looked, look[ENTRIES][2]; /* ... and its File entries' colour and state, put aside once ours are grey */
     uint8_t known[2];              /* the mode's folder is dir[], not yet \Clips / \Sequences */
     uint8_t kind, from;            /* the request's kind; the screen the browser was opened from */
-    uint16_t id, seq;              /* the request's pad / sequence; the sequence that waits */
+    uint16_t id, marks;            /* the request's pad / sequence; the sequences that wait (bit row * 4 + col) */
     uint16_t to;                   /* what the browser loads into */
     uint16_t kid;                  /* the SAVE's */
     uint8_t kkind, kfrom;
@@ -182,8 +207,31 @@ struct ui {
 };
 _Static_assert(sizeof(struct ui) <= SL_CLIP - SL_UI, "saveload.h gives saveload_ui.c SL_UI .. SL_CLIP");
 #define DIR(st, k) ((char *)(st) + SL_UI2 + (k) * 256u)            /* each mode's folder; 2: the WAV's, put aside */
-_Static_assert(SL_UI2 + 3u * 256u <= SL_BYTES, "... and SL_UI2");
+_Static_assert(SL_UI2 + 3u * 256u <= SL_UI3, "... and SL_UI2");
 enum { RUN_NONE, RUN_SAVE, RUN_LOAD };
+
+/* the questions and the groups (2.10) */
+#define STEM_MAX 31u               /* the keyboard's */
+enum { ASK_NOTHING, ASK_NAME, ASK_PADS, ASK_COLOR, ASK_FX };
+struct ui3 {
+    uint8_t ask;                   /* ASK_*: the box is a question */
+    uint8_t answer;                /* the button released, + 1 */
+    uint8_t kind, _r;              /* what waits for it: SL_K_*, its id */
+    uint16_t id, _r2;
+    int32_t box[4];                /* the box; its widget takes the whole screen's touches */
+    uint32_t of[2];                /* the project group[] belongs to (its name's sum) */
+    char group[2][STEM_MAX + 1u];  /* the group last loaded or saved on each page */
+    char stem[STEM_MAX + 1u];      /* the name asked for */
+    char path[256];                /* the .clipgrp / .seqgrp chosen */
+    char was[STEM_MAX + 1u];       /* group[0] before the last .clipgrp: UNDO's */
+    struct colmenu col;            /* COLOR's */
+    uint32_t keys;                 /* the unit's keys pressed before the box came up (KEY_RING's count) */
+};
+_Static_assert(sizeof(struct ui3) <= SL_CLIPS - SL_UI3, "... and SL_UI3");
+#define UI3(u) ((struct ui3 *)(ST(u) + SL_UI3))
+#define BTN_BYTES 0xa0u
+#define BTN(u, i) (ST(u) + SL_UI4 + (unsigned)(i) * BTN_BYTES)
+_Static_assert(SL_UI4 + 3u * BTN_BYTES <= SL_BYTES, "... and SL_UI4");
 
 static struct ui *ui(int take)
 {
@@ -192,7 +240,7 @@ static struct ui *ui(int take)
 }
 #define ST(u) ((uint8_t *)(u) - SL_UI)
 
-static const char ext[2][6] = {".clip", ".seq"};
+static const char ext[SL_KINDS][9] = {".clip", ".seq", ".clipgrp", ".seqgrp", ".fx1"};
 
 /* ---- strings */
 static unsigned len(const char *s)
@@ -236,9 +284,24 @@ static int dot_of(const char *s)                    /* the last dot, or the end 
     return d < 0 ? n : d;
 }
 
-static int is_kind(const char *name, unsigned k)
+static int kind_of(const char *name)                /* SL_K_* by its ending, -1: another file */
 {
-    return same(name + dot_of(name), ext[k]);
+    int k = SL_KINDS - 1;
+    char e[6];
+    put(e, 0, sizeof e, name + dot_of(name));
+    if (e[0] && e[1] && e[2] && e[3] >= '1' && e[3] <= '4')
+        e[3] = '1';                                    /* .fx1 .. .fx4 */
+    if (same(e, ext[SL_K_FX]))
+        return SL_K_FX;
+    while (--k >= 0 && !same(name + dot_of(name), ext[k]))
+        ;
+    return k;
+}
+
+static int is_kind(const char *name, unsigned grid)  /* one of the two files of a page */
+{
+    int k = kind_of(name);
+    return k >= 0 && SL_GRID((unsigned)k) == grid;
 }
 
 /* ---- the messages */
@@ -252,6 +315,7 @@ static void box_off(struct ui *u)
 {
     uint8_t *w = (uint8_t *)u->box, *at = PARENT(w);
     u->msg = 0;
+    cm_close(&UI3(u)->col);
     if (!at)
         return;
     fw_child_off(at, w);
@@ -291,6 +355,7 @@ static void name_lines(struct ui *u, const char *name, const char *tail)
 static void say(struct ui *u, uint32_t life)         /* the lines are there */
 {
     box_off(u);
+    UI3(u)->ask = ASK_NOTHING;
     u->life = life;
     u->msg = 1;
 }
@@ -305,6 +370,28 @@ static void say1(struct ui *u, const char *text, uint32_t life)
     say(u, life);
 }
 
+int slu_tell(const char *a, const char *b)
+{
+    struct ui *u = ui(1);
+    if (!u || sl_big())                                /* (what is on the screen now goes when the project comes) */
+        return 0;
+    u->lines = 0;
+    line(u, 1, a, "");
+    for (;; b++) {                                     /* b: a line, or some with a \n between */
+        char l[SMALL / 2 + 1];
+        unsigned n = 0;
+        for (; *b && *b != '\n'; b++)
+            if (n + 1u < sizeof l)
+                l[n++] = *b;
+        l[n] = 0;
+        line(u, 1, l, "");
+        if (!*b)
+            break;
+    }
+    say(u, LONG);
+    return 1;
+}
+
 static const char *base_name(const char *path)
 {
     const char *b = path;
@@ -317,10 +404,15 @@ static const char *base_name(const char *path)
 static void say_end(struct ui *u, unsigned kind, unsigned op, unsigned status, const struct sl_res *r)
 {
     u->lines = 0;
-    if (status == SL_E_WAV && r) {
-        line(u, 1, "Impossible to load", "");
-        name_lines(u, base_name(r->name), " file:");
-        line(u, 1, "file not found on device", "");
+    if ((status == SL_E_WAV || status == SL_SOME) && r) {
+        if (status == SL_SOME) {                       /* a .clipgrp: in, and these pads are silent */
+            line(u, 1, r->undo == 1 ? "Undone, not found:" : "Loaded, not found:", "");
+            name_lines(u, base_name(r->name), "");
+        } else {
+            line(u, 1, "Impossible to load", "");
+            name_lines(u, base_name(r->name), " file:");
+            line(u, 1, "file not found on device", "");
+        }
         if (r->more) {
             char t[8], *p = t + sizeof t;
             unsigned n = r->more;
@@ -352,15 +444,33 @@ static void say_end(struct ui *u, unsigned kind, unsigned op, unsigned status, c
          0, "Too many Multisample files"},
     };
     const char *t = status < 9u ? text[op == SL_LOAD][status] : 0;
-    if (op == SL_LOAD && status == SL_E_BUSY && kind == SL_K_SEQ && u->wait)
-        t = "A sequence already waits";
+    if (op == SL_LOAD && status == SL_E_BUSY && SL_GRID(kind) == 1u && u->wait)
+        t = u->wait > 1 ? "16 sequences already wait" : "A sequence already waits";
     if (t)
         line(u, 1, t, "");
     else
-        line(u, 1, "Not a valid ", ext[kind]);
+    {
+        char e[9];
+        COPY(e, ext[kind]);
+        if (kind == SL_K_FX)
+            e[3] = (char)('1' + (u->id & 3u));
+        line(u, 1, "Not a valid ", e);
+    }
     if (op == SL_LOAD && status == SL_E_BAD)
         line(u, 1, "file", "");
     say(u, SHORT);
+}
+
+/* the box's text, from the line y down */
+static void lines_draw(const struct ui *u, const int32_t *r, int32_t y, int roomy, void *canvas)
+{
+    for (int i = 0; i < u->lines; i++) {
+        int big = u->big >> i & 1;
+        int32_t n = (int32_t)len(u->line[i]) * (big ? 12 : 6), h = roomy ? 30 : big ? 20 : 11;
+        y -= h;
+        int32_t at[4] = {r[0] + (r[2] - n) / 2, y + (h - (big ? 16 : 8)) / 2, n, big ? 16 : 8};
+        (big ? fw_text16 : fw_text8)(u->line[i], at, 15, canvas);
+    }
 }
 
 /* the widget: the box and its lines, in the popups' pass */
@@ -378,14 +488,7 @@ static void box_draw(uint8_t *w, const uint8_t *dc)
     fw_fill(r, 2, canvas);
     fw_fill(in, 1, canvas);
     int roomy = r[3] == 30 * u->lines;
-    int32_t y = r[1] + r[3] - (roomy ? 0 : 4);
-    for (int i = 0; i < u->lines; i++) {
-        int big = u->big >> i & 1;
-        int32_t n = (int32_t)len(u->line[i]) * (big ? 12 : 6), h = roomy ? 30 : big ? 20 : 11;
-        y -= h;
-        int32_t at[4] = {r[0] + (r[2] - n) / 2, y + (h - (big ? 16 : 8)) / 2, n, big ? 16 : 8};
-        (big ? fw_text16 : fw_text8)(u->line[i], at, 15, canvas);
-    }
+    lines_draw(u, r, r[1] + r[3] - (roomy ? 0 : 4), roomy, canvas);
 }
 
 /* stock's base widget, with its own draw, and a finger on it stays on it */
@@ -393,6 +496,143 @@ static const vfn box_vt[14] = {
     (vfn)0x080aeb45, (vfn)box_draw,   (vfn)0x080aeb1d, (vfn)0x080aebab, (vfn)0x080a370d,
     (vfn)0x080a3315, (vfn)0x080a370f, (vfn)0x080a3323, (vfn)0x080a3715, (vfn)0x080a3317,
     (vfn)0x080aeb5f, (vfn)0x080a331b, (vfn)0x080aec05, (vfn)0x080a3321};
+
+/* ---- a question: its text over its buttons, each a cell of its own as in stock's box */
+#define EDGE 2                     /* the box's edge, and what is between two cells */
+#define ASK_BTN_H 40               /* stock's OK */
+#define ID_ASK 0x7efu              /* + 0 REPLACE, 1 KEEP BOTH, 2 CANCEL */
+enum { REPLACE, KEEP_BOTH, CANCEL, AWAY };  /* AWAY: a touch no button had, or the screen is gone */
+enum { M_SAVE, M_LOAD, M_UNDO };   /* an FX's FILE */
+
+static void ask_draw(uint8_t *w, const uint8_t *dc)
+{
+    const struct ui *u = (const struct ui *)(w - __builtin_offsetof(struct ui, box));
+    const int32_t *r = UI3(u)->box;
+    if (dc[1]) {
+        void *canvas = *(void *const *)(dc + 4);
+        const int32_t y = r[1] + ASK_BTN_H + 2 * EDGE, h = r[3] - ASK_BTN_H - 3 * EDGE;
+        const int32_t text[4] = {r[0] + EDGE, y, r[2] - 2 * EDGE, h};
+        const int roomy = h >= 30 * u->lines;
+        fw_fill(r, 2, canvas);
+        fw_fill(text, 1, canvas);
+        lines_draw(u, r, y + h - (roomy ? (h - 30 * u->lines) / 2 : 4), roomy, canvas);
+    }
+    fw_children(w, dc);
+}
+
+static void ask_up(uint8_t *w, const int32_t *pt, int finger)      /* a touch no button had */
+{
+    struct ui *u = (struct ui *)(w - __builtin_offsetof(struct ui, box));
+    (void)pt;
+    (void)finger;
+    if (!UI3(u)->answer)
+        UI3(u)->answer = AWAY + 1;
+}
+
+static int ask_notify(uint8_t *w, const uint16_t *msg)
+{
+    struct ui *u = (struct ui *)(w - __builtin_offsetof(struct ui, box));
+    unsigned k = msg[6] - ID_ASK;
+    if (msg[0] == 2 && k <= CANCEL && !UI3(u)->answer)
+        UI3(u)->answer = (uint8_t)(k + 1u);
+    return 0;
+}
+
+static const vfn ask_vt[14] = {
+    (vfn)0x080aeb45, (vfn)ask_draw,   (vfn)0x080aeb1d, (vfn)0x080aebab, (vfn)0x080a370d,
+    (vfn)0x080a3315, (vfn)ask_up,     (vfn)0x080a3323, (vfn)0x080a3715, (vfn)0x080a3317,
+    (vfn)0x080aeb5f, (vfn)0x080a331b, (vfn)ask_notify, (vfn)0x080a3321};
+
+/* COLOR's: the same, a finger on the swatches */
+static void col_draw(uint8_t *w, const uint8_t *dc)
+{
+    const struct ui *u = (const struct ui *)(w - __builtin_offsetof(struct ui, box));
+    if (dc[1])
+        cm_draw(&UI3(u)->col, UI3(u)->box, u->line[0], *(void *const *)(dc + 4));
+    fw_children(w, dc);
+}
+
+static void popups_again(uint8_t *w)
+{
+    w[W_DIRTY + 1] = 1;
+    GUI_PTR[GUI_DRAW + 1] = 1;
+}
+
+static void col_down(uint8_t *w, const int32_t *pt, int finger)
+{
+    struct ui3 *q = UI3((struct ui *)(w - __builtin_offsetof(struct ui, box)));
+    (void)finger;
+    if (cm_touch(&q->col, q->box, pt, 1))
+        popups_again(w);
+}
+
+static void col_move(uint8_t *w, const int32_t *pt, int finger)
+{
+    struct ui3 *q = UI3((struct ui *)(w - __builtin_offsetof(struct ui, box)));
+    (void)finger;
+    if (cm_touch(&q->col, q->box, pt, 0))
+        popups_again(w);
+}
+
+static void col_up(uint8_t *w, const int32_t *pt, int finger)
+{
+    if (UI3((struct ui *)(w - __builtin_offsetof(struct ui, box)))->col.out)
+        ask_up(w, pt, finger);
+}
+
+static const vfn col_vt[14] = {
+    (vfn)0x080aeb45, (vfn)col_draw,   (vfn)0x080aeb1d, (vfn)0x080aebab, (vfn)col_down,
+    (vfn)col_move,   (vfn)col_up,     (vfn)0x080a3323, (vfn)0x080a3715, (vfn)0x080a3317,
+    (vfn)0x080aeb5f, (vfn)0x080a331b, (vfn)ask_notify, (vfn)0x080a3321};
+
+/* BACK or a page's key since the box is up: on a page of the grid neither changes the screen, or shows the same one again.
+   Stock's ring of key events (FUN_080437d4 fills it, the app's loop FUN_08043a84 takes them; an event stays there after) */
+#define KEY_RING 0x240021bcu
+#define KEY_COUNT (*(const volatile uint32_t *)(KEY_RING + 0x604u))
+#define KEY(i) (*(const volatile uint16_t *)(KEY_RING + ((i) & 63u) * 0x18u))
+static int left_by_key(struct ui3 *q)
+{
+    int left = 0;
+    for (uint32_t n = KEY_COUNT; q->keys != n; q->keys++)
+        left |= KEY(q->keys) == 7u || KEY(q->keys) == 0xf9u;
+    return left;
+}
+
+/* the buttons in, or (a message) out. h: the text's height */
+static void ask_make(struct ui *u, uint8_t *w, int32_t h)
+{
+    static const char *const text[3] = {"REPLACE", "KEEP BOTH", "CANCEL"};
+    static const char *const file[3] = {"SAVE", "LOAD", "UNDO"};
+    /* x and width, by ASK_NAME, _PADS, _COLOR (CANCEL on the left, YES on the right), _FX (0: none) */
+    static const int16_t place[4][3][2] = {{{0, 96}, {98, 124}, {224, 84}}, {{0, 153}, {0, 0}, {155, 153}},
+                                           {{155, 153}, {0, 0}, {0, 153}}, {{0, 101}, {103, 102}, {207, 101}}};
+    struct ui3 *q = UI3(u);
+    h += ASK_BTN_H + 3 * EDGE;
+    q->box[0] = BOX_X;
+    q->box[1] = h < BOX_TOP ? BOX_TOP - h : 0;
+    q->box[2] = BOX_W;
+    q->box[3] = h;
+    for (unsigned i = 0; i < 3; i++) {
+        uint8_t *b = BTN(u, i);
+        const int16_t *x = place[q->ask - ASK_NAME][i];
+        if (!x[1])
+            continue;
+        const int32_t r[4] = {BOX_X + EDGE + x[0], q->box[1] + EDGE, x[1], ASK_BTN_H};
+        fw_btn_new(b);
+        fw_btn_over(b, 1);
+        fw_btn_label(b, i == REPLACE && q->ask == ASK_COLOR ? "YES" : (q->ask == ASK_FX ? file : text)[i]);
+        I32(b, W_ID) = (int32_t)(ID_ASK + i);
+        fw_btn_font(b, 5);
+        ((rect_fn)VT(b)[0x20 / 4])(b, r);
+        if (q->ask == ASK_FX && i == M_UNDO && !fx_can_undo(q->id))
+            fw_btn_enable(b, 0, 0);
+        fw_child_add(w, b);
+    }
+    q->answer = 0;
+    q->keys = KEY_COUNT;
+}
+
+static void ask_frame(struct ui *u, uint8_t *now);
 
 static void box_frame(struct ui *u)
 {
@@ -405,18 +645,28 @@ static void box_frame(struct ui *u)
         /* the app has left the keyboard or the browser, the GUI not yet: the message is for the screen that comes */
         if ((now == gui + GUI_KB && scr != SCR_KB) || (now == gui + GUI_BROWSER && scr != SCR_BROWSER))
             return;
-        if (!u->box[0])
-            fw_widget(w);
-        *(const vfn **)w = box_vt;
+        unsigned ask = UI3(u)->ask;
+        if (ask == ASK_COLOR && now != UI3(u)->col.view) {   /* its page is gone already */
+            box_off(u);
+            return;
+        }
+        fw_widget(w);                                  /* (new each time: no buttons in it) */
+        *(const vfn **)w = ask == ASK_COLOR ? col_vt : ask ? ask_vt : box_vt;
         int32_t h = 0;
-        unsigned roomy = u->lines <= 4 && !((u->big + 1u) & ((1u << u->lines) - 1u));
+        unsigned roomy = u->lines <= (ask ? 2 : 4) && !((u->big + 1u) & ((1u << u->lines) - 1u));
         for (int i = 0; i < u->lines; i++)
             h += roomy ? 30 : u->big >> i & 1 ? 20 : 11;
         h += roomy ? 0 : 8;
-        I32(w, W_BOX) = BOX_X;
-        I32(w, W_BOX + 4) = h < BOX_TOP ? BOX_TOP - h : 0; /* (134 with the longest name: a fill below 0 is not cut) */
-        I32(w, W_BOX + 8) = BOX_W;
-        I32(w, W_BOX + 12) = h;
+        if (ask == ASK_COLOR) {
+            h = CM_HEIGHT;
+            cm_hold(&UI3(u)->col);
+        }
+        if (ask)
+            ask_make(u, w, h);
+        I32(w, W_BOX) = ask ? 0 : BOX_X;
+        I32(w, W_BOX + 4) = ask || h >= BOX_TOP ? 0 : BOX_TOP - h; /* (134 with the longest name: a fill below 0 is not cut) */
+        I32(w, W_BOX + 8) = ask ? 320 : BOX_W;
+        I32(w, W_BOX + 12) = ask ? 240 : h;
         fw_child_add(now, w);
         fw_child_front(now, w);
         w[W_DIRTY + 1] = 1;
@@ -424,6 +674,10 @@ static void box_frame(struct ui *u)
         u->up = fw_tick();
         u->tap = 0;
         u->msg = 2;
+        return;
+    }
+    if (UI3(u)->ask) {
+        ask_frame(u, now);
         return;
     }
     if (!fingers)
@@ -461,31 +715,46 @@ static const vfn wait_vt[14] = {
     (vfn)0x080a3315, (vfn)0x080a370f, (vfn)0x080a3711, (vfn)0x080c1861, (vfn)0x080a3317,
     (vfn)0x080aeb5f, (vfn)0x080a331b, (vfn)0x080c18ed, (vfn)0x080c18f1};
 
-static void wait_mark(unsigned id, int on)
+static void wait_mark(unsigned marks, int on)
 {
     uint8_t *gui = GUI_PTR;
-    if (!gui || (id >> 4 & 0xfu) > 3 || (id & 0xfu) > 3)
-        return;
-    const void **vt = (const void **)(gui + GUI_GRID + 0x1b08u + (id >> 4 & 0xfu) * 0x610u + (id & 0xfu) * 0x184u);
-    if (*vt != (on ? (const void *)OV_VT : (const void *)wait_vt))
-        return;
-    *vt = on ? (const void *)wait_vt : (const void *)OV_VT;
-    if (view_now() == gui + GUI_GRID)
+    unsigned done = 0;
+    for (unsigned i = 0; gui && marks >> i; i++) {
+        const void **vt = (const void **)(gui + GUI_GRID + 0x1b08u + (i >> 2) * 0x610u + (i & 3u) * 0x184u);
+        if (!(marks >> i & 1u) || *vt != (on ? (const void *)OV_VT : (const void *)wait_vt))
+            continue;
+        *vt = on ? (const void *)wait_vt : (const void *)OV_VT;
+        done = 1;
+    }
+    if (done && view_now() == gui + GUI_GRID)
         gui[GUI_DRAW] = gui[GUI_DRAW + 1] = 1;
+}
+
+/* the sequences of a request that wait for their start: bit row * 4 + col */
+static unsigned waiting(unsigned kind, unsigned id)
+{
+    unsigned marks = 0;
+    for (unsigned i = 0; SL_GRID(kind) == 1u && i < 16u; i++) {
+        unsigned c = 0x100u | (i >> 2) << 4 | (i & 3u);
+        if ((SL_GROUP(kind) || c == id) && sl_waiting(SL_K_SEQ, c))
+            marks |= 1u << i;
+    }
+    return marks;
 }
 
 /* ---- a request's end */
 static void land(struct ui *u, int ok)
 {
     /* "<-" while it was read, and the pad's Record page is up (not recording): the pad is no longer empty */
-    if (ok && u->kind == SL_K_CLIP && APP[APP_SCREEN] == SCR_RECORD && *(const uint16_t *)(APP + APP_PAD) == u->id
-        && !GUI_PTR[GUI_RECORD + REC_RUNS]) {
+    unsigned pad = *(const uint16_t *)(APP + APP_PAD), grid = SL_GRID(u->kind), all = SL_GROUP(u->kind);
+    if (ok && !grid && APP[APP_SCREEN] == SCR_RECORD && !GUI_PTR[GUI_RECORD + REC_RUNS]
+        && (all ? pad < 0x40u && !pad_empty_b2((const uint8_t *)store_for(pad) + 0x18) : pad == u->id)) {
         fw_set_screen(APP, SCR_WAVE, 0, 0);
         return;
     }
-    if (APP[APP_SCREEN] != SCR_BROWSER || u->in != u->kind + 1 || u->to != u->id)
+    if (APP[APP_SCREEN] != SCR_BROWSER || u->in != grid + 1 || (!all && u->to != u->id))
         return;                                        /* the browser was left meanwhile */
-    unsigned scr = u->kind == SL_K_SEQ ? SCR_GRID : ok && u->from == SCR_RECORD ? SCR_WAVE : u->from;
+    unsigned scr = grid == 1u ? SCR_GRID : ok && u->from == SCR_RECORD ? SCR_WAVE : u->from;
     fw_set_screen(APP, (int)scr, 0, 0);
 }
 
@@ -496,37 +765,105 @@ static void loading_off(struct ui *u)
         box_off(u);
 }
 
-static const char *folder_of(struct ui *u, unsigned k)
+static const char *folder_of(struct ui *u, unsigned grid)
 {
-    return u->known[k] ? DIR(ST(u), k) : k == SL_K_CLIP ? "\\Clips" : "\\Sequences";
+    return KNOWN(u, grid) ? FOLDER(u, grid) : grid == 2u ? "\\FX" : grid ? "\\Sequences" : "\\Clips";
+}
+
+static const char *project(void)                    /* its folder's name */
+{
+    return base_name(fw_str(APP + APP_PROJECT));
+}
+
+static uint32_t sum(const char *s)
+{
+    uint32_t h = 2166136261u;
+    while (*s)
+        h = (h ^ (uint8_t)*s++) * 16777619u;
+    return h;
+}
+
+/* the name the page's SAVE proposes next, while this project is open */
+static void group_is(struct ui *u, unsigned grid, const char *file)
+{
+    unsigned n = (unsigned)dot_of(file);
+    put(UI3(u)->group[grid], 0, n < STEM_MAX ? n + 1u : STEM_MAX + 1u, file);
+    UI3(u)->of[grid] = sum(project());
+}
+
+static void loaded(struct ui *u, const struct sl_res *r)
+{
+    char *g = UI3(u)->group[0], *was = UI3(u)->was;
+    if (r->undo == 1) {                                /* (of a .clip's: the name was not touched) */
+        if (*was)
+            put(g, 0, STEM_MAX + 1u, *was == 1 ? "" : was);
+        *was = 0;
+    } else if (SL_GROUP(r->kind)) {
+        if (!SL_GRID(r->kind))
+            put(was, 0, STEM_MAX + 1u, *g && UI3(u)->of[0] == sum(project()) ? g : "\1");
+        group_is(u, SL_GRID(r->kind), base_name(UI3(u)->path));
+    } else if (r->kind == SL_K_CLIP)
+        *was = 0;
+    if (r->status == SL_SOME)
+        say_end(u, r->kind, SL_LOAD, SL_SOME, r);
+    else if (r->undo == 2 && r->kind == SL_K_CLIP)       /* (a .clipgrp: it was asked, or there was nothing to keep) */
+        say1(u, "Loaded, no UNDO: card", LONG);          /* (full, or it did not write) */
+}
+
+static void ask(struct ui *u, unsigned what, unsigned kind, unsigned id, const char *name, unsigned why)
+{
+    struct ui3 *q = UI3(u);
+    u->lines = 0;
+    name_lines(u, name, "");
+    if (what == ASK_PADS)
+        line(u, 1, "No UNDO: ", why == SL_E_FULL ? "card full" : why == SL_E_ROOM ? "memory full" : "card error");
+    line(u, 1, what == ASK_NAME ? "exists already" : "Replace all 16 pads?", "");
+    say(u, 0);
+    q->kind = (uint8_t)kind;
+    q->id = (uint16_t)id;
+    q->ask = (uint8_t)what;
 }
 
 static void ended(struct ui *u, const struct sl_res *r)
 {
-    unsigned k = r->kind & 1u;
+    unsigned k = SL_GRID(r->kind), group = SL_GROUP(r->kind);
     if (u->run && r->kind == u->kind && r->id == u->id && r->op == (u->run == RUN_LOAD ? SL_LOAD : SL_SAVE)) {
         loading_off(u);
-        if (r->status == SL_OK && r->op == SL_LOAD) {
-            land(u, 1);
+        if (r->op == SL_LOAD && (r->status == SL_OK || r->status == SL_SOME)) {
+            if (r->undo != 1)
+                land(u, 1);
+            loaded(u, r);
+            return;
+        }
+        if (r->status == SL_E_EXISTS) {
+            ask(u, ASK_NAME, r->kind, r->id, r->name, 0);
+            return;
+        }
+        if (r->status == SL_E_NOUNDO) {
+            ask(u, ASK_PADS, r->kind, r->id, base_name(UI3(u)->path), r->more);
             return;
         }
         if (r->status == SL_OK) {                    /* saved: LOAD opens on it */
-            if (!u->known[k])
-                put(DIR(ST(u), k), 0, 256, folder_of(u, k));
-            u->known[k] = 1;
-            COPY(u->sel[k], r->name);
+            if (!KNOWN(u, k))
+                put(FOLDER(u, k), 0, 256, folder_of(u, k));
+            KNOWN(u, k) = 1;
+            put(SEL(u, k, r->id), 0, KEPT, r->name);
+            if (group)
+                group_is(u, k, r->name);
         } else if (r->status == SL_E_WAV)
             land(u, 0);
-        say_end(u, k, r->op, r->status, r);
+        say_end(u, r->kind, r->op, r->status, r);
         return;
     }
     /* a .seq that waited: started, or taken away by a project load (nothing to tell), or it failed at the last */
-    if (k == SL_K_SEQ) {
+    if (k == 1u) {
         u->wait = 0;
-        wait_mark(u->seq, 0);
+        wait_mark(u->marks, 0);
     }
-    if (r->status != SL_OK && r->status != SL_E_BUSY)
-        say_end(u, k, r->op, r->status, r);
+    if (r->status == SL_OK || r->status == SL_SOME)
+        loaded(u, r);
+    else if (r->status != SL_E_BUSY)
+        say_end(u, r->kind, r->op, r->status, r);
 }
 
 static __attribute__((noinline)) void results(struct ui *u)
@@ -543,10 +880,11 @@ static __attribute__((noinline)) void results(struct ui *u)
             loading_off(u);
             return;
         }
-        if (u->kind == SL_K_SEQ && sl_waiting(u->kind, u->id)) {
-            loading_off(u);                            /* read, and it waits for the loop's start */
-            u->wait = 1;
-            wait_mark(u->seq = u->id, 1);
+        unsigned marks = waiting(u->kind, u->id);
+        if (marks) {
+            loading_off(u);                            /* read, and it waits for the loop's start, the group for the bar */
+            u->wait = SL_GROUP(u->kind) ? 2 : 1;
+            wait_mark(u->marks = (uint16_t)marks, 1);
             land(u, 1);
             return;
         }                                              /* (read, and going in: a .seq in the next block, a clip once its
@@ -556,17 +894,21 @@ static __attribute__((noinline)) void results(struct ui *u)
         say1(u, u->run == RUN_LOAD ? "Loading..." : "Saving...", 0);
 }
 
-void slu_frame(uint8_t *st)
+static __attribute__((noinline)) void ui_frame(struct ui *u)
 {
-    struct ui *u = (struct ui *)(st + SL_UI);
-    if (!u->any)
-        return;
     if (u->kb && APP[APP_SCREEN] != SCR_KB)
         u->kb = 0;                                     /* left by a key of the unit: no SAVE */
     if (u->run | u->wait)
         results(u);
     if (u->msg)
         box_frame(u);
+}
+
+void slu_frame(uint8_t *st)
+{
+    struct ui *u = (struct ui *)(st + SL_UI);
+    if (u->any)
+        ui_frame(u);
 }
 
 static void started(struct ui *u, unsigned run, unsigned kind, unsigned id, int r)
@@ -580,8 +922,45 @@ static void started(struct ui *u, unsigned run, unsigned kind, unsigned id, int 
         say_end(u, kind, run == RUN_LOAD ? SL_LOAD : SL_SAVE, (unsigned)r, 0);
 }
 
+static void fx_answer(uint8_t *view, unsigned slot, unsigned a);
+/* the question is up: an answer, or its screen is gone (nothing is done then) */
+static void ask_frame(struct ui *u, uint8_t *now)
+{
+    struct ui3 *q = UI3(u);
+    uint8_t *w = (uint8_t *)u->box;
+    unsigned a = q->answer, what = q->ask;
+    if (left_by_key(q) || PARENT(w) != now || (what == ASK_COLOR && sl_big()))
+        a = AWAY + 1;
+    if (!a) {
+        /* a button went down or up: the popups' pass, which not every view asks for (box_frame) */
+        for (unsigned i = 0; i < 3; i++)
+            if (BTN(u, i)[W_DIRTY + 1])
+                GUI_PTR[GUI_DRAW + 1] = 1;
+        if (what == ASK_COLOR && cm_frame(&q->col))
+            popups_again(w);
+        return;
+    }
+    box_off(u);
+    q->ask = ASK_NOTHING;
+    if (a == AWAY + 1 || (a == CANCEL + 1 && what != ASK_FX))
+        return;
+    if (what == ASK_FX) {
+        fx_answer(now, q->id, a - 1u);
+        return;
+    }
+    if (what == ASK_COLOR) {
+        cm_apply(&q->col);
+        return;
+    }
+    if (what == ASK_PADS)
+        started(u, RUN_LOAD, q->kind, q->id, sl_load_over(q->path));
+    else
+        started(u, RUN_SAVE, q->kind, q->id, sl_save(q->kind, q->id, folder_of(u, SL_GRID(q->kind)), q->stem,
+                                                     a == REPLACE + 1 ? SL_REPLACE : SL_KEEP));
+}
+
 /* ---- SAVE: the keyboard on a proposed name, then the file */
-static void ask(uint8_t *view, const char *text)
+static void keyboard(uint8_t *view, const char *text)
 {
     uint8_t *gui = GUI_PTR;
     /* a WAV's Rename / Save As whose keyboard was left by a key of the unit: stock would take this text for its own */
@@ -597,6 +976,10 @@ static void ask(uint8_t *view, const char *text)
 /* the thing's own name, else its sample's, else its Shape's / table's, else its number */
 static void propose(char out[32], unsigned kind, unsigned id)
 {
+    if (kind == SL_K_FX) {
+        put(out, 0, 32, fx_kind(id));
+        return;
+    }
     const uint8_t *store = store_for(id);
     char name[NAME_MAX + 1];
     unsigned n = 0;
@@ -618,6 +1001,16 @@ static void propose(char out[32], unsigned kind, unsigned id)
     }
 }
 
+static void save_as(uint8_t *view, struct ui *u, unsigned kind, unsigned id, const char *text)
+{
+    u->kkind = (uint8_t)kind;
+    u->kid = (uint16_t)id;
+    u->kfrom = APP[APP_SCREEN];
+    u->ren = 0;
+    keyboard(view, text);
+    u->kb = 1;
+}
+
 void slu_save(uint8_t *view, unsigned kind, unsigned id)
 {
     struct ui *u = ui(1);
@@ -629,12 +1022,49 @@ void slu_save(uint8_t *view, unsigned kind, unsigned id)
     }
     char text[32];
     propose(text, kind, id);
-    u->kkind = (uint8_t)kind;
-    u->kid = (uint16_t)id;
-    u->kfrom = APP[APP_SCREEN];
-    u->ren = 0;
-    ask(view, text);
-    u->kb = 1;
+    save_as(view, u, kind, id, text);
+}
+
+void slu_undo(void)
+{
+    struct ui *u = ui(0);
+    if (u && sl_undo_is())
+        started(u, RUN_LOAD, SL_K_CLIPS, 0, u->run ? SL_E_BUSY : sl_undo());
+}
+
+/* a page: the group last loaded or saved there with this project open, else the project's name */
+void slu_grp_save(uint8_t *view, unsigned grid)
+{
+    struct ui *u = ui(1);
+    if (!u)
+        return;
+    unsigned kind = grid ? SL_K_SEQS : SL_K_CLIPS;
+    if (u->run || sl_busy()) {
+        say_end(u, kind, SL_SAVE, SL_E_BUSY, 0);
+        return;
+    }
+    const char *was = UI3(u)->group[grid], *name = project();
+    char text[32];
+    COPY(text, *was && UI3(u)->of[grid] == sum(name) ? was : *name ? name : grid ? "Sequences" : "Pads");
+    save_as(view, u, kind, grid << 8, text);
+}
+
+/* a page's COLOR: the menu on its next frame */
+void slu_color(uint8_t *view, unsigned id)
+{
+    struct ui *u = ui(1);
+    if (!u)
+        return;
+    unsigned kind = id & 0x100u ? SL_K_SEQ : SL_K_CLIP;
+    if (u->run || sl_busy()) {                         /* (what it says when it ends would take the menu's place) */
+        say_end(u, kind, SL_SAVE, SL_E_BUSY, 0);
+        return;
+    }
+    char name[32];
+    propose(name, kind, id);
+    say1(u, name, 0);
+    cm_open(&UI3(u)->col, view, id);
+    UI3(u)->ask = ASK_COLOR;
 }
 
 /* rename.c, the keyboard closed: 1 = it was up for a SAVE */
@@ -644,30 +1074,40 @@ int slu_kb_done(uint8_t *nv, int ok, unsigned origin)
     if (!u || !u->kb)
         return 0;
     u->kb = 0;
-    if (ok && origin == u->kfrom)
-        started(u, RUN_SAVE, u->kkind, u->kid,
-                sl_save(u->kkind, u->kid, folder_of(u, u->kkind), (const char *)nv + NV_TEXT));
+    char *stem = UI3(u)->stem;
+    if (ok && origin == u->kfrom) {
+        put(stem, 0, STEM_MAX + 1u, (const char *)nv + NV_TEXT);
+        started(u, RUN_SAVE, u->kkind, u->kid, sl_save(u->kkind, u->kid, folder_of(u, SL_GRID(u->kkind)), stem, SL_ASK));
+    }
     return 1;
 }
 
 /* ---- the browser */
-static int filter_kind(void)                          /* SL_K_*, or -1: stock's */
+static int filter_grid(void)                          /* SL_GRID, or -1: stock's */
 {
     char c = (char)APP[APP_FILTER + 2];
-    return c == 'c' ? SL_K_CLIP : c == 's' ? SL_K_SEQ : -1;
+    return c == 'c' ? 0 : c == 's' ? 1 : c == 'f' ? 2 : -1;
 }
 
-static void browse(unsigned kind, unsigned id)
+static int groups_too(void)                           /* the filter ends in '*': the page's own LOAD */
+{
+    const char *f = (const char *)APP + APP_FILTER;
+    return f[len(f) - 1u] == '*';
+}
+
+static void browse(unsigned kind, unsigned id, int groups)
 {
     struct ui *u = ui(1);
     if (!u)
         return;
-    if (kind == SL_K_SEQ && u->wait) {
+    if (SL_GRID(kind) == 1u && u->wait) {
         say_end(u, kind, SL_LOAD, SL_E_BUSY, 0);
         return;
     }
     char *f = (char *)APP + APP_FILTER;
-    put(f, put(f, 0, 8, "*"), 8, ext[kind]);
+    put(f, put(f, put(f, 0, 8, "*"), 8, ext[kind]), 8, groups ? "*" : "");
+    if (kind == SL_K_FX)
+        f[4] = (char)('1' + (id & 3u));                /* "*.fx1": this FX's own */
     APP[APP_FILTER_END] = 0;
     u->to = (uint16_t)id;
     u->from = APP[APP_SCREEN];
@@ -675,16 +1115,54 @@ static void browse(unsigned kind, unsigned id)
     fw_set_screen(APP, SCR_BROWSER, kind == SL_K_SEQ, 0);
 }
 
+/* ---- FILE, on the pages of FX 1 .. 4: "FX 1: Delay" over SAVE, LOAD, UNDO. The knobs show what LOAD and UNDO did */
+void slu_fx_menu(const uint8_t *view)
+{
+    static const uint8_t slot_of[8] = {0, 1, 0xff, 2, 3, 0xff, 0xff, 0xff};      /* FX cell rows */
+    unsigned cell = *(const uint16_t *)(view + 0x367c), slot = slot_of[cell >> 4 & 7u];
+    struct ui *u = (cell & 0xff8fu) == 0x300u && slot < 4u ? ui(1) : 0;
+    if (!u || (u->msg && !u->life))                    /* (a load or a save says it is under way) */
+        return;
+    char t[8] = {'F', 'X', ' ', (char)('1' + slot), ':', ' ', 0};
+    u->lines = 0;
+    line(u, 1, t, fx_kind(slot));
+    say(u, 0);
+    UI3(u)->id = (uint16_t)slot;
+    UI3(u)->ask = ASK_FX;
+}
+
+int slu_fx_asks(void)
+{
+    struct ui *u = ui(0);
+    return u && u->msg && UI3(u)->ask == ASK_FX;
+}
+
+static void fx_answer(uint8_t *view, unsigned slot, unsigned a)
+{
+    if (a == M_LOAD)
+        browse(SL_K_FX, 0x200u | slot, 0);
+    else if (a == M_SAVE)
+        slu_save(view, SL_K_FX, 0x200u | slot);
+    else
+        fx_undo(slot);
+}
+
 void slu_clip_browser(uint8_t *view, unsigned pad)
 {
     (void)view;
-    browse(SL_K_CLIP, pad & 0xffu);
+    browse(SL_K_CLIP, pad & 0xffu, 0);
+}
+
+void slu_pads_browser(uint8_t *view, unsigned pad)
+{
+    (void)view;
+    browse(SL_K_CLIP, pad & 0xffu, 1);
 }
 
 void slu_seq_browser(uint8_t *view, unsigned seq)
 {
     (void)view;
-    browse(SL_K_SEQ, 0x100u | (seq & 0xffu));
+    browse(SL_K_SEQ, 0x100u | (seq & 0xffu), 1);
 }
 
 static void rows_blank(uint8_t *v)                    /* the other list's names are not this one's */
@@ -734,14 +1212,14 @@ static void path_of(char out[256], const uint8_t *v, const char *name)
     put(out, n, 256, name);
 }
 
-#define STEM_MAX 31u               /* the keyboard's */
-/* The keyboard is back from a Rename: the text with our ending, as sl_save makes a name of it (saveload.c file_name); a
+/* The keyboard is back from a Rename: the text with the file's own ending, as sl_save makes a name of it (saveload.c file_name); a
    name of the list gets " 2", " 3" .. after it. Unchanged: nothing. The card's f_rename never replaces a file */
-static __attribute__((noinline)) void rename_done(uint8_t *v, unsigned k)
+static __attribute__((noinline)) void rename_done(uint8_t *v)
 {
-    char text[256], name[STEM_MAX + 8u], e[256];
+    char text[256], name[STEM_MAX + sizeof ext[0]], e[256];
     const char *old = (const char *)v + V_OLD, *t = text;
-    if (!fw_kb_ok(GUI_PTR + GUI_KB, text))
+    int k = kind_of(old);
+    if (!fw_kb_ok(GUI_PTR + GUI_KB, text) || k < 0)
         return;
     unsigned stem = (unsigned)dot_of(old), n = 0;
     while (*t == ' ')
@@ -767,7 +1245,7 @@ static __attribute__((noinline)) void rename_done(uint8_t *v, unsigned k)
         put(name, 0, at + 1u, text);
         if (m)
             at = put(name, at, sizeof name, num);
-        put(name, at, sizeof name, ext[k]);
+        put(name, at, sizeof name, k == SL_K_FX ? old + stem : ext[k]);
         int taken = 0;
         for (uint32_t j = 0; !taken && fw_entry(LIST, j, e); j++)
             taken = same(e, name) && !same(e, old);
@@ -790,10 +1268,10 @@ static void show(struct ui *u, uint8_t *v, unsigned k)
     }
     u->in = (uint8_t)(k + 1u);
     put((char *)v + V_FOLDER, 0, 256, folder_of(u, k));
-    put((char *)v + V_WANT, 0, 256, u->sel[k]);
+    put((char *)v + V_WANT, 0, 256, SEL(u, k, u->to));
     if (u->ren) {
         u->ren = 0;
-        rename_done(v, k);
+        rename_done(v);
     }
     u->first = 1;
     u->fell = 0;
@@ -818,11 +1296,11 @@ static void leave(struct ui *u, uint8_t *v)
     unsigned k = u->in - 1u;
     char e[256];
     if (!u->fell) {
-        put(DIR(ST(u), k), 0, 256, (const char *)v + V_FOLDER);
-        u->known[k] = u->first ? u->known[k] : 1;
+        put(FOLDER(u, k), 0, 256, (const char *)v + V_FOLDER);
+        KNOWN(u, k) = u->first ? KNOWN(u, k) : 1;
     }
     if (fw_entry(LIST, (uint32_t)I32(v, V_SEL), e) && !u->first)
-        COPY(u->sel[k], e);
+        put(SEL(u, k, u->to), 0, KEPT, e);
     u->in = 0;
     put((char *)v + V_FOLDER, 0, 256, DIR(ST(u), 2));
     put((char *)v + V_WANT, 0, 256, u->wav_want);
@@ -840,8 +1318,8 @@ int slb_message(uint8_t *v, const uint16_t *msg)
     if (!u)
         return fw_br_message(v, msg);
     unsigned type = msg[0];
-    if (type == 0xd4 && filter_kind() >= 0) {
-        show(u, v, (unsigned)filter_kind());
+    if (type == 0xd4 && filter_grid() >= 0) {
+        show(u, v, (unsigned)filter_grid());
         return 0;
     }
     int r = fw_br_message(v, msg);
@@ -864,17 +1342,23 @@ int slb_message(uint8_t *v, const uint16_t *msg)
 /* Load on the entry selected. 1 = stock's: a folder */
 static __attribute__((noinline)) int take(struct ui *u, uint8_t *v)
 {
-    char name[256], path[256];
-    unsigned k = u->in - 1u;
+    char name[256], path[256], *p = path;
+    unsigned grid = u->in - 1u;
     if (!fw_entry(LIST, (uint32_t)I32(v, V_SEL), name))
         return 0;
     if (name[0] == '\\')
         return 1;
-    if (!is_kind(name, k))
-        return 0;                                      /* the list before this one */
+    int k = kind_of(name);
+    if (!is_kind(name, grid) || (SL_GROUP((unsigned)k) && !groups_too()))
+        return 0;                                      /* the list before this one (or "x.clip.bak") */
     u->first = u->fell = 0;
-    path_of(path, v, name);
-    started(u, RUN_LOAD, k, u->to, sl_load(k, u->to, path));
+    unsigned id = u->to;
+    if (SL_GROUP((unsigned)k)) {
+        id = grid << 8;
+        p = UI3(u)->path;                              /* kept: the question's, and the name that is proposed next */
+    }
+    path_of(p, v, name);
+    started(u, RUN_LOAD, (unsigned)k, id, sl_load((unsigned)k, id, p));
     return 0;
 }
 
@@ -887,7 +1371,7 @@ static __attribute__((noinline)) void rename_ask(struct ui *u, uint8_t *v)
     char text[STEM_MAX + 1u];
     unsigned stem = (unsigned)dot_of(old);
     put(text, 0, stem < STEM_MAX ? stem + 1u : STEM_MAX + 1u, old);
-    ask(v, text);
+    keyboard(v, text);
     u->ren = 1;
 }
 
@@ -895,7 +1379,7 @@ static __attribute__((noinline)) int stale(const uint8_t *v)
 {
     char name[256];
     return fw_entry(LIST, (uint32_t)I32((uint8_t *)v, V_SEL), name) && name[0] != '\\'
-           && (is_kind(name, SL_K_CLIP) || is_kind(name, SL_K_SEQ));
+           && kind_of(name) >= 0;
 }
 
 /* the view's notify */
@@ -911,7 +1395,7 @@ int slb_notify(uint8_t *v, const uint16_t *msg)
         fw_set_screen(APP, u->from, 0, 0);
         return 0;
     }
-    if (msg[0] == 2 && u->run == RUN_LOAD && (id == ID_LOAD || id == ID_UP || id == ID_FILE))
+    if (msg[0] == 2 && (u->run == RUN_LOAD || (u->msg && UI3(u)->ask)) && (id == ID_LOAD || id == ID_UP || id == ID_FILE))
         return 0;
     if (msg[0] == 2 && id == ID_LOAD && !take(u, v))
         return 0;
@@ -1030,4 +1514,5 @@ void slu_install(uint8_t *gui)
         if (*(const uint32_t *)(gui + at[i]) == POPUP_VT)
             *(const vfn **)(gui + at[i]) = pop_vt;
     sc_load_label(gui);
+    grp_install(gui);
 }

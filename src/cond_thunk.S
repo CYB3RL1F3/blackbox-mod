@@ -16,10 +16,8 @@
 cond_roll:
     ldrb.w  r0, [sp, #EVENT_COND]
     cmp     r0, #100
-    bhs     1f
-    ldr     r12, =0x080c89d4 + 1
-    bx      r12
-1:  push    {r4, lr}
+    blo.w   cond_fw_rand                    @ cond 1..99: stock's rand()
+    push    {r4, lr}
     mov     r1, r5
     bl      cond_decide
     pop     {r4, lr}
@@ -29,4 +27,6 @@ cond_roll:
 2:  strb.w  r0, [sp, #EVENT_COND]
     movs    r0, #1
     bx      lr
-    .ltorg
+
+    .type   cond_fw_rand, %function
+    .set    cond_fw_rand, 0x080c89d5        @ rand (Thumb)

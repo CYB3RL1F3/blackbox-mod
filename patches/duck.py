@@ -53,7 +53,7 @@ PATCHES = [
     hook(0x0805218C, 0x080519E0, "seq_fx"),
     # LFO 2 / 3 (src/lfo.c): pad defaults, the pad store's size (stock 64, of which it uses 59; JOEBOX 2 96, CYBERBOX 110: below), the tab bar, page 3
     hook(0x0809423C, 0x08093EF6, "lfo_defaults"),
-    (0x08093F26, bytes.fromhex("4021"), bytes.fromhex("7621")),   # FUN_08093f20's own first create: 118 (below)
+    (0x08093F26, bytes.fromhex("4021"), bytes.fromhex("7f21")),   # FUN_08093f20's own first create: 127 (below)
     # ... and where a cell is first created (FUN_080949e4): this is the one a pad's store really gets.
     # 3.1.C..F missed it, so a sample pad's store filled up at 64 and LFO 3's Rate / Trig / Offset had nowhere to live
     # (the report: those three knobs do not move).
@@ -76,11 +76,13 @@ PATCHES = [
     # capacity).
     # 110 -> 118 (2.6): the slices' Directions (src/slicedir.h), up to 8 words on a Slicer pad, added only when a slice
     # is not Forward: every store a pad's settings reach goes to 118 together (+64 B a store, 69 stores: 4,416 B).
-    # FUN_080949e4 is rewritten in place with two entries: 0x080949e4 (stock's, so every caller not listed below: 118)
+    # 118 -> 126 (2.9): the pad filter's and pad delay's eight settings (src/padfx.h): the same, +4,416 B again.
+    # 126 -> 127 (2.10): a ninth, the delay's Time in ms: +552 B.
+    # FUN_080949e4 is rewritten in place with two entries: 0x080949e4 (stock's, so every caller not listed below: 127)
     # and 0x080949e8 (96). Same allocations in the same order; the 0x90-byte table zeroed by stock's memset instead of
     # its loop (the 8 bytes this frees are nops).
     (0x080949E4, bytes.fromhex("10b50446036933b10023a38240212046fff739fa10bd01219020aff7b5fc034600f1900100229a80da801a601a810c338b42f8d12061e7e7"),
-     bytes.fromhex("762100e0602170b504460d46036943b901219020aff7b8fc20610021902234f0acf90023a38229462046fff72cfa70bd") + bytes.fromhex("00bf") * 4),
+     bytes.fromhex("7f2100e0602170b504460d46036943b901219020aff7b8fc20610021902234f0acf90023a38229462046fff72cfa70bd") + bytes.fromhex("00bf") * 4),
     # the creates of the 366 stores no pad's settings ever reach (block layers, sections, FX, seqmod; the disk object's
     # layer; the app's UNDO / scratch / clipboard layers and sections, 0x8dd8; the layer getter's dummy 0x8cc8, created
     # by FUN_08094a1c with type 0, which is FUN_080949e4 and nothing else) -> 96

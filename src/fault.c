@@ -369,6 +369,76 @@ __attribute__((naked)) void fault_handler(void)
  * reset - the unit dies exactly when it did before - we only write down where it was and which task had stopped
  * checking in. Clearing EWIF keeps the handler from re-entering for the remaining tick.
  */
+#ifdef FAULT_SHOW
+/*
+ * wdg_record of the screen build (hand-written for the installer's limit; never returns). Rows:
+ *   0 "WDG1"   1 PC   2 LR   3 exception number (0 = a task) << 24 | disk task's age << 12 | GUI task's age, in blocks
+ *   4 5 the disk task   6 7 the GUI task: its saved PC, then what it waits on (its TCB's event list container, an
+ *       SRAM address inside a queue) or, when it waits on nothing (ready, never given the CPU), its saved LR
+ *   8 the USB host's state bytes (0x24009CFC: its thread runs above both tasks)   9 RCC_RSR at this boot
+ * A sleeping task's stack as PendSV (0x08088054) leaves it: r4-r11, EXC_RETURN, s16-s31 if bit 4 of that is clear, the
+ * hardware's frame. Every task stack is in the AXI SRAM: a saved SP outside it is shown (row 4 / 6), not followed.
+ * Row 8 takes the boot record's magic, which every boot writes again.
+ */
+__asm__(
+    "   .pushsection .text.wdg_record,\"ax\",%progbits\n"
+    "   .syntax unified\n"
+    "   .thumb\n"
+    "   .p2align 2\n"
+    "   .global wdg_record\n"
+    "   .type wdg_record, %function\n"
+    "   .thumb_func\n"
+    "wdg_record:\n"                         /* r0 = the exception frame */
+    "   mov     r5, r0\n"
+    "   bl      bkp_enable\n"
+    "   ldr     r4, .Lwrec\n"
+    "   ldr     r0, .Lwmagic\n"
+    "   ldr     r1, [r5, #24]\n"            /* PC */
+    "   ldr     r2, [r5, #20]\n"            /* LR */
+    "   ldr     r3, [r5, #28]\n"            /* xPSR */
+    "   ldr     r6, .Lwsup\n"
+    "   ldmia   r6, {r5, r6, r7}\n"         /* the disk's stamp, the GUI's, the block counter */
+    "   subs    r5, r7, r5\n"
+    "   subs    r6, r7, r6\n"
+    "   orr.w   r6, r6, r5, lsl #12\n"
+    "   orr.w   r3, r6, r3, lsl #24\n"
+    "   stmia   r4!, {r0-r3}\n"
+    "   ldr     r5, .Lwtask\n"
+    "1: ldr     r1, [r5], #8\n"             /* the TCB: the disk's, then the GUI's (the audio's is between) */
+    "   ldr     r0, [r1]\n"
+    "   lsrs    r3, r0, #19\n"
+    "   cmp.w   r3, #0x480\n"               /* 0x24000000..0x2407ffff */
+    "   bne     2f\n"
+    "   ldr     r2, [r0, #32]\n"            /* EXC_RETURN */
+    "   lsls    r2, r2, #27\n"
+    "   it      pl\n"
+    "   addpl   r0, #64\n"
+    "   ldr     r3, [r0, #56]\n"            /* LR */
+    "   ldr     r0, [r0, #60]\n"            /* PC */
+    "   ldr     r2, [r1, #40]\n"            /* the event list it is in, 0 = none */
+    "   cbz     r2, 2f\n"
+    "   mov     r3, r2\n"
+    "2: stmia   r4!, {r0, r3}\n"
+    "   lsls    r2, r4, #28\n"              /* 0x..fd0 after the first, 0x..fd8 after the second */
+    "   bpl     1b\n"
+    "   ldr     r0, .Lwusb\n"
+    "   ldr     r0, [r0]\n"
+    "   str     r0, [r4]\n"
+    "   subs    r4, #32\n"
+    "   mov     r0, r4\n"
+    "   movs    r1, #0\n"
+    "   b.w     diag_screen\n"
+    "   .p2align 2\n"
+    ".Lwrec:    .word 0x38800fb8\n"
+    ".Lwmagic:  .word 0x31474457\n"
+    ".Lwsup:    .word 0x2400a584\n"
+    ".Lwtask:   .word 0x24002e70\n"
+    ".Lwusb:    .word 0x24009cfc\n"
+    "   .size wdg_record, . - wdg_record\n"
+    "   .popsection\n");
+_Static_assert((0x38800fb8u & 0xffu) == 0xb8u, "wdg_record counts its rows by the address (its loop's bpl)");
+void wdg_record(uint32_t *frame, uint32_t exc_return);
+#else
 void wdg_record(uint32_t *frame, uint32_t exc_return)
 {
     uint32_t now = WDG_SUP[2];
@@ -382,16 +452,10 @@ void wdg_record(uint32_t *frame, uint32_t exc_return)
     WDG_REC[7] = (WWDG_CR & 0xffffu) | (WWDG_SR << 16);
     WDG_REC[0] = WDG_MAGIC;
     (void)exc_return;
-#ifdef FAULT_SHOW
-    /* Never returns; its first feed is microseconds away, the reset ~5 ms. Rows: 0 "WDG1", 1 PC, 2 LR, 3 xPSR, 4 age
-       A, 5 age B, 6 now, 7 CR | SR << 16, then the boot record's 8 magic and 9 RCC_RSR at this boot */
-    diag_screen(WDG_REC, 0);
-    __builtin_unreachable();
-#else
     bkp_flush();                               /* ~5 ms to the reset is long, but not a promise */
-#endif
     WWDG_SR = 0;                               /* EWIF: written zero, so the tick runs out once, not in a loop */
 }
+#endif
 
 __attribute__((naked)) void wdg_handler(void)
 {

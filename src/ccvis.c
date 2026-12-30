@@ -18,7 +18,8 @@
  * its four corner knobs; an FX cell's knob page (screens 0x23 / 0x24, view vtable 0x080f07bc: Delay, Reverb); the Mixer:
  * each pad's Level text and Pan marker; FX3's and FX4's knob pages (the same view, rows 3 / 4: fx34.h's targets); a
  * sequence's screen (screen 0x1f..0x21, view vtable 0x080f0f50) and its step screen (screen 0x17, view vtable 0x080f0084):
- * their Step Len and Step Count knobs. Sound: unchanged (nothing here is read by the engine). The MIDI sources are CC,
+ * their Step Len and Step Count knobs. 2.9: Main+'s eight knobs (page2.c), as Main's: what a MIDI source adds is on the
+ * white needle and in the number, all of it on the grey one. Sound: unchanged (nothing here is read by the engine). The MIDI sources are CC,
  * Pitch bend (2.7), Mod Wheel, MIDI Vol and MIDI Pan.
  *
  * THE GREY NEEDLE (2.7). A big knob with a slot from any other source (LFO, LFO 2 / 3, MOD SEQ, LIVE REC, ENV, VEL,
@@ -33,7 +34,8 @@
  * page's Level, Filter, Pitch, Res, Attack, Decay and Release, the LFO page's Rate (free or synced) and Depth, the Gran
  * page's Speed (Sample-type pads; Clip / Slicer pads: the Main page's), the Delay's Time, Feedback and Cutoff, the
  * Reverb's Decay, Damping and Pre-delay; on the Mixer, a grey Pan marker under the pad's own. The list pages, the LFO+
- * page and the corner knobs have no needle: nothing changes there.
+ * page and the corner knobs have no needle: nothing changes there. 2.9: Main+'s eight knobs, their value padfx.c's own
+ * number (pdfx_heard: no voice, no sum to look for), drawn from page2.c's frame (ccv_pf).
  * WHERE THE ENGINE KEEPS IT: a Sample-type pad's newest voice (its own pad's, still sounding), else the pad's own copy
  * of the parameter with the voice sources a note attaches put on it as stock (FUN_0805623c) and envmod.c do: the slots
  * as they are now, the last note's VEL / KEY / LFO / ENV (ENV back at 0), LFO 2 / 3 and MOD SEQ moving on. A Clip /
@@ -93,7 +95,10 @@
 #include "j3.h"
 #include "lfo.h"
 #include "liverec.h"
+#include "padfx.h"
 #include "padshape.h"
+#include "page2.h"
+#include "slicedir.h"
 #include "stepmod.h"
 
 #define FN(addr) ((addr) | 1u)
@@ -221,6 +226,7 @@ struct tgt {
 #define SUM_STEPS 4     /* Step Count: the sum alone, -1..1; (int)(setting + k x sum), fused; lo..hi */
 #define SUM_STEPLEN 5   /* Step Len: the sum alone, 0..1, to the nearest 1/k; + (int)(k x that), lo..hi, unless 0 */
 #define SUM_SLICE 6     /* a Slicer's (ChopShop's) Slice, 1 .. its slices: slice_heard */
+#define SUM_REV 7       /* Reverse, On or Off (revmod.c): rev_heard. A Slicer's Direction has its slots on Reverse too */
 #define LEVEL_OFF (-96000)
 static const struct tgt tgts[] = {
     {0x11, 0, SUM_WHOLE, 1000, 0, 1000},         /* Res */
@@ -243,6 +249,21 @@ static const struct tgt tgts[] = {
 #define NT ((int)(sizeof tgts / sizeof tgts[0]))
 #define T_PAN   (&tgts[2])      /* the Mixer's two, asked for by every cell's draw */
 #define T_LEVEL (&tgts[10])
+/* Main+'s nine (padfx.c's sums: the setting and every slot, held to the range, a list to the nearest of its names), in
+   pf_ids' order; a table of their own, so that no other knob's search gets longer */
+static const struct tgt pf_tgts[PF_N] = {
+    {0xeb, 0, SUM_WHOLE, 1000, 0, 1000},         /* Cutoff */
+    {0xec, 0, SUM_WHOLE, 1000, 0, 1000},         /* Res */
+    {0xed, 0, SUM_WHOLE, 3, 0, 3},               /* Mode */
+    {0xee, 0, SUM_WHOLE, 2, 0, 2},               /* Filter */
+    {0x182, 0, SUM_WHOLE, 16, 0, 16},            /* Sync */
+    {0x183, 0, SUM_WHOLE, 1000, 0, 1000},        /* Feedback */
+    {0x194, 0, SUM_WHOLE, 1000, 0, 1000},        /* Send */
+    {0x17d, 0, SUM_WHOLE, 4, 0, 4},              /* the delay's Mode */
+    {0x184, 0, SUM_WHOLE, TIME_TOP, 0, TIME_TOP},   /* Time: a place in its list */
+};
+/* Reverse, a Clip's, and a Slicer's Direction (1: Reversed): rows only. A table of their own too */
+static const struct tgt rev_tgts[3] = {{P_REVERSE, 0, SUM_REV, 0, 0, 1}, {P_CREV, 0, SUM_REV, 0, 0, 1}, {P_DIR, 0, SUM_REV, 0, 0, 3}};
 /* an FX cell's (pad NO_PAD): every sum holds the setting (/ 1000), reads the CC's 0..1 copy, clamps 0..1 (the Delay's
    and the Reverb's sums, FUN_0806fb30; the Reverb's dispatch @0x08062fa8). The Delay's synced time (0x33, a list) is
    left as stock shows it. */
@@ -285,7 +306,8 @@ struct ccv {
     uint8_t cls;        /* the pad is a Clip / Slicer */
     uint8_t layer;      /* ... the layer it played last */
     uint16_t big0;      /* the view's first big knob */
-    uint16_t mgrey;     /* the Mixer: the pads with a grey Pan marker (bit col * 4 + row) */
+    uint16_t mgrey;     /* the Mixer: the pads with a grey Pan marker (bit col * 4 + row); Main+: its knobs with a grey
+                           needle (not in `grey`: ccv_pf) */
     uint16_t mwdrv;     /* ... whose Pan a MIDI source moves too */
     uint16_t mcls;      /* ... that are Clip / Slicer pads */
     uint16_t mlayer;    /* ... the layer each played last */
@@ -307,6 +329,13 @@ static const struct tgt *tgt_of(unsigned id, unsigned pad)
     for (int i = 0; i < n; i++)
         if (t[i].id == id)
             return &t[i];
+    if (__builtin_expect(pad < 16u && id - 0xebu <= 0x194u - 0xebu, 0)) {
+        int k = pf_index(id);
+        if (k >= 0)
+            return &pf_tgts[k];
+    }
+    if (pad < 16u && (id == P_REVERSE || id == P_CREV || id == P_DIR))
+        return &rev_tgts[id == P_DIR ? 2 : id == P_CREV];
     return 0;
 }
 
@@ -402,10 +431,39 @@ static inline __attribute__((always_inline)) int cc_moved(const uint8_t *store, 
 static int take_heard(const uint8_t *store, unsigned pad, const struct tgt *t, const float *value, int *out);
 static int slice_heard(const uint8_t *store, unsigned pad, const float *value, int v, int *out);
 
+/* Reverse, or a Slicer's Direction, with a hand on it: revmod.c's rule on the MIDI slots (1 = a step of a CC): 1 or more On
+   (Reversed), -1 or less Off, else the row's own v; Direction: its own v unless On. A take plays instead of the row and of the
+   CC slots (liverec_eng.c) */
+static __attribute__((noinline)) int rev_heard(const uint8_t *store, unsigned pad, const struct tgt *t, int v, int *out)
+{
+    const struct slot *sl = *(const struct slot *const *)(store + 0x10);
+    unsigned n = sl ? *(const uint16_t *)(store + 0x14) : 0u, any = 0, played = 0;
+    float sum = 0.0f, cc = 0.0f;
+    struct srcs x;
+    srcs_get(&x);
+    for (; n; n--, sl++) {
+        const float *s = sl->dest != P_REVERSE || cc_moved(store, P_REVERSE, sl->src) ? 0 : source(&x, sl->src, 0, pad, P_REVERSE);
+        if (!s)
+            continue;
+        any = 1;
+        played |= LR_IS_SRC(sl->src);
+        *(sl->src & 0x8000u ? &cc : &sum) += (float)sl->amount * 0.001f * *s;
+    }
+    if (!any)
+        return 0;
+    if (!played)
+        sum += cc;
+    int on = sum > 0.9f / 127.0f, row = played || sum < -0.9f / 127.0f ? 0 : v;
+    *out = on ? 1 : t->id == P_DIR ? v : row;
+    return 1;
+}
+
 /* the heard value of setting v of target t on a pad (its store, the engine's index for it); 0 = no MIDI slot drives
    it. *out holds the sample's frames on the way in (SUM_POS). Global for test_ccvis.py, which calls it as ccv_heard. */
 static int heard_of(const uint8_t *store, unsigned pad, const struct tgt *t, int v, int *out)
 {
+    if (t->mode == SUM_REV)
+        return rev_heard(store, pad, t, v, out);
     const struct slot *sl = *(const struct slot *const *)(store + 0x10);
     unsigned n = *(const uint16_t *)(store + 0x14);
     float sum = 0.0f;
@@ -546,6 +604,7 @@ _Static_assert(sizeof(struct msum) == 0x34, "stock's mod sum object");
 #define P_SAT_A 0x560u              /* the object (od.c), the knob in dB at + 0x10: of a Sample part, ... */
 #define P_SAT_B 0xb8cu              /* ... of a Clip / Slicer part */
 #define G_INDEX 3       /* the synced LFO Rate's list index */
+#define G_PF 4          /* Main+'s, all of them (gtgt_of): padfx.c's number as it is (pdfx_heard) */
 static const struct gtgt {
     uint16_t id, va, vb;
     uint8_t mode;
@@ -557,11 +616,13 @@ static const struct gtgt {
     {0x40, 0x3f0, 0x57c, G_WHOLE, 0, 1000}, {0x09, 0x47c, 0x608, G_WHOLE, 0, 1000}, {0x0a, 0x4b0, 0x63c, G_INDEX, 0, 14},
     {0x0b, 0x448, 0x5d4, G_WHOLE, 0, 1000}, {0x5d, 0x2bc, 0, G_WHOLE, 0, 2000},
     {0x62, 0x184, 0x26c, G_WHOLE, -1000, 1000},
+    {0, 1, 1, G_PF, 0, 0},
     {0x32, 0, 0, G_WHOLE, 0, 1000}, {0x38, 0, 0, G_WHOLE, 0, 1000}, {0x0e, 0, 0, G_WHOLE, 0, 1000},
     {0x37, 0, 0, G_WHOLE, 0, 1000}, {0x3a, 0, 0, G_WHOLE, 0, 1000}, {0x3b, 0, 0, G_WHOLE, 0, 1000},
 };
 #define G_PAN 11u
-#define G_FX 12u
+#define G_PFX 12u
+#define G_FX 13u
 
 /* the cache: per big knob its grey and white values and the grey needle's ends when last looked at, per Mixer pad its
    two markers, per FX grid send bar its marker; in the 0x1000 bytes master.c gives lfo.c (lfo.h LFO_GREY_OFFSET),
@@ -616,13 +677,13 @@ static int greyed(const struct slot *sl, unsigned n, unsigned id)
 /* the gtgts[] entry of knob id on pad (NO_PAD: an FX cell), cls: a Clip / Slicer pad; -1: none */
 static int gtgt_of(unsigned id, unsigned pad, unsigned cls)
 {
-    unsigned i = pad == NO_PAD ? G_FX : 0u, n = pad == NO_PAD ? sizeof gtgts / sizeof gtgts[0] : G_FX;
+    unsigned i = pad == NO_PAD ? G_FX : 0u, n = pad == NO_PAD ? sizeof gtgts / sizeof gtgts[0] : G_PFX;
     if (pad >= 16u && pad != NO_PAD)
         return -1;
     for (; i < n; i++)
         if (gtgts[i].id == id)
             return pad == NO_PAD || (cls ? gtgts[i].vb : gtgts[i].va) ? (int)i : -1;
-    return -1;
+    return pad != NO_PAD && pf_index(id) >= 0 ? (int)G_PFX : -1;
 }
 
 /* where a source may be: RAM, or bank 2's own payload (2.7: liverec_eng.c's `zero`, the knob's and its CC slots'
@@ -979,6 +1040,29 @@ static __attribute__((noinline)) int ints_moved(struct ccv *c)
     return !same;
 }
 
+/* knob k's grey needle at g, its white one at w: marked for a redraw only when a grey pixel moves */
+static inline __attribute__((always_inline)) void grey_put(uint8_t *k, struct gk *q, int g, int w)
+{
+    if (g == q->g && w == q->w)
+        return;
+    q->g = g;
+    q->w = w;
+    int32_t p[4], pw[4];
+    needle(k, g, p);
+    unsigned show = 0;
+    if (g != w) {
+        needle(k, w, pw);
+        show = p[0] != pw[0] || p[1] != pw[1] || p[2] != pw[2] || p[3] != pw[3];
+    }
+    if (show != q->show ||
+        (show && (p[0] != q->p[0] || p[1] != q->p[1] || p[2] != q->p[2] || p[3] != q->p[3]))) {
+        q->show = (uint8_t)show;
+        for (unsigned j = 0; j < 4u; j++)
+            q->p[j] = (int16_t)p[j];
+        k[BK_PARTIAL] = 1;      /* as stock's setter marks a turned knob */
+    }
+}
+
 /* once a frame: every grey knob's value; its knob marked for a redraw only when a grey pixel moves. 1: the page's rows
    are to be drawn again (ints_moved) */
 static __attribute__((noinline)) int grey_frame(struct ccv *c, uint8_t *view)
@@ -1018,24 +1102,7 @@ static __attribute__((noinline)) int grey_frame(struct ccv *c, uint8_t *view)
         int v = *(const int32_t *)(k + BK_VALUE), w = v, g = grey_units(gt, s, P, c->cls);
         if (c->wdrv >> i & 1u)
             heard(c, tgt_of(id, pad), v, &w);
-        if (g == q->g && w == q->w)
-            continue;
-        q->g = g;
-        q->w = w;
-        int32_t p[4], pw[4];
-        needle(k, g, p);
-        unsigned show = 0;
-        if (g != w) {
-            needle(k, w, pw);
-            show = p[0] != pw[0] || p[1] != pw[1] || p[2] != pw[2] || p[3] != pw[3];
-        }
-        if (show != q->show ||
-            (show && (p[0] != q->p[0] || p[1] != q->p[1] || p[2] != q->p[2] || p[3] != q->p[3]))) {
-            q->show = (uint8_t)show;
-            for (unsigned j = 0; j < 4u; j++)
-                q->p[j] = (int16_t)p[j];
-            k[BK_PARTIAL] = 1;      /* as stock's setter marks a turned knob */
-        }
+        grey_put(k, q, g, w);
     }
     return 0;
 }
@@ -1047,7 +1114,7 @@ static void grey_draw(const struct ccv *c, const uint8_t *k, const uint8_t *dc)
     unsigned i = off / PV_BIG_N;
     uint8_t *mb;
     struct gcache *gc;
-    if (off % PV_BIG_N || i >= 8u || !(c->grey >> i & 1u) || !(gc = gcache_of(c, &mb)) || !gc->k[i].show)
+    if (off % PV_BIG_N || i >= 8u || !((c->grey | c->mgrey) >> i & 1u) || !(gc = gcache_of(c, &mb)) || !gc->k[i].show)
         return;
     int32_t p[4] = {gc->k[i].p[0], gc->k[i].p[1], gc->k[i].p[2], gc->k[i].p[3]};
     px_line_b2(&p[0], &p[2], PAL_GREY, *(void *const *)(dc + 4));
@@ -1060,7 +1127,7 @@ static void grey_draw(const struct ccv *c, const uint8_t *k, const uint8_t *dc)
 static void bk_any(uint8_t *k, const uint8_t *dc, const void *clip, int whole)
 {
     const struct ccv *c = owner(k);
-    if (c && c->grey && whole && dc[1])
+    if (c && (c->grey | c->mgrey) && whole && dc[1])
         grey_draw(c, k, dc);        /* under the white needle */
     const struct tgt *t = c ? tgt_of(*(const uint16_t *)(k + BK_ID), c->pad) : 0;
     int v = *(const int32_t *)(k + BK_VALUE), h = 0;
@@ -1075,6 +1142,7 @@ static void bk_any(uint8_t *k, const uint8_t *dc, const void *clip, int whole)
     save(lab, k + BK_LABEL, BK_SAVE);
     *(int32_t *)(k + BK_VALUE) = h;
     fw_bk_text(k, 0);
+    p2_fit(k);
     k[BK_LABEL + LABEL_COLOUR] = PAL_CYAN;
     if (whole)
         fw_bk_draw(k, dc);
@@ -1116,12 +1184,17 @@ static void bk_clip(uint8_t *k, const uint8_t *dc, const void *clip)
 #define RK_B_N 0x28
 #define RK_C 0x44
 #define RK_C_N 0x108
+#define RK_INDEX 0x38                /* a list's: the name it shows */
+#define RK_KIND  0x31                /* 4: On / Off, stock's own two names; else the list's own */
+#define RK_NAMES 0x158
+#define ONOFF_NAMES (*(const char *const *const *)0x080b0980u)
 static void rk_any(uint8_t *k, const uint8_t *dc, const void *clip, int whole)
 {
     const struct ccv *c = owner(k);
     const struct tgt *t = c ? tgt_of((unsigned)*(const int32_t *)(k + RK_ID), c->pad) : 0;
     /* (SUM_POS: the sample's frames; the Waveform screen ranges its Loop Start knob to the loop, not to them) */
-    int v = t ? fw_setting(c->store, t->id) : 0;
+    int v = !t ? 0 : t->id == P_DIR ? *(const int32_t *)(k + RK_INDEX) : fw_setting(c->store, t->id);   /* (no setting: a
+                                                                                                slice's) */
     int h = t && t->mode == SUM_POS ? *(const int32_t *)(c->store + ST_FRAMES) : 0;
     /* (2.7: the Waveform screen's Slice knob holds the slice picked there, not the setting: while a take plays on Slice, or
        a controller moves it off its setting, it shows what plays, in cyan, as any, where that is not the setting; a
@@ -1139,10 +1212,13 @@ static void rk_any(uint8_t *k, const uint8_t *dc, const void *clip, int whole)
     save(b, k + RK_B, RK_B_N);
     save(l, k + RK_C, RK_C_N);
     fw_rk_value(k, h);
-    if (t->mode == SUM_STEPLEN) {        /* a list: the setter leaves its value texts empty; the list's name for h */
+    if (t->mode == SUM_STEPLEN || t->mode == SUM_REV) {   /* a list: the setter leaves its value texts empty; the list's name
+                                                             for h */
+        const char *const *names = t->mode == SUM_STEPLEN ? STEP_LEN_NAMES
+                                   : k[RK_KIND] == 4u ? ONOFF_NAMES : *(const char *const *const *)(k + RK_NAMES);
         char line[32];
-        fw_lab_text(k + 0x9c, STEP_LEN_NAMES[h]);
-        fw_snprintf(line, sizeof line, "%s %s", (const char *)(k + RK_C + LABEL_TEXT), STEP_LEN_NAMES[h]);
+        fw_lab_text(k + 0x9c, names[h]);
+        fw_snprintf(line, sizeof line, "%s %s", (const char *)(k + RK_C + LABEL_TEXT), names[h]);
         fw_lab_text(k + 0xf4, line);
     }
     if (h != v) {
@@ -1182,8 +1258,11 @@ static const vfn row_vt[16] = {
    screen's knobs from ccabs.c), stock draws it */
 static int driven(const uint8_t *store, const struct slot *sl, unsigned n, unsigned id, unsigned pad)
 {
-    if (!tgt_of(id, pad))
+    const struct tgt *t = tgt_of(id, pad);
+    if (!t)
         return 0;
+    if (t->mode == SUM_REV)
+        id = P_REVERSE;                       /* (Direction's and a Clip's are there) */
     for (unsigned i = 0; i < n; i++)
         if (sl[i].dest == id && (sl[i].src >= LR_SRC ? sl[i].src >= 0x8000u || (sl[i].src < STEPMOD_SRC &&
                                                                                lr_hand_screen(id))
@@ -1500,6 +1579,28 @@ static __attribute__((noinline)) uint32_t slots_sig(const struct slot *sl, unsig
     return n ? sig ^ cca_gen() : sig;     /* 2.7: a slot ccabs.c starts / stops moving the knob for: drawn again */
 }
 
+/* Main+'s grey needles, from page2.c's p2_frame, once a frame while that page is up (before ccv_frame): apart from
+   grey_frame, whose loop every knob page pays for */
+void ccv_pf(const uint8_t *view)
+{
+    struct ccv *c = state();
+    uint8_t *mb;
+    if (!c || c->live != LIVE_PADVIEW || c->view != view || !c->mgrey || !c->big0 || c->pad >= 16u)
+        return;
+    struct gcache *gc = gcache_of(c, &mb);
+    for (unsigned m = gc ? c->mgrey : 0u; m; m &= m - 1u) {
+        unsigned i = (unsigned)__builtin_ctz(m), id = gc->k[i].id;
+        uint8_t *k = c->view + c->big0 + i * PV_BIG_N;
+        int v = *(const int32_t *)(k + BK_VALUE), w = v, g;
+        if (*(const uint16_t *)(k + BK_ID) != id || !pdfx_heard((c->pad & 3u) * 4u + (c->pad >> 2), id, &g))
+            continue;                          /* (another page's knobs by now: ccv_frame is about to see it; or the
+                                                  audio task has not taken the slot yet) */
+        if (c->wdrv >> i & 1u)
+            heard(c, tgt_of(id, c->pad), v, &w);
+        grey_put(k, &gc->k[i], g, w);
+    }
+}
+
 /* after a rebuild: the big knobs that get a grey needle (big knob pages only: the pad view's Main, LFO, LFO+ / Gran,
    an FX cell's knob page), the cache reset; a grey needle drawn before is redrawn away */
 static __attribute__((noinline)) void grey_build(struct ccv *c, uint8_t *view, const uint8_t *store,
@@ -1508,7 +1609,7 @@ static __attribute__((noinline)) void grey_build(struct ccv *c, uint8_t *view, c
 {
     uint8_t *mb = master_block_b2();
     struct gcache *gc = mb ? (struct gcache *)(mb + LFO_GREY_OFFSET) : 0;
-    unsigned pad = c->pad, cls = 0, grey = 0, wdrv = 0;
+    unsigned pad = c->pad, cls = 0, grey = 0, wdrv = 0, pfg = 0;
     if (gc && gc->key == okey && oview == view)
         for (unsigned i = 0; i < 8u; i++)
             if (gc->k[i].show)
@@ -1533,10 +1634,13 @@ static __attribute__((noinline)) void grey_build(struct ccv *c, uint8_t *view, c
             if (k[KNOB_HIDDEN] || (*w != VT_BIG && *w != (uint32_t)big_vt) || !gr)
                 continue;
             gc->k[i].gi = (uint8_t)gi;
-            gc->k[i].stat = gr == 2 && !cls && pad < 16u;
+            gc->k[i].stat = gr == 2 && !cls && pad < 16u;     /* (ccv_pf does not ask) */
             gc->k[i].skey = 0;
             *w = (uint32_t)big_vt;
-            grey |= 1u << i;
+            if (gtgts[gi].mode == G_PF)
+                pfg |= 1u << i;
+            else
+                grey |= 1u << i;
             wdrv |= (unsigned)driven(store, sl, n, id, pad) << i;
             gc->k[i].id = (uint16_t)id;
             gc->k[i].g = gc->k[i].w = (int32_t)0x80000000u;
@@ -1545,6 +1649,7 @@ static __attribute__((noinline)) void grey_build(struct ccv *c, uint8_t *view, c
     }
     c->cls = (uint8_t)cls;
     c->grey = (uint8_t)grey;
+    c->mgrey = (uint16_t)pfg;
     c->wdrv = (uint8_t)wdrv;
 }
 
@@ -1742,8 +1847,10 @@ _Static_assert((1u << VT_HASH(VT_MIXER) | 1u << VT_HASH(VT_FXVIEW) | 1u << VT_HA
                 1u << VT_HASH(VT_PADVIEW) | 1u << VT_HASH(VT_WAVE)) == 0x7du, "the six followed views: six slots");
 
 /* the LFO page's knobs, their ids and shown flags, into sig (a function of its own: ccv_frame keeps its registers) */
-static __attribute__((noinline)) uint32_t lfo_page_sig(const uint8_t *view, uint32_t sig)
+static __attribute__((noinline)) uint32_t lfo_page_sig(const uint8_t *view, uint32_t sig, const struct ccv *c)
 {
+    if (((const uint8_t *)c)[J3_PAGE2 - J3_CCVIS])            /* (struct p2's first byte) */
+        return sig;                 /* LFO+ (page2.c): its knobs stay what they are */
     for (unsigned i = 0; i < 8u; i++)
         sig = sig * 31u + (*(const uint16_t *)(view + PV_BIG0 + i * PV_BIG_N + BK_ID) |
                            (uint32_t)view[PV_BIG0 + i * PV_BIG_N + KNOB_HIDDEN] << 16);
@@ -1784,7 +1891,7 @@ void ccv_frame(void)
             nbig = 8;                    /* (its rows: below, once something changed) */
             sig = page * 0x85ebca6bu ^ *(const uint32_t *)(view + PV_ROWS);
             if (page == 2u)              /* the LFO page rebinds its knobs in place (Rate: free or synced) */
-                sig = lfo_page_sig(view, sig);
+                sig = lfo_page_sig(view, sig, c);
         } else {
             nrow = 4;
             row0 = WV_KNOB0;

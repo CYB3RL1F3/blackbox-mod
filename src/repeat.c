@@ -35,7 +35,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*note_fn)(void *app, uint32_t pad, int note, int vel, int a5);
 typedef void (*inbox_fn)(uint8_t *engine, const void *msg);

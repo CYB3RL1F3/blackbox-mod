@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include "chop.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef uint8_t *(*cell_fn)(uint8_t *app, void *ref);
 typedef void (*list_fn)(void *list);
 typedef void (*list_int_fn)(void *list, int v);

@@ -62,6 +62,9 @@
 #include "stepmod.h"
 #include "liverec.h"
 #include "duckpad.h"
+#include "page2.h"
+#include "padfx.h"                 /* P_REVERSE */
+#include "slicedir.h"
 
 /* the MOD page's two rows: registry list ids, written here (no settings store entry). Free in stock and in ours below
    the registry's 0x1f4 ids (test_param_ids.py); solo.c's buttons use the same numbers, as widget ids only */
@@ -165,7 +168,7 @@ int lrui_src_list(uint8_t *j3, int pad);                              /* liverec
 int lrui_src_names(uint8_t *j3);                                      /* liverec_ui.c */
 const char *const *lrui_take(uint8_t *j3, unsigned k, unsigned st);   /* liverec_ui.c */
 void lrui_marks(uint8_t *j3);                                         /* liverec_ui.c */
-_Static_assert(sizeof(struct sqp) <= J3_SQP_BYTES, "j3.h gives the page J3_SQP_BYTES");
+_Static_assert(sizeof(struct sqp) <= J3_PAGE2 - J3_SQP, "j3.h gives the page J3_SQP_BYTES, its last 4 to page2.c");
 
 static const char num_txt[SM_SEQS + 1][5] = {"None", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
                                               "13", "14", "15", "16"};
@@ -480,6 +483,8 @@ static int sqp_msg(uint8_t *v, const struct msg *m)
 {
     uint32_t sel = u32_at(v + M_LIST + L_ROW);   /* the row the user is on: stock's six rows may not reach it */
     struct sqp *s = state();
+    if (m->id - 0x66u < 2u && (*(const uint16_t *)(v + M_TARGET) == P_DIR || *(const uint16_t *)(v + M_TARGET) == P_CREV))
+        *(uint16_t *)(v + M_TARGET) = P_REVERSE;   /* a Slicer's Direction, a Clip's own Reverse: their slots are there (revmod.c) */
     if (!s || (m->id != 0x66 && m->id != 0x67))
         return fw_msg(v, m);
     if (*(const uint16_t *)(v + M_PAD) != s->lrpad)
@@ -487,6 +492,7 @@ static int sqp_msg(uint8_t *v, const struct msg *m)
     if (s->lr)
         src_names(s, 1);                         /* stock's rows with bank 1's names (src_fix finishes them) */
     int r = fw_msg(v, m);
+    p2_mod_title(v);                             /* page2.c: a second Filter's or a pad delay's title */
     if (s->lr)
         src_names(s, 0);                         /* the 18 names again, for ours */
     s->shown = (uint8_t)build(v, s, 1 | B_STOCK, sel);

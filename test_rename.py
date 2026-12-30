@@ -203,14 +203,15 @@ VIEW = 0x24064000                                            # + 0xd814 stays in
 BTN = VIEW + 0xAD0
 e.uc.mem_write(VIEW, bytes(0x100))
 e.uc.mem_write(VIEW + 0xD814, struct.pack("<H", 0x12))       # row 1, col 2
-labels = []
-e.stub(0x080A3DEC, lambda: labels.append(e.cstr(e.arg(1))))
+labels, tabs = [], []                                        # the header's own; the tab bar's (2.9, page2.c: Main and LFO)
+e.stub(0x080A3DEC, lambda: (labels if e.arg(0) == BTN else tabs).append(e.cstr(e.arg(1))))
 e.uc.mem_write(0x24071100, b"Snare_01\0")
 values[PAD_STORE] = name_words("Big Snare")
 refs.clear()
 e.call("pn_header", BTN, 0x24071100)
 check("the pad editing header shows the pad's name (its store found by the view's pad id)",
       labels == ["Big Snare"] and refs[-1] == ("pad", 0x12), (labels, refs))
+check("...and nothing else is written but the two tabs that have a second page (Main, LFO)", tabs == ["Main", "LFO"], tabs)
 check("...and carries the id a tap is recognised by (0x7e3)", e.r16(BTN + 0x14) == 0x7E3)
 values[PAD_STORE] = {}
 labels.clear()
@@ -484,12 +485,12 @@ def hooks_to_stock():
         e.uc.reg_write(UC_ARM_REG_SP, SP0)
         e.uc.reg_write(UC_ARM_REG_LR, 0x0807FFF1)
         before, kept = ram(), (dict(values[PAD_STORE]), dict(values[SEQ_STORE]))
-        entered.clear(), log.clear(), refs.clear(), drawn.clear(), labels.clear()
+        entered.clear(), log.clear(), refs.clear(), drawn.clear(), labels.clear(), tabs.clear()
         e.uc.emu_start(e.sym[h] | 1, 0x0807FFF0, count=2_000_000)
         got = entered[0] if len(entered) == 1 else None
         if not (got and got[0] == STOCK_OF[h] & ~1 and got[1] == IN + (SP0, 0x0807FFF1) and got[2] == ON_STACK
                 and got[3] == before and e.uc.reg_read(UC_ARM_REG_PC) == 0x0807FFF0
-                and e.uc.reg_read(UC_ARM_REG_R0) == 0x5A5A and ram() == before and not (log or refs or drawn or labels)
+                and e.uc.reg_read(UC_ARM_REG_R0) == 0x5A5A and ram() == before and not (log or refs or drawn or labels or tabs)
                 and (values[PAD_STORE], values[SEQ_STORE]) == kept):
             out.append((h, got and hex(got[0]), got and [hex(x) for x in got[1]], got and got[3] == before, log, refs))
     return out

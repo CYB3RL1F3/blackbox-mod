@@ -7,7 +7,7 @@ Stock's set (FUN_08093ecc) only writes an entry that is there, so on the base a 
 top-left Sweep stuck at 0, the top-right dead). Here such a row is added back with chop_defaults' value when a knob or a
 row reads it, and when the Mode list makes the pad Wavetable / Oscillator.
 Checked: the healed values are chop_defaults' own (a fresh cell's); the knobs on the Waveform page and the Pos page's
-rows show them and move both ways through the app's set handler; a full store (118): no add, no crash, the knob as on
+rows show them and move both ways through the app's set handler; a full store (127): no add, no crash, the knob as on
 the base (0), the store untouched; an intact pad: the store byte for byte, both passes, the four knobs and every post as
 with stock's get in chop_heal's place; chop_heal's cost against stock's get on the same store; without bank 2: the
 stripped store stays as it was and everything is as on the clean image.
@@ -161,7 +161,7 @@ check(f"an empty pad without Wave / Sweep made Wavetable (the Mode list, chop_mo
       f"{DEF[P_SWEEP]} ({setting(m, P_WT)}, {ssetting(m, P_SWEEP)})",
       (setting(m, P_WT), ssetting(m, P_SWEEP)) == (1, DEF[P_SWEEP]))
 
-# ---- 5. a full store (118) without Sweep: no add, the knob as before ----
+# ---- 5. a full store (127) without Sweep: no add, the knob as before ----
 f = opened(wt(3, 250), (P_SWEEP,), fill=True)
 fb = make(wt(3, 250))
 stock_get(fb)
@@ -174,7 +174,7 @@ turn(f, 0, -4000)
 turn(fb, 0, -4000)
 check(f"full store without Sweep: count {before[0]} = cap {before[1]}, no add; the knob as with stock's get "
       f"({line(f, TL)!r}); a turn changes nothing; the store byte for byte",
-      before[0] == before[1] == 118 and knob(f, TL) == knob(fb, TL) and line(f, TL) == "Sweep: 0.0%"
+      before[0] == before[1] == 127 and knob(f, TL) == knob(fb, TL) and line(f, TL) == "Sweep: 0.0%"
       and store_bytes(f) == before and not has(f, P_SWEEP))
 
 # ---- 6. intact pads: as with stock's get in chop_heal's place ----

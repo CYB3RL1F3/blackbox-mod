@@ -63,6 +63,7 @@
  */
 #include <stdint.h>
 #include "liverec.h"
+#include "padfx.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef uint32_t u32a __attribute__((may_alias));
@@ -222,9 +223,10 @@ static void lle_fresh(struct lle *e)
 
 uint8_t *j3_block_b2(void);           /* padshape.c */
 
-/* the tick's gate: a u16 in fxsend.c's struct fxs (its spare + 14, within one load's reach of the J3 block), not 0 while
-   any lane is in use (set after `used` by the GUI / disk task, cleared by the audio task once `used` is 0) */
-#define LR_GATE(j3)   (*(volatile uint16_t *)((j3) + J3_FXS + 14))
+/* the tick's gate: a byte in fxsend.c's struct fxs (its spare + 14, within one load's reach of the J3 block; + 15 is
+   padfx.h's), not 0 while any lane is in use (set after `used` by the GUI / disk task, cleared by the audio task once
+   `used` is 0) */
+#define LR_GATE(j3)   (*(volatile uint8_t *)((j3) + J3_FXS + 14))
 
 static inline struct lre *lre_of(struct lr_state *st) { return (struct lre *)(void *)st->eng; }
 static inline struct lle *lle_of(struct lr_lane *l) { return (struct lle *)(void *)l->eng; }
@@ -1710,13 +1712,11 @@ static __attribute__((noinline)) void mode_off(struct lr_lane *l, struct lle *e,
 /* ---- audio task: every block ---- */
 static __attribute__((noinline)) void tick(const uint8_t *engine, uint8_t *j3);
 
-/* seqsrc_tick, every block. `used` is cleared only by the audio task (a lane the GUI freed leaves it once it is off its
-   parameter); with no lane in use or reserved this is all a block costs (a load request then needs no answer:
-   lr_lane_load) */
+/* seqsrc_tick, every block with LR_GATE open. `used` is cleared only by the audio task (a lane the GUI freed leaves it once it is off its
+   parameter); with no lane in use or reserved the gate is closed (a load request then needs no answer: lr_lane_load) */
 void lr_tick(const uint8_t *engine, uint8_t *j3)
 {
-    if (*(const uint16_t *)(j3 + J3_FXS + 14))   /* LR_GATE */
-        tick(engine, j3);
+    tick(engine, j3);
 }
 
 static void idle_check(struct lr_state *st)
@@ -2200,7 +2200,11 @@ int lr_setup_pad(uint8_t *pad, uint8_t *cmd, int class_b)
         return 0;
     uint8_t *par0 = 0, *par1 = 0;
     unsigned voff = 0;
-    if (!class_b) {
+    if (pf_ours(target)) {             /* 2.9, padfx.c: one object of its own, whatever the pad's class; kept out
+                                          of stock's hands (seqsrc.c own_setup) */
+        par0 = pdfx_par(owner & 0xfu, target);
+        class_b = 1;
+    } else if (!class_b) {
         *source = SRC_VELOCITY;        /* stock replaces the slot's entry ... */
         fw_setup(pad, cmd);
         *source = code;
@@ -2390,13 +2394,15 @@ static void slot_tell(unsigned c, unsigned target, unsigned slot)
 {
     struct lr_setmsg m = {0x71, 0, 0, (uint16_t)((c >> 2) << 4 | (c & 3u)), 0, (int32_t)(target << 16 | slot), 0, 0};
     fw_slot_set(APP, &m);
+    if (pf_ours(target))
+        pf_ask();                     /* (padfx.c may be asleep) */
 }
 
 /* a lane comes into use or is reserved (GUI or disk task): the tick runs from here. Not running until now, its record
    flags start as they are now, so a REC press in its very first block is an edge to it */
 static void gate_on(struct lr_state *st)
 {
-    volatile uint16_t *gate = &LR_GATE((uint8_t *)st - J3_LREC);
+    volatile uint8_t *gate = &LR_GATE((uint8_t *)st - J3_LREC);
     struct lre *g = lre_of(st);
     const uint8_t *engine = g->engine;
     if (!*gate && engine) {
@@ -2965,6 +2971,25 @@ void lr_fileop(const uint8_t *mgr)
         if (p && !p->_r[4] && !(p->_r[5] & 1u))
             lr_arena(1);              /* a take runs: the arena, from whichever of the GUI and this task comes first */
     }
+}
+
+/* clipgrp.c: a grid whose takes have their lanes and that a project load stops before its pads claimed them: the lanes
+   back, before that load reads its own takes (lr_fileop has asked the audio task to let go: it keeps an LR_LOADED one). 1 =
+   it has not answered yet: again next pass. Once it has it leaves every lane alone until the load is over */
+int lr_unload(void)
+{
+    struct lr_state *st = lr_state();
+    struct lr_pool *p = st ? pool_ok(st) : 0;
+    if (!p)
+        return 0;
+    if (st->load == LR_L_REQ && LR_GATE((uint8_t *)st - J3_LREC))
+        return 1;
+    for (unsigned k = 0; k < LR_LANES; k++)
+        if (p->lane[k].bound == LR_LOADED) {
+            lane_free(lr_arena_of(p), &p->lane[k]);
+            __atomic_fetch_and(&st->used, ~(1u << k), __ATOMIC_SEQ_CST);
+        }
+    return 0;
 }
 
 int lr_lane_load(void)

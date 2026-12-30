@@ -53,8 +53,9 @@ class NullAccess(UcError):
 
 class Emu:
     def __init__(self, image, elf):
-        self.sym = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(
-            ["arm-none-eabi-nm", elf], capture_output=True, text=True, check=True).stdout.splitlines()}
+        nm = [l.split() for l in subprocess.run(["arm-none-eabi-nm", elf], capture_output=True, text=True, check=True).stdout.splitlines()]
+        self.sym = {n: int(a, 16) for a, _, n in sorted(nm, key=lambda x: x[1].isupper())}      # (a file's own function may have
+        # the name of a global one: that one is meant)
         self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         uc.ctl_set_cpu_model(UC_CPU_ARM_MAX)          # needs FPv5 (vfma, vsel) like the Cortex-M7
         uc.mem_map(0x08000000, 0x200000)
@@ -123,6 +124,10 @@ class Emu:
         # map that page themselves (a second mem_map of it is an error)
         uc.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, lambda _u, _a, _ad, _s, _v, _d: _map(0x50003000, 0x1000) or True,
                     begin=0x50003000, end=0x50003FFF)
+        # DTCM's last page, the same way: Groove keeps its last conversion in 0x2001f7d0..0x2001f7ff (groove.c MEMO, 2.10), so
+        # any rig that runs a player reaches it
+        uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+                    lambda _u, _a, _ad, _s, _v, _d: _map(0x2001F000, 0x1000) or True, begin=0x2001F000, end=0x2001FFFF)
         for cr in (0x5200200C, 0x5200210C):          # FLASH_CR1 / CR2 at their reset value 0x31: LOCK set (b2_present
             uc.mem_write(cr, struct.pack("<I", 0x31))   # keeps off bank 2 while the loader has it unlocked)
         uc.mem_write(RET, b"\x00\xbf\x00\xbf")

@@ -428,6 +428,8 @@ def tcall(fn, *args):
     for reg, v in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
         uc.reg_write(reg, v & 0xFFFFFFFF)
     uc.reg_write(UC_ARM_REG_SP, (uc.reg_read(UC_ARM_REG_SP) - 0x400) & ~7)
+    for i, v in enumerate(args[4:]):                        # the rest of them on the stack
+        uc.mem_write(uc.reg_read(UC_ARM_REG_SP) + 4 * i, (v & 0xFFFFFFFF).to_bytes(4, "little"))
     uc.reg_write(UC_ARM_REG_LR, fwrig.RET | 1)
     pc, skip = fn, False
     for _ in range(400):

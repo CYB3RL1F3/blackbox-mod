@@ -109,9 +109,13 @@ CLIPS = {"\\Clips\\m.clip": clip(names), "\\Clips\\gone.clip": clip([n.replace("
 card = there({**{"\\" + n: fwrig.wav16(400) for n in names}, **CLIPS})
 empty = pad()
 assert load(CLIP, PAD, "\\Clips\\one.clip") == WAIT
-r1, P1 = go(count=True)
+wrote, at = [], [len(card.ops)]                   # passes that wrote to the card
+r1, P1 = go(count=True, each=lambda i: (wrote.append(any(o[0] == "w" for o in card.ops[at[0]:])), at.__setitem__(0, len(card.ops))))
 one = pad()
-check("a Multisample with one zone: loaded, read in one pass", r1["status"] == OK and list(one[3]) == names[:1] and P1[1][0] == 0, (r1, one[3], P1))
+old = undo_files()
+check("a Multisample with one zone: loaded, read in one pass; the next writes the pad it replaces for UNDO, the one after has nothing to do", r1["status"] == OK
+      and list(one[3]) == names[:1] and list(old) == [UNDO1] and holds(old[UNDO1], 1 << PAD) and wrote[:3] == [False, True, False] and P1[2][0] == 0,
+      (r1, one[3], P1, list(old), wrote[:4]))
 print(f"   1 zone: {len(P1)} passes, at most {max(P1)[0]} transfers, {max(p[1] for p in P1):,} instructions")
 assert load(CLIP, PAD, "\\Clips\\m.clip") == WAIT
 r, P = go(count=True)
@@ -168,12 +172,12 @@ hook = uc.hook_add(UC_HOOK_MEM_WRITE, lambda u, a, ad, z, v, d: low.update(min=m
 assert load(CLIP, PAD, "\\Clips\\all.clip") == WAIT
 r, P = go()
 uc.hook_del(hook)
-need = w32(state() + 0xA0 + 8)                  # struct core's need
+need = w32(state() + 0xA0 + 16)                 # struct core's need (saveload.c; 2.10 put a word before it, 2.11 another)
 used = mem0[0] - low["min"]
 z = zones()
 print(f"   576 zones: {len(P)} passes, at most {max(P)[0]} transfers; the parser {used:,} B, let in with {need:,}")
 check("576 zones: loaded, no permanent memory, the heap back, the parser within its room", r["status"] == OK and len(z) == 576
-      and heap() == mem0 and used < need, (r, len(z), heap(), mem0, used, need))
+      and heap() == mem0 and used < need < 2 * used, (r, len(z), heap(), mem0, used, need))
 assert save(CLIP, PAD, "\\Clips", "All") == WAIT
 r, P = go()
 check("... saved: no permanent memory, every zone in the file", r["status"] == OK and heap() == mem0

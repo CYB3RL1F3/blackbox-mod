@@ -12,20 +12,83 @@ out (new FX, fixes). That's all the list is for.
 
 ## What it adds (CYBERBOX)
 
-TOOLS shows the release's name as the version (`CYBER2.8`). Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
+TOOLS shows the release's name as the version (`CYB2.11`). Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
 copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. Nearly everything new lives in the second file: without a matching
 `BBEXTRA.BIN` the Blackbox runs as JOEBOX 2 runs without its own (see [The second file](#the-second-file)).
 
 - **Pad and sequence colors.** A `Color:` row on every pad's Conf page and at the bottom of a sequence's Seq tab: Auto (the stock look) or one of 20 colors
   (Red, Crimson, Maroon, Orange, Amber, Gold, Yellow, Lime, Green, Forest, Teal, Sky, Blue, Navy, Violet, Purple,
   Lavender, Magenta, Pink, Brown). The pad or sequence cell is filled with it, in a brighter shade while it plays; the
-  selected pad keeps a pink frame, a muted one its red bar. A pad's cells on the Mixer and on both pages of the FX
+  selected pad keeps a pink frame, a muted one its red bar. **COLOR** (2.11), on the last position of the lower-right knob
+  of the Pads page and of the Sequence Grid, sets it without leaving the page: the 21 choices are there to touch (any
+  knob moves the choice too), YES, on the right, gives the color to the selected pad or sequence; CANCEL, on the left, BACK or
+  a touch beside the box changes nothing. A pad's cells on the Mixer and on both pages of the FX
   grid take its color the same way. The names on a cell switch between white and dark so they
   stay readable. The colors are the exact ones the screen can show, picked to stay apart from each other. Sequences
   take the same colors, and a sequence's color belongs to the sequence, whichever of its four patterns is current.
   The drawing lives in the second part of the mod
   (`BBEXTRA.BIN`), like Prism: without it the cells keep the stock look and the Color list reads Auto, with `---` for the
   20 colors (a color already set stays in the project).
+- **A filter and a delay of the pad's own: Main+** (2.9). Press **MAIN** a second time on a pad's screen, and again to go
+  back. Eight knobs, on every pad kind:
+  - FILTER: **Cutoff**, **Res**, **Mode** (Low, Band, High, Notch) and **Filter**: Off, On (it filters the pad's whole
+    sound) or Delay (a filter delay: the sound itself is left alone, only the repeats are filtered, once more each time).
+  - DELAY: **Sync** (1/64 to 1/2, 1, 2, 4 or 8 bars), **Feedback**, **Send** (0 % = off) and **PingPong**. It sounds like
+    the Blackbox's own delay effect, but goes straight back into the pad: the direct sound keeps its full level, and an FX
+    slot stays free. A new time glides like a tape.
+  - Since 2.10 a **Mode** (bottom right) takes the place of PingPong: **Off**, **Normal**, **Sync**, **PingPong** or **PP
+    Sync**. Off is where a pad starts, and is the same as Send at 0 %: nothing goes in, repeats that sound ring out, and
+    the delay takes no processor time. The knob goes through the modes one by one. Since 2.11 the repeats that ring keep
+    their time and their side while you turn it, and take the mode you stop on a quarter of a second later: from Sync to Off
+    they no longer move to Normal's Time on the way. Off stops feeding the delay at once. A "..." slot, a MIDI CC and a
+    LIVE REC take still change the mode at once, so a take of a turn can move repeats that the turn itself left alone.
+    Pick another mode, then turn Send up. On Sync and PP Sync the time is a note's, as
+    in 2.9 (a 2.9 pad whose delay was set opens on them, with the same sound, unless a "..." slot moves PingPong or Sync: it
+    now runs through the five modes, or the 17 times). On Normal and PingPong the Sync knob is a **Time** knob: 5 ms to 4
+    seconds, whatever the tempo. Each keeps its own value and its own "..." slots while the other is on the page. Sync
+    also has 1/8T, 1/4T, 1/2T, 1/16D, 1/8D, 1/4D and 1/2D (T = triplet, D = dotted).
+  - The order is: the pad's usual Filter and Res, its insert effect, this filter, this delay, then the output and the
+    sends to FX 1 to 4. So a filtered delay can go on into a reverb.
+  - All eight work like Main's knobs: the three "..." slots (LFO 1 / 2 / 3, ENV, VEL, KEY, MOD SEQ, LIVE REC, MIDI CC with
+    Learn), the grey needle, saving in the project and in a `.clip`. A MIDI button on Filter: 0 is Off, 1 and up On, and
+    Filter Delay once the CC times the slot's Amount reaches half way: a 0 / 127 button switches Off / Filter Delay at
+    Amount 100 %, Off / On at 50 %. On PingPong in 2.9: 0 was Off, 1 and up On. Since 2.10 a CC on the delay's Mode reaches
+    the five in turn: 0 Off, 1 to 31 Normal, 32 to 63 Sync, 64 to 95 PingPong, 96 to 127 PP Sync, so a 0 / 127 button
+    switches Off / PP Sync. On Time, 0 is 5 ms, 64 is 660 ms and 127 is 4 seconds.
+  - The 16 pads share about 20 seconds of stereo delay sound, and silence takes none of it. The time you pick is always
+    exact; when the memory is full, new sound is left out of the repeats and DELAY MEM FULL
+    shows under the knobs.
+  - Cost, counted in emulation: about 0.5 % of the CPU for a pad's filter, 0.9 % for its delay, 1.3 % for Filter Delay.
+    A pad with Filter Off and Send at 0 % costs nothing and sounds as in 2.8. Since 2.11 the filter takes about 17 % fewer
+    processor cycles, filter and delay together about 27 % fewer, Filter Delay about 32 % fewer (stereo pads, estimated), and
+    a silent pad with its filter On next to none. Same sound, bit for bit.
+- **One LFO button** (2.9). A second press on **LFO** opens LFO+ (LFO 2 and 3), another goes back, on Granular pads too.
+  There is no LFO+ tab any more (without `BBEXTRA.BIN` it is still there).
+- **Fixes for freezes that end in a restart** (2.9). The first two are in stock 3.1.9's own code:
+  - A USB device on the rear USB-A jack that stops answering could keep the processor for itself: the sound played on while
+    the screen and the card stood still, and after 10 seconds the Blackbox restarted (or showed the WDG1 screen). The USB
+    part now sleeps between two tries, also with a connected device that keeps refusing what it is sent, once the screen has
+    had no time for 0.1 second. A device that describes itself wrongly no longer blocks the Blackbox when it is plugged in.
+    A MIDI device that works is served exactly as before.
+  - A damaged WAV file could make the card part read the same place for ever, and a WAV whose header never got its length (a
+    streamed recording) made it read the whole file 8 bytes at a time. Both now open, or are refused, at once.
+  - A clip stretched with Keyframe could stop everything once it reached 5 minutes 49 seconds of its file (at 48 kHz). It
+    plays on. (Past that point the Keyframe model may sound wrong: use Smooth or Cyclic for such long files.)
+  - A project with many notes (from about 1,900 in all; stock 3.1.9 has the same fault, with more notes) stopped the Blackbox
+    when it was opened, also at power-on when it was the last one used. Since 2.10 such a project is read in pieces, up to
+    the 15,360 notes the Blackbox can hold. A project that can't be read (a damaged file) says so, `Project not loaded` and
+    why; as before, another project of the card opens instead. A Pack of such a project no longer locks the screens.
+  - When no project of the card can be read, the Blackbox makes an empty `New Preset`. Until 2.10 it wrote it over the
+    project of that name, if there was one. That file is now kept beside the new one, as `preset.old` (`preset 2.old` if that
+    name is taken), and the message says so. To get it back, on a computer: in the folder `Presets\New Preset`, delete
+    `preset.xml` and rename `preset.old` to `preset.xml`. Do that before you delete or Clean that project on the Blackbox.
+  - A section of the Song lasts as long as the longest pattern it calls. In 2.8 and 2.9, a `.seq` load or a PSTE over one of
+    its sequences left the section at its old length until the next change of a Step Count or a Step Len by hand. Since 2.10
+    it follows at once, after a `.seqgrp` too.
+  - On the FX grid's FX 3 / FX 4 page, a finger on a send bar moved the pad's FX 1 / FX 2 send (the knobs were right). Since
+    2.10 it sets FX 3 / FX 4, as the knobs do.
+  - The WDG1 crash screen says more: where the card and screen tasks stood, what they were waiting for, and the USB state.
+    A photo of it is the best bug report.
 - **Clips Order** (2.8; TOOLS, Main tab, after Monitoring). `Top to bottom`, the default, puts pad and sequence 1 at
   the top left of every 4 x 4 grid and 16 at the bottom right; `Bottom to top` is the Blackbox's own order (1 at the
   bottom left). It turns the Pads screen, the Sequence Grid, the Mixer and its Mute / Solo page, the FX grid, the pad and
@@ -39,7 +102,8 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
     and name. A sample is referred to by its place on the card, not copied. When it is no longer there, the screen says
     so for 5 seconds and the pad stays as it was.
   - Loading on a pad that plays fades the old one out in about 10 ms; the new one starts at the next bar (a Clip pad: at
-    its Launch Quant; a pad a sequence plays: at that sequence's next note). There is no UNDO for it.
+    its Launch Quant; a pad a sequence plays: at that sequence's next note). Since 2.11 **UNDO** on the Pads page takes it
+    back (see `.clipgrp` below).
 - **Save and load a sequence: `.seq` files** (2.8).
   - **SAVE** is in the piano roll's mode list, under MIDI; **LOAD** is on the Sequence Grid, above UNDO, and goes to the
     selected cell. Every type works: Pads, Keys, MIDI, EUCLID, MOD.
@@ -49,13 +113,51 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   - Good to know: a file whose Quant is longer than the old sequence's loop may start between two of its Quant lines; its
     first pass then stays silent until the next line, as the Blackbox's own loops do. In a stopped sequence, PLAY pressed
     in the very first moment after the load (a few seconds for the longest files) plays the old one once through first.
-    After a project load or New, UNDO still brings back the sequence from before the `.seq`, as it does after CLR.
-  - Both kinds use the Blackbox's own keyboard and browser. The first save makes the folders `\Clips` and `\Sequences`;
-    a name already taken gets a number (`Bass 2`), no file is ever overwritten. In the browser, File offers Rename and
-    Delete. Projects are saved exactly as before. All of this needs `BBEXTRA.BIN`.
+    After a project load or New there is nothing to undo (2.11; before, UNDO put the old project's sequence into the new one,
+    and as the first act after switching on it emptied sequence 1; the Blackbox's own 3.1.9 does both).
+  - Both kinds use the Blackbox's own keyboard and browser. The first save makes the folders `\Clips` and `\Sequences`.
+    A name already taken: since 2.10 the Blackbox asks, **REPLACE**, **KEEP BOTH** (a number after the new one, `Bass 2`) or
+    **CANCEL**; in 2.8 it was always the number. In the browser, File offers Rename and Delete. Projects are saved exactly as
+    before. All of this needs `BBEXTRA.BIN`.
   - Making a folder keeps the card busy for up to about a second, once per folder and per card. When many long samples
     stream at that moment they can cut briefly, as they can with the Blackbox's first save of a new project: do the first
     SAVE of a clip and of a sequence with the transport stopped. The saves after it take about 30 ms.
+- **Save and load a whole page: `.clipgrp` and `.seqgrp` files** (2.10). On the Pads page and on the Sequence Grid the
+  lower-right knob has the buttons **SAVE** and **LOAD**. Since 2.11 the Pads page's fourth position reads SAVE, LOAD, UNDO
+  and COLOR; the grid's first one SAVE, LOAD, UNDO and OFF, and its fourth one COLOR. The grid's CLR is on the position with
+  CUT, COPY and PSTE.
+  - SAVE writes the page as one file: all 16 pads as a `.clipgrp` (in `\Clips`), all 16 sequences with their four patterns
+    as a `.seqgrp` (in `\Sequences`). The name proposed is the project's, then the one you last saved or loaded.
+  - LOAD lists both kinds. A `.clip` or a `.seq` goes to the selected pad or cell, as ever; a `.clipgrp` or a `.seqgrp`
+    replaces the whole page, empty places included.
+  - Pads and sequences are two files: to take both to another project, save and load both. Neither has the FX and their
+    settings (each FX has a file of its own, below), the tempo, the Song or the Mixer's mutes; the pads' levels, sends, modulation, slices, LIVE REC takes, names
+    and colors are there. Samples are referred to by their place on the card, not copied.
+  - Loading pads while they play: all 16 fade out at once and the new ones start again together, at the next bar (a
+    Clip pad: at its Launch Quant; a pad a sequence plays: at its next note).
+  - **UNDO** on the Pads page (2.11) takes back the last `.clipgrp`, or the last `.clip`, wherever it was loaded from: those
+    pads come back as they were just before, sound, settings, slices, zones, sends and LIVE REC takes, the same way a load
+    brings them in. What was changed on them since goes with it; mutes stay as they are. One step: UNDO is grey when there is
+    nothing to take back, also after a project load, New or power off. It works from a hidden file in `\Clips` that a computer
+    may show (`.undo1.clipgrp`, `.undo2.clipgrp`; both can be deleted).
+  - Because there is UNDO, LOAD no longer asks before it replaces the page. Only when the old pads cannot be kept, with a
+    full card for instance, it stops and asks: `No UNDO: card full`, `Replace all 16 pads?`, **REPLACE** or **CANCEL**. CANCEL
+    leaves everything as it was. (A single `.clip` goes in and says `Loaded, no UNDO: card`.)
+  - Loading sequences while they play: the old ones go on to the next bar, and there all 16 change together, from the
+    start of their loops, those that ran run, those that were stopped stay stopped. The cells show that they wait. **UNDO**
+    brings the old grid back the same way, so there is no question.
+  - Samples that are no longer on the card: the rest is loaded, those pads keep their settings and stay silent, and the
+    screen names the first one and says how many more there are, for 5 seconds.
+  - REPLACE is safe: the new file is written whole beside the old one before the old one goes. Without `BBEXTRA.BIN` the
+    fourth position is not there.
+- **Save and load an FX: `.fx1` to `.fx4` files** (2.11). On an FX's own page (INFO on FX 1, 2, 3 or 4) and on its OUT page,
+  touch **FILE**, left of OUT: a small menu with **SAVE**, **LOAD** and **UNDO**. Touch anything else to close it.
+  - SAVE writes that FX alone, in `\FX`: its Type and all its knobs, those of the OUT page too, and its modulation. FX 1
+    makes a `.fx1`, FX 4 a `.fx4`. The name proposed is the Type's (`Munchi`). Not in it: how much each pad sends to the FX.
+  - LOAD lists the files of that FX only. What you pick is in at once, also while it plays, exactly as if you had turned all
+    those knobs by hand. The other FX and the pads' sends stay as they are.
+  - UNDO brings that FX back to what it was before its last LOAD, once. Each FX has its own; another project or New ends it.
+  - Names already taken, Rename, Delete and a full card: as for the files above. Without `BBEXTRA.BIN` there is no FILE.
 - **Names for pads and sequences.** Up to 12 characters, saved with the project.
   - A sequence: **EDIT** on the piano roll, then **Rename**. The name shows on the Sequence Grid (a strip along the
     top of its cell) and in the title bar, in place of "Seq 3".
@@ -274,13 +376,44 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   project left on Forward sounds and saves exactly as before. On the Waveform screen a Reversed slice is drawn
   mirrored, a Glitch slice shows a `G` and a Random one a `?`. A Reversed slice is mirrored whole or not at all: when
   some of its columns can't be (zoomed in deep, a long slice whose mirror centre is far off screen), the whole slice
-  is drawn Forward with an `R` at its first column on screen until you scroll or zoom out. Like the POS page's
-  Stretch, Chop, Roll and Tempo rows,
-  the row has no LFO, CC, Learn or "..." box. Without `BBEXTRA.BIN` there is no row and every slice plays Forward; a
+  is drawn Forward with an `R` at its first column on screen until you scroll or zoom out. Since 2.11 the row has the
+  "..." box of the next item. Without `BBEXTRA.BIN` there is no row and every slice plays Forward; a
   project saved there loses its Directions.
+- **Reverse you can play** (2.11), on the POS page of Sample, Granular and Clip pads. The Reverse row has the three "..." slots
+  of a knob: INFO on it opens its MOD page, with every source of the list below, Amount and Learn. The slots are added
+  up: from 1 (one step of a CC's 127) Reverse is On, from -1 it is Off, and in between the row itself decides. So a slot
+  with a positive Amount switches Reverse on, and one with a negative Amount switches off a row that is On.
+  - A note picks its side when it starts: On starts it at its End, backwards. An LFO that starts again with the note is often
+    at 0 there: the note starts on the side it is going to. While it sounds it turns round where it
+    is, without a click, each time the slots say so: LFO 3 on Random turns a held sample back and forth by itself. Each
+    note of a chord follows its own VEL, KEY, ENV and LFO 1.
+  - What On means: VEL a note harder than 100, KEY a note above C4 (note 60), PTCH bent up, MODW and MOD SEQ 1 and up, an
+    LFO its upper half, ENV as long as the note is heard, EXP1, EXP2, PUMP and LINR from their pad's hit until their curve
+    is over, LIVE REC what you played. (At Amount 100 %; a smaller Amount asks for more: MODW at 50 % is On from 2.)
+  - A MIDI CC moves the row, as on the other knobs: 0 is Off, 1 and up On; a negative Amount turns it round (127 Off, the
+    rest On). MIDI Vol and MIDI Pan slots do the same.
+  - Turning the row by hand now turns the notes that sound too. Until 2.10 it was for the next note, and with Loop Mode
+    None it cut the one that played.
+  - With Loop Mode None a note that turns ends when it comes to Start, or to the End. To go back and forth for as long as
+    you hold it, set Loop Mode to Forward or Bidirect.
+  - A Clip pad has a Reverse row now, right after Loop Mode. Turned On while it plays, the clip goes back from where it is;
+    turned Off, it is again where it would be without it, so it never leaves the beat. Going back past its Start it goes on
+    from its end. A clip that starts On plays from its end to its Start. Every Stretch mode, Sync, Start and Length, Loop
+    Mode, Launch Quant and Fidelity work with it. The row is Off in every older project: a Clip pad that was a Sample pad
+    with Reverse On plays forwards, as it always did.
+  - On a Slicer or ChopShop pad the same slots are on the Direction row. A slice that starts while they say On is Reversed,
+    else it plays the Direction it has (Glitch and Random too), whole, also a slice Play Thru goes on to; turned inside a
+    slice (after its first 10 ms) it goes back from where it is, as a Clip does, and Off brings the slice back where it would
+    be. A CC there moves no row, it is heard only. A LIVE REC take
+    on it records the row turned to Reversed and back by hand.
+  - Saved with the project and in a `.clip`, with UNDO, copy and paste of the pad. A project without such a slot sounds
+    as before, bit for bit, and costs nothing more. With one: about 350 instructions an audio block for a Sample or Granular
+    pad that plays a note (0.03 %); for a Clip or Slicer pad 600 forwards, 1,100 to 3,900 backwards (0.1 to 0.4 %), and up to 19,000
+    (1.8 %) in the two blocks of a turn.
 - **The modulation Source list** (2.7, by request): none, VEL, CC, LFO, LFO2, LFO3, MOD SEQ, LIVE REC, PTCH, KEY, MODW,
   MVOL, MPAN, ENV, EXP1, EXP2, PUMP, LINR. `MOD SEQ` is the sequence source (`SEQ` before 2.7), `LIVE REC` the take
-  source (`LREC` before 2.7). LIVE REC is listed on a pad's MOD page and on its FX 1 to FX 4 send pages only; a
+  source (`LREC` before 2.7). The MOD pages of Main+'s settings (2.9) and of Reverse and Direction (2.11) have the whole
+  list. LIVE REC is listed on a pad's MOD page and on its FX 1 to FX 4 send pages only; a
   sequence's own MOD page, and every list without `BBEXTRA.BIN`, is the same list without it. The Delay and Reverb
   cells list none, CC, MOD SEQ, PTCH, MODW, MVOL, MPAN. Only the names and the order change: a slot keeps its source
   and preset.xml its name, so every project opens, looks and sounds as before.
@@ -318,6 +451,18 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   Touch another pad and the keyboard follows. A held key keeps playing the pad it started until you let go, even if you
   pick another pad, switch Live Mode off or change MIDI Seq meanwhile. Other channels (Global In, a pad's own MIDI In)
   work as before, and Off is JOEBOX 2's MIDI. It needs `BBEXTRA.BIN`: without it the row reads `---`.
+- **PGM Out** (2.12): a project recalls its sound on the synth you play it with. Two rows on TOOLS > MIDI, after Live Mode:
+  `PGM Out:` Off or a program, 1 to 128, and `PGM Ch:` 1 to 16. The Blackbox sends that MIDI Program Change once when the
+  project loads (if it is not the one it sent last), once after power-on, and once when you turn either row: the value the
+  knob rests on, 0.2 s after its last step, so a fast turn does not make the synth load every sound on the way. One step
+  away and back sends it again. It goes out of the two MIDI jacks, and with USB Dev Out on to the USB-A jack and to the
+  computer too, whatever the MIDI Out row says (its Thru settings stop the Blackbox's notes and clock, not this). Both
+  are saved with the project, not with the TOOLS settings: a project without them reads Off, and sends nothing. It needs `BBEXTRA.BIN`.
+- **Insert and Input on Granular pads** (2.12): a Granular pad's Conf page has the two rows the other pads have, under
+  Saturation. The grains go through the Phaser, the Flanger, the Gate or Transnt (INFO on the row opens the knobs), and the
+  audio input plays through the pad, with the grains or alone. Same sound and same processor time as on a Sample pad, and
+  saved the same way. With both Off the pad sounds and costs what it did. A Sample pad with an insert that was switched to
+  Granular kept the insert, with no row to see it: now it is there.
 - **Outlined Waveform labels** (from upstream pull request #9): the four corner knob labels on the Waveform screen
   (Start, End, Beats, BPM and the like) are white with a black edge, in every pad mode, so they read on the waveform and
   on the background alike. Always on with `BBEXTRA.BIN`; without it they stay stock grey.
@@ -356,7 +501,7 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   and Depth, a Granular pad's Speed, the Wavetable and Oscillator knobs, Start, Length, Loop Start and Loop End of a
   Sample or Granular pad (from 0 to the end of the sample; each loop point stops at the other), Slice and Slice Seq of a
   Slicer or ChopShop pad (Slice from the first slice to the last, 64 the middle one; it follows when slices are added or
-  removed) and a sequence's Step Len and Step Count (1 to 256, 1 to 64 on a EUCLID sequence). MIDI Vol and MIDI Pan slots do the same with CC 7 and CC 10 of the
+  removed), the Reverse of a Sample, Granular or Clip pad (2.11: 0 Off, 1 and up On) and a sequence's Step Len and Step Count (1 to 256, 1 to 64 on a EUCLID sequence). MIDI Vol and MIDI Pan slots do the same with CC 7 and CC 10 of the
   pad's MIDI In channel. Stock gives every pad such a slot on Level and on Pan: with a MIDI In set, a CC 7 or CC 10 on that
   channel moves that pad's Level or Pan, and the project saves it (set these slots to none to avoid it). A sequence's Transpose has
   no knob to move: its CC transposes from -48 semitones (0) through none (64) to +47 (127) at Amount 100 %, less with a
@@ -368,7 +513,8 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   the number follow the controller, the number in cyan while it differs from the knob's own setting, which a small orange
   dot marks. Turning the knob starts from its setting, so nothing jumps. The sound is unchanged, and LFOs are not shown
   this way (they move the grey needle, below). It is on a pad's editing screen (the Main, LFO and LFO+ knobs, and list
-  rows such as Pan on Conf), the Pos page (Start, Length, Loop Start, Loop End, Slice), the Waveform screen's four knobs, the
+  rows such as Pan on Conf), the Pos page (Start, Length, Loop Start, Loop End, Slice, and since 2.11 Reverse and
+  Direction, whose words are what plays now), the Waveform screen's four knobs, the
   Mixer (Level and Pan) and the four effects' knob pages. Without `BBEXTRA.BIN` the knobs show their settings, as on
   JOEBOX 2.
 - **The grey needle: what the pad plays now** (2.7). A knob with a needle that something other than MIDI modulates (LFO
@@ -477,8 +623,8 @@ From JOEBOX 1 (new since 3.1.n then):
   switching it Off fades it out over the next one, instead of a click either way; in between it plays exactly as
   before. Without BBEXTRA.BIN it switches as before.
 - **An insert effect per pad**: "Insert" on the Conf tab, INFO opens its knobs. Phaser (five models), Flanger
-  (four models) or Gate. Sample, Multisample, Clip and Slicer pads.
-- **LFO 2 and LFO 3 per pad**, on a new "LFO+" tab: twelve shapes (the stock nine plus two exponential ramps and
+  (four models) or Gate. Sample, Multisample, Clip and Slicer pads, and Granular pads since 2.12.
+- **LFO 2 and LFO 3 per pad**, on the LFO+ page (a second press on LFO since 2.9, a tab of its own before): twelve shapes (the stock nine plus two exponential ramps and
   a smooth random), tempo-synced rates from 32 bars to 1/32, Free / Retrig / Once, and a start Offset. They appear
   as LFO2 and LFO3 in the modulation Source list.
 - **ENV and KEY as modulation sources**: the pad's own envelope, and key tracking.
@@ -565,6 +711,16 @@ New in CYBERBOX:
   ratchet with a chance or A:B condition whose first hit finds the engine's queue for pad lights and MIDI out full
   plays only that first hit (on MIDI, where stock drops that note too, nothing). Past 124 ratcheted notes in the
   pattern shown, the extra ones draw plain (they still play), and on 64-step patterns x4 and x8 may show fewer splits.
+- Reverse with a slot (2.11): Wavetable, Oscillator and multisampled pads have no Reverse to turn. On a Clip or Slicer pad each
+  turn is a fade of 5 ms, so a source that changes more often than that is slowed down to it, and a clip whose file ends in
+  silence starts with that silence when it starts On. In a Loop Fade a note going backwards is a little rougher than one going forwards, as stock's own Reverse is
+  there. A note can only turn inside its loop: one that is still on its way to Loop Start waits until it is there (turned
+  by hand on a pad with no slot, in a project that has never used Main+ or a Reverse slot, it goes on as it was and the
+  next one is right). A very fast source turns the sample many times a second and buzzes, and a pedal that trembles
+  between 0 and 1 turns it with every step (on MODW, Amount 50 % cures it).
+- PGM Out (2.12): the program is sent once, so a synth or a computer that is switched on, plugged in or ready only after the
+  project loaded may not have had it: turn the row one step away and back. The rows move one program a step. A project
+  saved on a Blackbox without `BBEXTRA.BIN` loses its two values.
 - LIVE REC: 16 LIVE REC slots at most hold a take at once, one per parameter (one more, or a second one on the same knob,
   reads `No lane` and does nothing). A take keeps 24,960 changes at most (one per 2.67 ms audio block at most: 66 s of
   a knob moved without a pause, many minutes of ordinary playing), all takes together 32,256; when that runs out, the
@@ -623,7 +779,6 @@ From earlier builds:
 - The Blackbox only has so much CPU, and the mod lets you spend all of it. Room, Prism and TapeScam are the expensive
   ones. Watch the load readout on TOOLS: it updates when you open TOOLS and shows the average and peak since you last
   looked, so leave TOOLS, play, and come back.
-- LFO 2 / 3, ENV, the insert and Input are not on Granular pads.
 - A note placed very close ahead of the playhead is still sometimes silent.
 - Chords need the pad out of Mono Poly Mode (Oscillator and Wavetable pads start at Poly 4).
 - Presets saved on an older mod build can come back with a neighbouring Fidelity or delay Type, because those

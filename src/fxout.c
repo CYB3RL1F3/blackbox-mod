@@ -28,6 +28,7 @@
  * comes up as message 1 carrying the tab's id (button +0x14, FUN_080a3808), through the bar (its +0x30 returns 1) to
  * the knob screen's +0x30 handler FUN_080ab9b4, which stock turns into an app message whose TYPE is the id; with id 0
  * that is nothing, so the tabs did nothing. fx_screen_child catches our id first.
+ * Left of it, on the same pages, FILE: the FX as a file (saveload_ui.c slu_fx_menu, bank 2: without it that tab stays empty).
  * The OUT page is dropped when you LEAVE: BACK off the knob screen (master_back) or the screen opened on another cell
  * (GUI msg 0x9d: FUN_080ab880, hooked at 0x0808ba8a), so INFO on an effect lands on its knobs. Never on a rebuild, nor
  * on stock re-opening the same cell: 3.3.s / 3.3.t dropped it on any page build it had not asked for, and on the test unit
@@ -43,7 +44,7 @@
 #include "fxout_coef.inc"
 #include "hicut.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef int (*setting_fn)(const void *store, unsigned param);
 typedef void (*label_fn)(void *widget, const char *text);
@@ -78,6 +79,8 @@ int b2_live(void);               /* cpu.c */
 #define SCREEN_HEADER 0x3ac          /* knob screen: the header button ("DLY" / "RVB") */
 #define BUTTON_ID     0x14           /* button: the id its taps carry (vtable +0x24 stores it here) */
 #define OUT_TAB_ID    0x7e01u        /* ours; never reaches the app (fx_screen_child takes it) */
+#define FILE_TAB      0x110          /* the tab left of OUT (one 0xa0 on) */
+#define FILE_TAB_ID   0x7e02u        /* ours as well (munchi.cpp) */
 
 struct fxout_state {
     uint32_t magic;
@@ -294,7 +297,13 @@ void fxout_after_build(uint8_t *screen)
     master_after_build(screen);
     start();
     uint8_t *tab = screen + SCREEN_TAB;
-    int which = S->built;
+    int which = S->built, file = which > 0 && b2_live();
+    uint32_t *file_id = (uint32_t *)(screen + FILE_TAB + BUTTON_ID), id = file ? FILE_TAB_ID : 0;
+    if (*file_id != id) {            /* (its text goes with its id, "" and 0 from the constructor on: the same again
+                                        changes nothing, and turning a Type comes here twice) */
+        fw_label(screen + FILE_TAB, file ? "FILE" : "");
+        *file_id = id;
+    }
     if (which < 1) {                 /* a master / insert page: the tab as the constructor left it */
         fw_label(tab, "");
         *(uint32_t *)(tab + BUTTON_ID) = 0;

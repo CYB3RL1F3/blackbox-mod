@@ -34,7 +34,7 @@ void padcol_register(void *table);
 void padcol_defaults(void *store);
 void name_register(void *table);
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef int (*setting_fn)(const void *store, int param);
 typedef void (*set_fn)(void *store, int param, int value);
 typedef uint8_t *(*cell_fn)(uint8_t *app, void *ref);

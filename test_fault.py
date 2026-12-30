@@ -133,18 +133,28 @@ for label, bad_sp in (("unmapped", 0x10000000), ("misaligned", 0x24010004), ("ju
           [hex(rec[10]), hex(rec[1])])
 
 # --- the watchdog early-wakeup recorder: the PC of whatever was running, and which task stopped checking in
-e.uc.mem_write(SUP, struct.pack("<3I", 50_000, 61_234, 61_240))       # stamp A is 11,240 stale; B is 6
+AGE = 3_873 if FS else 11_240                          # the screen's row has 3 digits an age: the unit resets below 0xfff
+e.uc.mem_write(SUP, struct.pack("<3I", 61_240 - AGE, 61_234, 61_240))  # stamp A (the disk task) is stale; B is 6
 e.uc.mem_write(FRAME, struct.pack("<8I", 1, 2, 3, 4, 5, 0x080A5071, 0x08098E72, 0))   # r0-r3, r12, LR, PC, xPSR
 e.uc.mem_write(WWDG_CR, struct.pack("<3I", 0x3F, 0x387F, 1))
+if FS:                                                 # two tasks whose saved SP is no address of theirs: shown, not followed
+    e.uc.mem_write(0x24002E70, struct.pack("<3I", 0x30000400, 0, 0x30000500))
+    e.uc.mem_write(0x30000400, struct.pack("<I", 0x90000124))
+    e.uc.mem_write(0x30000500, struct.pack("<I", 0x23FFFFFC))
 err = run("wdg_record", FRAME, 0xFFFFFFFD)
 check("wdg_record writes only inside the 4 KB backup SRAM", err is None, str(err))
 rec = words(WDG, 8)
 check("the magic is written", rec[0] == 0x31474457, f"{rec[0]:#010x}")
 check(f"the spinning PC is recorded ({rec[1]:#010x})", rec[1] == 0x08098E72)
-check("xPSR says which context it was (0 = thread mode)", rec[3] == 0)
-check(f"stamp A's age is recorded ({rec[4]:,}), past the supervisor's 3,749 limit", rec[4] == 11_240 and rec[4] > 3749)
-check(f"stamp B's age is recorded ({rec[5]}), inside the limit - so A is the task that stopped", rec[5] == 6)
-check("the watchdog's own CR and SR are recorded", rec[7] == 0x3F | (1 << 16), f"{rec[7]:#010x}")
+age_a, age_b = (rec[3] >> 12 & 0xFFF, rec[3] & 0xFFF) if FS else rec[4:6]
+check("xPSR says which context it was (0 = thread mode)", (rec[3] >> 24 if FS else rec[3]) == 0)
+check(f"stamp A's age is recorded ({age_a:,}), past the supervisor's 3,749 limit", age_a == AGE and age_a > 3749)
+check(f"stamp B's age is recorded ({age_b}), inside the limit - so A is the task that stopped", age_b == 6)
+if FS:                                                 # 2.9's screen: rows 4-7 are the two tasks (test_diag.py: their stacks)
+    check("a task's saved SP outside the tasks' RAM is shown, not followed", rec[4] == 0x90000124 and rec[6] == 0x23FFFFFC,
+          [hex(x) for x in rec])
+else:
+    check("the watchdog's own CR and SR are recorded", rec[7] == 0x3F | (1 << 16), f"{rec[7]:#010x}")
 if FS:
     check("FAULT_SHOW: it holds on its screen instead - the counter refreshed (0xff), EWIF left, no reset asked for",
           words(WWDG_CR, 1)[0] == 0xFF and words(WWDG_SR, 1)[0] == 1 and words(0xE000ED0C, 1)[0] == 0)

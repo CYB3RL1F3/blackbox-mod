@@ -33,6 +33,8 @@ MEMORY {
 SECTIONS {
   /* The header goes first in bank 2: magic, build id, length, checksum, filled in by build.sh after the link. */
   .b2head : { KEEP(*(.b2head)) } > BANK2
+  /* Then its busiest functions, each at its place in the instruction cache (out/b2place.ld, written by src/b2place.py from
+     src/b2place.list; the gaps are this link's own), then the rest object by object. */
   .bank2  : { @B2_OBJS@ } > BANK2
   .dead1  : { @DEAD1_OBJS@ } > DEAD1
   .dead2  : { @DEAD2_OBJS@ } > DEAD2

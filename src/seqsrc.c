@@ -12,7 +12,7 @@
  *
  * Where the states go (the engine's slot setups, audio task; each through rename_thunk.S, stock's own call without
  * bank 2):
- *   Sample / Multi pads   envmod.c's slot setup calls stock's FUN_08056810 through seq_setup: a SEQ slot goes in the
+ *   Sample / Multi pads   (Granular ones too: the same class of engine pad) envmod.c's slot setup calls stock's FUN_08056810 through seq_setup: a SEQ slot goes in the
  *                         pad's list as velocity (so stock replaces whatever the slot held) and its source is put back
  *                         (stock's voice attach, FUN_0805623c, skips a code it does not know); the state is attached
  *                         to the pad's own copy of the parameter (pad + the voice's offset + 4), which FUN_0805623c
@@ -26,8 +26,8 @@
  *   FX 1 - FX 4 sends     fxsend.c (GUI side) asks for a state per SEQ slot (seqsrc_send) and its send mix reads the
  *                         values (seqsrc_send_y), in the same gain law as the LFOs. (2.7: 32 for the sends, 8 in
  *                         struct seqsrc and 24 in J3_SEQX.)
- * Granular pads: none of these (stock's Granular class has its own slot setup, which drops what it does not know),
- * so SEQ does nothing there, as ENV / LFO 2 / LFO 3.
+ *   A pad's second filter and delay (2.9): their slots never reach those setups (own_setup): padfx.c reads them from
+ *                         the app's cell, asks for their states (seqsrc_state) and gives them back.
  * States are found by their slot (owner, target, slot), so a slot set again (a project loaded again) reuses its own.
  * When the 32 for pads and FX are all taken, the pads' states whose slot no longer says SEQ (the app's cell, as
  * fxsend.c reads it) are freed first; then a new slot gets no state (and stays silent).
@@ -46,6 +46,7 @@
 #include "duckpad.h"
 #include "ccabs.h"
 #include "saveload.h"
+#include "padfx.h"
 
 #define FN(addr) ((addr) | 1u)
 typedef void (*setup_fn)(uint8_t *pad, uint8_t *cmd);
@@ -122,6 +123,12 @@ static struct seqsrc *seqsrc_of(void)
 #define DP_OFFSET (LFO_OFFSET + 0x600u)
 #define DP_MAGIC 0x44504144u       /* "DAPD" */
 #define DUCK_TRIGS (*(volatile const uint16_t *)(0x2405ff70u + 14))
+static inline __attribute__((always_inline)) uint32_t duck_trigs(void)    /* (the load alone: gcc widens a volatile one again) */
+{
+    uint32_t v;
+    __asm__ volatile("ldrh %0, %1" : "=r"(v) : "m"(DUCK_TRIGS));
+    return v;
+}
 enum { DP_IDLE, DP_ATTACK, DP_HOLD, DP_RELEASE };
 #define DP_STEPS 32
 struct dp_env {
@@ -290,28 +297,92 @@ static __attribute__((noinline)) void follow_all(struct seqsrc *q, uint32_t a, u
         follow(send_ss(q, (unsigned)__builtin_ctz(b)), steps, cur, &got);
 }
 
+/* something waits for the bar */
+static __attribute__((noinline)) void bar_waits(const uint8_t *engine, uint8_t *sl)
+{
+    uint32_t bars = *(const volatile uint32_t *)(sl + SL_BARS);
+    if (bars >> 31)
+        sg_bar(engine, sl);                       /* 2.10, seqgrp.c: a loaded .seqgrp's bar */
+    if (bars << 16)
+        cf_tick(engine, sl);                      /* 2.8, clipfile.c: a loaded .clip's note at the bar */
+}
+
+/* the block's end with PF_REV: the slots on Reverse (revmod.c) after all their sources, and what the other bits say. The gate is
+   what is left (this task's own look at it, as in tick) */
+static __attribute__((noinline)) void tick_rev(const uint8_t *engine, uint8_t *j, struct pf *f, unsigned g)
+{
+    rv_lfos(f);
+    if (g & 1u) {
+        pdfx_tick(engine, f);
+        pfx_tick(engine, f);
+        g = pf_idle(f) ? f->lfos | f->late ? PF_WATCH : 0u : 1u;
+    } else if (g & PF_WATCH) {
+        pdfx_quiet(engine, f);
+        g = PF_WATCH;
+    } else
+        g = 0;
+    rv_block(engine, f);
+    PF_GATE(j) = (uint8_t)(g | (f->rv.pads | *(const volatile uint16_t *)&f->rv.req ? PF_REV : 0u));
+}
+
+/* a block, after LIVE REC's tick. pf: some pad has its filter or its delay in use, or a repeat still sounds */
+static inline __attribute__((always_inline)) void tick(const uint8_t *engine, uint8_t *j, const int pf)
+{
+    struct seqsrc *q = (struct seqsrc *)(j + J3_SEQSRC);
+    uint8_t *sl = *(uint8_t *const *)(j + J3_SL);
+    if (sl && *(const volatile uint32_t *)(sl + SL_BARS))
+        bar_waits(engine, sl);
+    uint32_t now = *(const uint32_t *)engine, step = now - q->last;
+    q->last = now;
+    uint32_t dpm = q->dp;
+    if (dpm && (dpm & (duck_trigs() | 0x80000000u)))
+        q->dp = dp_tick(step, dpm);               /* 2.7: the per-pad duck envelopes, only while one is hit or moving */
+    uint32_t a = q->pads, b = q->sends;
+    if (a | b)
+        follow_all(q, a, b, step);
+    const uint32_t at = pf ? *(const volatile uint32_t *)(j + J3_PF) : 0u;
+    if (at > PF_PAGES) {                            /* (padfx.h pf_state) */
+        const unsigned g = *(const uint8_t *)(uintptr_t)&PF_GATE(j);
+        /* PF_WATCH alone, more than it (PF_REV), or less: one comparison for the three, so that a block without PF_REV costs
+           what it did in 2.10 */
+        __asm__ goto("cmp %0, %1\n\tblo %l[all]\n\tbne %l[rev]" :: "r"(g), "I"(PF_WATCH) : "cc", "memory" : all, rev);
+        pdfx_quiet(engine, (struct pf *)(at & ~PF_DOZE));
+        return;
+    rev:
+        tick_rev(engine, j, (struct pf *)(at & ~PF_DOZE), g);
+        return;
+    all:;
+        struct pf *f = (struct pf *)(at & ~PF_DOZE);
+        pdfx_tick(engine, f);   /* 2.9, padfx.c: after the sources above */
+        pfx_tick(engine, f);    /* padfx_dsp.c */
+        if (pf_idle(f))         /* (this task's own look at it: the GUI opens it again after what it is for) */
+            PF_GATE(j) = f->lfos | f->late ? PF_WATCH : 0;
+    }
+}
+static __attribute__((noinline)) void tick_pf(const uint8_t *engine, uint8_t *j, unsigned g)
+{
+    if (g & 0xffu)
+        lr_tick(engine, j);
+    tick(engine, j, 1);
+}
+
 /* duck_block, once per audio block (bank 2 live) */
 void seqsrc_tick(const uint8_t *engine)
 {
     uint8_t *j = j3_block_b2();
     if (!j)
         return;
-    struct seqsrc *q = (struct seqsrc *)(j + J3_SEQSRC);
     mon_block(j);
-    if (*(const uint16_t *)(j + J3_FXS + 14u))    /* LIVE REC's gate (fxsend.c struct fxs lr_gate, liverec_eng.c LR_GATE):
-                                                   0 while no lane is in use, where lr_tick would return at once */
+    const unsigned g = *(const uint16_t *)(j + J3_FXS + 14u);   /* two gates (fxsend.c struct fxs lr_gate): liverec_eng.c LR_GATE,
+                                                   0 while no lane is in use; padfx.h PF_GATE */
+    if (g) {
+        if (__builtin_expect(g > 0xffu, 0)) {
+            tick_pf(engine, j, g);                /* (apart: with both closed a block is 2.8's) */
+            return;
+        }
         lr_tick(engine, j);                       /* liverec_eng.c: REC, the takes, capture and playback */
-    uint8_t *sl = *(uint8_t *const *)(j + J3_SL);
-    if (sl && *(const volatile uint32_t *)(sl + SL_BARS))
-        cf_tick(engine, sl);                      /* 2.8, clipfile.c: a loaded .clip's note at the bar */
-    uint32_t now = *(const uint32_t *)engine, step = now - q->last;
-    q->last = now;
-    uint32_t dpm = q->dp;
-    if (dpm && (dpm & (DUCK_TRIGS | 0x80000000u)))
-        q->dp = dp_tick(step, dpm);               /* 2.7: the per-pad duck envelopes, only while one is hit or moving */
-    uint32_t a = q->pads, b = q->sends;
-    if (a | b)
-        follow_all(q, a, b, step);
+    }
+    tick(engine, j, 0);
 }
 
 /* ---- states ---- */
@@ -324,12 +395,12 @@ static float rate_of(unsigned code, float least)
 }
 
 /* the pads' and FX cells' state of (owner, target, slot), or a free one (add); -1 none */
-static int find(const struct seqsrc *q, uint32_t owner, unsigned target, unsigned slot, int add)
+static int find(const struct seqsrc *q, uint32_t used, uint32_t owner, unsigned target, unsigned slot, int add)
 {
     int free_ = -1;
     for (unsigned i = 0; i < SS_PADS; i++) {
         const struct ss *t = &q->s[i];
-        if (!(q->pads >> i & 1u)) {
+        if (!(used >> i & 1u)) {
             if (free_ < 0)
                 free_ = (int)i;
         } else if (t->owner == owner && t->target == target && t->slot == slot)
@@ -371,23 +442,34 @@ static struct ss *pad_slot(uint32_t owner, unsigned target, unsigned slot, unsig
     *had = 0;
     if (!q)
         return 0;
-    int seq = STEPMOD_IS_SRC(code), i = find(q, owner, target, slot, seq);
+    uint8_t *j = (uint8_t *)q - J3_SEQSRC;
+    struct pf *f = pf_state(j);
+    const uint32_t rest = f ? f->seqs : 0;        /* (those that rest, seqsrc_rest, are in use too) */
+    int seq = STEPMOD_IS_SRC(code), i = find(q, q->pads | rest, owner, target, slot, seq);
     if (i < 0 && seq) {                           /* all taken: free the pads' slots that no longer say SEQ */
         for (uint32_t m = q->pads; m; m &= m - 1u) {
             unsigned k = (unsigned)__builtin_ctz(m);
             struct ss *t = &q->s[k];
-            if ((t->owner & ~0xfu) == OWN_PAD && !still_seq(t->owner & 0xfu, t->target, t->slot)) {
+            const uint32_t p = t->owner - OWN_PAD;
+            if (p < 16u && !pf_ours(t->target) &&     /* (padfx.c, revmod.c give their own back) */
+                !still_seq(p, t->target, t->slot)) {
                 q->pads &= ~(1u << k);
                 t->owner = 0;
             }
         }
-        i = find(q, owner, target, slot, 1);
+        i = find(q, q->pads | rest, owner, target, slot, 1);
     }
     if (i < 0)
         return 0;
     struct ss *t = &q->s[i];
-    int in_use = (int)(q->pads >> i & 1u);
+    int in_use = (int)((q->pads | rest) >> i & 1u);
     *had = in_use;
+    if (rest >> i & 1u) {                         /* its own, that rested: from the step of this block on */
+        int cur[17];
+        uint32_t got = 0;
+        follow(t, 0.0f, cur, &got);
+        f->seqs &= ~(1u << i);
+    }
     if (!seq) {
         q->pads &= ~(1u << i);
         t->owner = 0;
@@ -396,6 +478,57 @@ static struct ss *pad_slot(uint32_t owner, unsigned target, unsigned slot, unsig
     fill(t, owner, target, slot, code, 0.0f, !in_use);
     q->pads |= 1u << i;
     return t;
+}
+
+/* padfx.c (audio task): the source of a MOD SEQ or a per-pad EXP .. LINR slot on one of its settings, 0 none. Any other
+   code: the slot's MOD SEQ state, if it had one, is given back (padfx.c does it before it reads another in its place) */
+const void *seqsrc_state(unsigned p, unsigned target, unsigned slot, unsigned code)
+{
+    int had;
+    if (DP_IS(code))
+        return dp_obj(seqsrc_of(), code);
+    return pad_slot(OWN_PAD + p, target, slot, code, &had);
+}
+
+/* revmod.c (audio task, as a note starts): what a state's next block will make of it. Its sequence is played before the pads: a
+   step that begins with the note is there already, for the block after */
+float seqsrc_next(const void *state)
+{
+    const struct ss *s = (const struct ss *)state;
+    struct ss t;
+    int cur[17];
+    uint32_t got = 0;
+    t.value = s->value;
+    t.to = s->to;
+    t.inc = s->inc;
+    t.rate = s->rate;
+    t.last = s->last;
+    t.seq = s->seq;
+    follow(&t, 128.0f, cur, &got);
+    return t.value;
+}
+
+/* padfx.c (audio task): pad p's filter and delay went off (on 0) or are used again (on 1). Without a Glide a state is its
+   sequence's step and nothing else: off, it keeps its place (f->seqs) and is not followed; on, it is what it would be */
+void seqsrc_rest(struct pf *f, uint8_t *j, unsigned p, int on)
+{
+    struct seqsrc *q = (struct seqsrc *)(j + J3_SEQSRC);
+    int cur[17];
+    uint32_t got = 0;
+    for (uint32_t a = q->pads | (on ? f->seqs : 0u); a; a &= a - 1u) {
+        unsigned i = (unsigned)__builtin_ctz(a);
+        struct ss *t = &q->s[i];
+        if (t->owner != OWN_PAD + p || pf_index(t->target) < 0 || t->rate != 0.0f)
+            continue;
+        if (on) {
+            follow(t, 0.0f, cur, &got);
+            q->pads |= 1u << i;
+            f->seqs &= ~(1u << i);
+        } else {
+            q->pads &= ~(1u << i);
+            f->seqs |= 1u << i;
+        }
+    }
 }
 
 static uint32_t pad_owner(const uint8_t *pad)
@@ -421,8 +554,24 @@ static void setup_b(uint8_t *pad, uint8_t *cmd);
 /* each pad slot setup, then LIVE REC's take put back if the setup took it off its parameter (liverec_eng.c: the block
    the setup lands in plays the take, not the hand). 2.7: a MIDI Vol / MIDI Pan slot src/ccabs.c moves the knob for
    (cca_ctl) is set up with no source (the knob is the controller's value), its source put back in the message after */
+
+/* 2.9: a slot on the pad filter's or the pad delay's settings, 2.11: on Reverse (padfx.c, revmod.c read the app's slots
+   themselves), stays out of the
+   pad: stock has no parameter for it and would give it one of the eight places of the pad's per-note list. What a setup
+   says to others is said: a LIVE REC lane that was there lets go, or a new one binds; ccabs.c counts the bind */
+static inline __attribute__((always_inline)) int own_setup(uint8_t *pad, uint8_t *cmd)
+{
+    if (__builtin_expect(!pf_ours(*(const uint32_t *)(cmd + 0xc) & 0xffffu), 1))
+        return 0;
+    cca_ctl(cmd);
+    lr_setup_pad(pad, cmd, 1);
+    return 1;
+}
+
 void seqsrc_setup_b2(uint8_t *pad, uint8_t *cmd)
 {
+    if (own_setup(pad, cmd))
+        return;
     uint16_t *source = (uint16_t *)(cmd + 0x14), code = *source;
     if (cca_ctl(cmd))
         *source = 0;
@@ -433,6 +582,8 @@ void seqsrc_setup_b2(uint8_t *pad, uint8_t *cmd)
 
 void seqsrc_setup_b_b2(uint8_t *pad, uint8_t *cmd)
 {
+    if (own_setup(pad, cmd))
+        return;
     uint16_t *source = (uint16_t *)(cmd + 0x14), code = *source;
     if (cca_ctl(cmd))
         *source = 0;
@@ -514,7 +665,13 @@ void seqsrc_fx_b2(uint8_t *engine, uint8_t *cmd)
     unsigned code = *source, target = *(const uint16_t *)(cmd + 0xc), slot = *(const uint16_t *)(cmd + 0x10);
     uint32_t cell = *(const uint32_t *)(cmd + 8);
     int had;
-    struct ss *t = pad_slot(OWN_FX | (cell & 0x7fffu), target, slot, code, &had);
+    const uint8_t *j = code - 5u < 2u ? j3_block_b2() : 0;
+    if (j)
+        pdfx_lfo_use(j);                           /* padfx.c: an LFO 2 / 3 it may run alone */
+    int own = pf_ours(target);                     /* (a pad's slot messages come here too, before they reach the pad: one on
+                                                      its second filter, its delay or its Reverse has its state in padfx.c,
+                                                      revmod.c, no other) */
+    struct ss *t = pad_slot(OWN_FX | (cell & 0x7fffu), target, slot, own ? 0u : code, &had);
     if (code == 1u || code - 5u < 2u)
         lr_slot_env(engine, cmd);                  /* liverec_eng.c: a take's slot given ENV / LFO 2 / LFO 3 */
     if (lr_setup_fx(engine, cmd))                  /* liverec_eng.c: an LREC code, set up there */
@@ -540,7 +697,8 @@ void seqsrc_fx_b2(uint8_t *engine, uint8_t *cmd)
     if (STEPMOD_IS_SRC(code))
         *source = 0;                              /* no state free: the slot as "none" */
     fw_fx_setup(engine, cmd);
-    *source = (uint16_t)code;
+    *source = (uint16_t)(own && code - 5u < 2u ? 0u : code);   /* (padfx.c says itself which LFO 2 / 3 it reads: left "none", so
+                                                   lfo.c does not write the slot down in the pad's eight places) */
 }
 
 /* ---- the FX sends (fxsend.c) ---- */

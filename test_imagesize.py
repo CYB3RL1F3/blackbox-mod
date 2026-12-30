@@ -289,6 +289,8 @@ run(sym["wt_poll"])
 none_poll = calls()
 log.clear()
 want["step"] = 1
+RD, WR = 0x2401F508 + 0x120, 0x2401F508 + 0x124         # the disk task's commands: one is asked for from here on
+e.w32(WR, e.r32(RD) + 1)
 run(sym["file_cmd"], (0x2401F508, 1, 2, 3))
 none_step = calls()
 e.w32(0x38800F74, MASTER ^ 0x5052534D)
@@ -304,6 +306,14 @@ for ret, expect in ((1, [("wt_fileop", (AREA, 0x2401F508))]),
     check(f"file_cmd, wt_fileop(the Wavetable area, the manager) says {ret}: " + ("not now, stock's step does not run"
           if ret else "stock's step runs with the manager (all it reads: test_b2load.py)"),
           [(n, r[:2] if n == "wt_fileop" else r[:1]) for n, r in calls()] == expect, calls())
+e.w32(WR, e.r32(RD))
+log.clear()
+run(sym["file_cmd"], (0x2401F508, 1, 2, 3))
+stock_step = bytes(uc.mem_read(MOVED["file_cmd"] & ~1, 16))
+check("...no command asked for: stock's step is not called (2.10, bigproj.c), whose own first look would end it: rd == wr, return",
+      calls() == [("wt_fileop", (AREA, 0x2401F508, *calls()[0][1][2:]))] and stock_step == bytes.fromhex("f8b5d0f82421d0f820319a4200d1f8bd"),
+      (calls(), stock_step.hex()))
+e.w32(WR, e.r32(RD) + 1)
 check("...no J3 block: stock's step with the manager, wt_fileop not asked",
       [(n, r[0]) for n, r in none_step] == [("stock", 0x2401F508)], none_step)
 log.clear()

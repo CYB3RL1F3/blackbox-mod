@@ -40,6 +40,7 @@
  */
 #pragma GCC optimize("O2", "no-tree-loop-distribute-patterns")   /* bank 2: room to spare, so built for speed (3.3.l) */
 #include "insert.h"
+#include "padfx_dsp.h"
 
 #define FS   48000.0f
 #define PI_F 3.14159265f
@@ -484,8 +485,8 @@ void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r
     const unsigned type = p->type < INS_TYPES ? p->type : INS_OFF, ran = s->type;
     if (type == ran) {
         if (type == INS_OFF) {
-            if (p->model)
-                ((struct ins_set *)p)->model = 0;           /* a fade-out mark with nothing to fade (insedit.c) */
+            if (p->model)                                    /* a fade-out mark with nothing to fade (insedit.c) */
+                ((struct ins_set *)p)->model = 0;
             return;
         }
         if (s->model == p->model) {
@@ -507,20 +508,54 @@ void ins_render(struct ins_state *s, const struct ins_set *p, float *l, float *r
     ins_switch(s, p, l, r, n, type, ran);
 }
 
-/* the switch (above), apart: the steady path keeps a small frame on the audio task's stack */
+#if defined(__ARM_ARCH_7EM__)
+/* A pad with a filter / delay of its own (padfx_dsp.c): its insert, as on a pad without, then those. The marks are off
+   meanwhile, but the one that says so on an Off pad with nothing to fade */
+static __attribute__((noinline)) void ins_marked(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n)
+{
+    if ((p->input & 3u) && pfx_ran(p))
+        return;                                              /* the pad's other part, with the same live input: insedit.c left it out */
+    const int own = p->type == INS_OFF && p->model;
+    s->type &= (uint8_t)~PFX_TYPE;
+    s->fade &= (uint8_t)~PFX_FADE;
+    ins_render(s, p, l, r, n);
+    s->fade |= PFX_FADE;
+    s->type |= PFX_TYPE;
+    if (own)
+        ((struct ins_set *)p)->model = PFX_MODEL;
+    pfx_run(p, l, r, n);
+}
+#endif
+
+/* what ran is not what the pad has now: a switch, or a pad of padfx_dsp.c's (its type has PFX_TYPE) */
+static __attribute__((noinline)) void switch_to(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n,
+                                                 unsigned type, unsigned ran);
 static void ins_switch(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n, unsigned type,
                        unsigned ran)
+{
+#if defined(__ARM_ARCH_7EM__)
+    if (ran & PFX_TYPE)
+        ins_marked(s, p, l, r, n);
+    else
+#endif
+        switch_to(s, p, l, r, n, type, ran);
+}
+
+/* the switch (above), apart: the steady path keeps a small frame on the audio task's stack */
+static void switch_to(struct ins_state *s, const struct ins_set *p, float *l, float *r, int n, unsigned type,
+                      unsigned ran)
 {
     const int live = ins_live(s);                            /* else: 2.5's clean start, to the bit */
     float *x = live && n <= INS_XF_FRAMES ? ins_scratch(s) : 0, *xr = 0;
     if (x) {                                                 /* 1. what ran, into the scratch (Off: the dry input) */
         xr = r ? x + INS_XF_FRAMES : 0;
-        for (int i = 0; i < n; i++) {
+#pragma GCC unroll 4
+        for (int i = 0; i < n; i++)
             x[i] = l[i];
-            if (r)
-                xr[i] = r[i];
-        }
-        if (ran != INS_OFF && ran < INS_TYPES) {
+#pragma GCC unroll 4
+        for (int i = 0; r && i < n; i++)
+            xr[i] = r[i];
+        if (ran != INS_OFF) {
             struct ins_set o;                                /* its settings: the pad's, with its own type / model */
             const word_t *from = (const word_t *)p;
             word_t *to = (word_t *)&o;
@@ -537,6 +572,7 @@ static void ins_switch(struct ins_state *s, const struct ins_set *p, float *l, f
     s->fade = 0;
     if (type != INS_OFF) {                                   /* 2. a clean state for what runs */
         word_t *w = (word_t *)s;
+#pragma GCC unroll 8
         for (unsigned i = 0; i < sizeof *s / 4; i++)
             w[i] = 0;
         s->model = p->model;

@@ -32,11 +32,16 @@
 #include "liverec.h"
 #include "saveload.h"
 #include "gridorder.h"      /* gord_frame: the 4 x 4 grids in the order TOOLS asks for */
+#include "padfx.h"          /* pf_frame: the pad filter's and delay's settings */
+#include "pgm.h"            /* pgm_frame: a project's Program Change */
+#include "page2.h"          /* p2_frame, p2_draw: the pad view's second pages */
 
+void bp_step(uint8_t *mgr, uint8_t *j);   /* bigproj.c */
+
+_Static_assert(J3_PF == J3_SL + 4u && !(J3_SL & 7u), "wt_poll_b2 reads the two in one load");
 #define FN(addr) ((addr) | 1u)
 typedef int (*lookup_fn)(void *pool, uint32_t pad_id, int note, int vel, void **out);
 #define fw_lookup    ((lookup_fn)FN(0x08055054))                        /* the pad's sample */
-#define fw_file_step ((void (*)(void *))FN(0x08092f5c))                 /* the disk task's file command step */
 #define fw_draw_kids ((void (*)(uint8_t *, const uint8_t *))FN(0x080aeaf8))   /* a view's draw: its children */
 #define STUB0        ((const void *)0x080708f5)                         /* stock: movs r0, #0; bx lr */
 #define RCC_AHB4ENR  (*(volatile uint32_t *)0x580244e0u)
@@ -95,8 +100,12 @@ int wt_find_b2(void *pool, uint32_t pad_id, int note, int vel, void **out)
 {
     uint8_t *j = j3();
     void *src = j ? wt_source(j + J3_WT, pad_id, wt_stream) : 0;
-    if (!src)
+    if (!src) {
+        if (j && (PF_GATE(j) & PF_REV))
+            rv_find(pf_state(j), pad_id, note, vel, (const uint8_t *)out - 0xcu);     /* revmod.c: the note's side (out: its voice's
+                                                                                         source) */
         return fw_lookup(pool, pad_id, note, vel, out);
+    }
     *out = src;
     return 1;
 }
@@ -133,9 +142,22 @@ void wt_poll_b2(void)
     if (j) {
         wt_gui_step(j + J3_WT);
         mon_frame(j);
-        uint8_t *sl = *(uint8_t *const *)(j + J3_SL);
+        pgm_frame(j);
+        const uint64_t both = *(const uint64_t *)(j + J3_SL);      /* (J3_SL and J3_PF: one load) */
+        uint8_t *sl = (uint8_t *)(uint32_t)both;
         if (sl)
-            sl_frame(sl);   /* saveload.c: a .clip / .seq under way (none ever: no block) */
+            sl_frame(sl);       /* saveload.c: a .clip / .seq under way (none ever: no block) */
+        const uint32_t pf = (uint32_t)(both >> 32);
+        if (__builtin_expect(pf != 0u, 0)) {               /* something of 2.9 was used (padfx.h) */
+            if (!(pf & PF_DOZE) || pf == PF_ASKED || pf_stirs(pf) || pf_moved(pf) ||     /* (asleep: no pad has its filter or its */
+                (j[J3_PAGE2] == 1u && pf_shown()))                    /* delay in use, and its needles are not on screen) */
+                pf_frame(j);
+            cca_frame();
+            if (*(const uint32_t *)(j + J3_PAGE2))
+                p2_frame(j);    /* after cca_frame: a needle goes with the knob a CC moves */
+            ccv_frame();
+            return;
+        }
     }
     cca_frame();        /* before ccv_frame: it reads what this has set (ccabs.h cca_gen) */
     ccv_frame();
@@ -156,7 +178,7 @@ void file_cmd_b2(void *mgr)
     }
     if (!j || !wt_fileop(j + J3_WT, (uint8_t *)mgr))
         if (!sl_cmd((uint8_t *)mgr))   /* ours (SL_CMD), else stock's */
-            fw_file_step(mgr);
+            bp_step((uint8_t *)mgr, j); /* bigproj.c: stock's step, and what a project that could not be read leaves */
 }
 
 /* the pad editing view's draw: stock's (its children), then the header's wave (wtshape.c) */
@@ -164,5 +186,6 @@ void padview_draw_b2(uint8_t *view, const uint8_t *dc)
 {
     fw_draw_kids(view, dc);
     wts_header_draw(view, dc);
+    p2_draw(view, dc);             /* page2.c: the words under Main+'s knobs */
     lrui_padview_draw(view, dc);   /* liverec_ui.c: an LREC knob's label state */
 }

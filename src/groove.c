@@ -34,8 +34,9 @@
  * its arguments: a conversion is reused only when everything it reads is unchanged, exactly as 2.4 would recompute it.
  */
 #include <stdint.h>
+#include "eqx.h"      /* its DTCM block, whose last 48 bytes MEMO has */
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef int64_t *(*s2t_fn)(int64_t *out, uint8_t *clock, uint32_t lo, int32_t hi);
 typedef int64_t *(*t2s_fn)(int64_t *out, uint8_t *clock, const int64_t *ticks);
@@ -58,18 +59,21 @@ typedef int (*setting_fn)(const void *store, int param);
 #define BLK      (*(volatile uint8_t *)(0x2405ff70u + 13))   /* duck.c duck_state.blk: bits 0-1 this block's Groove, */
 #define BLK_MEMO 4u                                           /* MEMO holds this block's last conversion, */
 #define BLK_NEW  0x80u                                        /* nothing read yet (duck_block, every block) */
-struct memo {
-    const uint8_t *clock;
-    uint32_t lo;
-    int32_t hi;
-    uint32_t swing;                  /* the clock words the conversion read: + 0x148 (Swing) */
-    uint32_t ck[6];                  /* + 8 .. + 0x1b (5 words: tempo base), 1 pad */
+#define KEYS 9                       /* the time (2 words), the clock object, and the clock words the conversion read: */
+struct memo {                        /* + 0x148 (Swing), + 8 .. + 0x1b (the tempo base, 5 words) */
     int64_t out;
+    uint32_t pad;
+    uint32_t key[KEYS];
 };
-#define MEMO ((volatile struct memo *)0x38800818u)  /* backup SRAM, after seqfix.c's clock slots (seqfix.c checks it) */
-_Static_assert(sizeof(struct memo) == 48, "MEMO is 0x38800818 .. 0x38800847");
-_Static_assert(0x38800818u + sizeof(struct memo) <= 0x38800908u, "MEMO runs into usbdev.c's MIDI queue");
-void bkp_enable(void);
+/* 2.10: the last 48 bytes of what was stock's DTCM pool, after eqx.h's struct (was backup SRAM: a slow read a word). Only
+   the CPU's own accesses, only from the audio task. What a power-on or a reset left here is never taken for an answer:
+   duck_block takes BLK_MEMO away before a block's first conversion, and only a conversion of the same block, which has
+   just written every word, sets it. The main stack starts above (0x2001f800, the reserve stock's own pool limit left
+   it); were it ever deeper than that, it would reach the key first, the answer last: the time would be converted again. */
+#define MEMO_AT 0x2001F7D0u
+#define MEMO ((struct memo *)MEMO_AT)
+_Static_assert(sizeof(struct memo) == 48 && MEMO_AT + sizeof(struct memo) == EQX_BASE + EQX_BYTES, "MEMO ends eqx.h's 8 KB");
+_Static_assert(EQX_BASE + sizeof(struct eqx) <= MEMO_AT, "struct eqx (eqx.h) runs into MEMO");
 #define PARAM_GROOVE 0x145   /* not 0x1bb: that is the insert's Manual (P_INS_RATE + 2) */
 #define CLOCK_SWING  0x148                                         /* clock: float swing = value / 100 */
 
@@ -166,16 +170,19 @@ static int fits(int64_t v)
 /* Replaces FUN_08069c94 at the player's calls and seqfix.c's: a sample time -> the straight tick. */
 int64_t *groove_s2t(int64_t *out, uint8_t *clock, uint32_t lo, int32_t hi)
 {
+    struct memo *m = MEMO;
+    __asm__("" : "+r"(m));                             /* one literal for all its words (code size only) */
+    const uint32_t *c = (const uint32_t *)(clock + 8);
+    const uint32_t key[KEYS] = {lo, (uint32_t)hi, (uint32_t)clock, *(const uint32_t *)(clock + CLOCK_SWING),
+                                c[0], c[1], c[2], c[3], c[4]};
+    int i = KEYS - 1;
+    if (BLK & BLK_MEMO)
+        while (m->key[i] == key[i])
+            if (--i < 0) {
+                *out = m->out;                         /* this block's last conversion: same arguments, same clock */
+                return out;
+            }
     const struct grid *g = active();
-    volatile struct memo *m = MEMO;
-    bkp_enable();
-    const volatile uint32_t *c = (const volatile uint32_t *)(clock + 8);
-    uint32_t sw = *(const volatile uint32_t *)(clock + CLOCK_SWING);
-    if ((BLK & BLK_MEMO) && m->clock == clock && m->lo == lo && m->hi == hi && m->swing == sw && m->ck[0] == c[0]
-        && m->ck[1] == c[1] && m->ck[2] == c[2] && m->ck[3] == c[3] && m->ck[4] == c[4]) {
-        *out = m->out;                                 /* this block's last conversion: same arguments, same clock */
-        return out;
-    }
     int64_t raw;
     if (g)
         fw_s2raw(&raw, clock + 8, lo, hi);
@@ -183,12 +190,8 @@ int64_t *groove_s2t(int64_t *out, uint8_t *clock, uint32_t lo, int32_t hi)
         fw_stock_s2t(out, clock, lo, hi);
     else
         *out = unwarp((int32_t)raw, g->window, landing(g, clock));
-    m->clock = clock;
-    m->lo = lo;
-    m->hi = hi;
-    m->swing = sw;
-    for (int i = 0; i < 5; i++)
-        m->ck[i] = c[i];
+    for (i = KEYS - 1; i >= 0; i--)
+        m->key[i] = key[i];
     m->out = *out;
     BLK |= BLK_MEMO;
     return out;

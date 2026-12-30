@@ -92,9 +92,11 @@ typedef int (*set_param_fn)(uint8_t *app, const void *ref, int id, int value, in
 #define DISK_DATA  0x2bc                                 /* the project (the loader's and the writer's data block) */
 #define ST_ENTRIES 0x04                                  /* a store: its entries (8 bytes: u16 id, i32 value at + 4) */
 #define ST_COUNT   0x0a
+#define ST_SLOTS  0x14                                    /* ... and of its MOD slots */
 #define ST_CAP     0x0c
 #define GUI_PTR    (*(uint8_t *volatile *)0x24002e6cu)
 #define GUI_VIEW   0x2b4
+#define GUI_TOUCHES 0x214                                /* the fingers on the screen (s16; FUN_0808b050) */
 #define SCR_GRID   0x30
 #define SCR_XY     0x37
 #define SCR_EQ     0x36
@@ -111,6 +113,9 @@ typedef int (*set_param_fn)(uint8_t *app, const void *ref, int id, int value, in
 #define B_ID       0x38
 #define G_BAR1     0x2254u                               /* the two send bars */
 #define G_BAR2     0x2300u
+#define BAR_H      0x10u                                 /* ... its height, and its fill's (FUN_080c2040) */
+#define BAR_FILL   0x50u
+#define BAR_TOUCH  0x3cu                                 /* ... a finger is on it (set after its first value, FUN_080c1f18) */
 #define G_PICK     0x28d4u                               /* the picked pad (u16 row << 4 | col) */
 #define G_SEL      0x28dcu                               /* the selected cell's id (message 0x117) */
 #define G_PICKED   0x28e0u                               /* a pad is picked */
@@ -236,6 +241,7 @@ void fx34_type_b2(uint8_t *cell, const uint8_t *type)
     if (c == app || c == disk) {
         defaults(cell, 0);
         *(volatile uint16_t *)(cell + REC_BYTES + ST_COUNT) = 0;
+        *(volatile uint16_t *)(cell + REC_BYTES + ST_SLOTS) = 0;
         defaults(cell + REC_BYTES, 1);
     } else if (c == app + REC_BYTES || c == disk + REC_BYTES)
         defaults(cell, 1);
@@ -257,7 +263,9 @@ struct fx34 {
     int32_t n[2];                                        /* the frames in each effect's bus this block */
     uint8_t has[2];                                      /* a pad has sent to it this block */
     uint8_t run[2], tail[2];                             /* the effect is running; blocks of tail left to run */
-    uint8_t page2, page_shown;                           /* GUI: the grid shows FX 3 / FX 4; as it was last set up */
+    uint8_t page2, shown;                                /* GUI: the grid shows FX 3 / FX 4; bit 0: as it was last set up,
+                                                            bits 1..7: the frames of the grid since (bars_again), 0: done.
+                                                            Read as one: both 0, nothing to do in a frame */
     uint32_t open12;                                     /* 2.7 (the two spare bytes and the padding after them): bit
                                                             pad x 2 + send: an FX 1 / FX 2 send its LFO / SEQ slots (or
                                                             its LIVE REC take) can open at fader 0 (fxsend.c
@@ -273,6 +281,8 @@ struct fx34 {
     struct crush_state cs;
     struct flange_state fs;
     uint8_t at[2][7];                                    /* 2.5: where each knob read by effect() sits in its store */
+    uint8_t held;                                        /* 2.10 (padding before): GUI: bit send: a finger was on its bar
+                                                            as the page changed */
     uint32_t open34;                                     /* 2.7: the same for FX 3 / FX 4 (bit pad x 2 + send); its mask
                                                             bit too. GUI writes */
 };                                                       /* (the rest of J3_FX34_BYTES: 4 KB spare since the buses left) */
@@ -846,26 +856,33 @@ static void page_setup(struct fx34 *f, uint8_t *v)
     unsigned sel = *(uint16_t *)(v + G_SEL);
     fw_highlight(v + G_FXBTN1, sel == (p ? 0x330u : 0x300u));
     fw_highlight(v + G_FXBTN2, sel == (p ? 0x340u : 0x310u));
-    f->page_shown = (uint8_t)p;
+    f->shown = (uint8_t)(p | 1u << 1);
+    f->held = *(const int16_t *)(v - GRID + GUI_TOUCHES) ? (uint8_t)(v[G_BAR1 + BAR_TOUCH] | v[G_BAR2 + BAR_TOUCH] << 1) : 0;
     refresh(v, p);
 }
 
 /* the grid's notify slot: a knob's new value (0x3c / 0x3d, from the knob objects: the send's id at + 0x10, its value
-   at + 0xc) goes to FX 3 / FX 4 on page 2; a pad picked shows its FX 3 / FX 4 sends */
+   at + 0xc), and a finger's on a send bar (the bar's own 0x6e for the app, FUN_080c20e4: the id at + 0xc, the value at
+   + 0x10), go to FX 3 / FX 4 on page 2; a pad picked shows its FX 3 / FX 4 sends. A finger still on a bar from page 1
+   (f->held) moves nothing there before it is lifted: the send it was put on is no longer shown */
 static int grid_notify(uint8_t *v, const uint16_t *m)
 {
     struct fx34 *f = state();
     if (!f || !f->next[0])
         return 0;
-    if (f->page2 && (m[0] == 0x3c || m[0] == 0x3d)) {
+    unsigned bar = m[0] == 0x6e && *(const uint32_t *)(m + 6) - P_FX1 < 2u;
+    if (f->page2 && (m[0] == 0x3c || m[0] == 0x3d || bar)) {
         if (!v[G_PICKED])
             return 0;
         unsigned ref = *(const uint16_t *)(v + G_PICK), row = (ref >> 4) & 0xfu, col = ref & 0xfu;
-        int id = *(const int32_t *)(m + 8), val = *(const int32_t *)(m + 6);
+        int id = *(const int32_t *)(m + (bar ? 6 : 8)), val = *(const int32_t *)(m + (bar ? 8 : 6));
         if (row > 3 || col > 3 || (id != P_FX1 && id != P_FX2))
             return 0;
         val = val < 0 ? 0 : val > 1000 ? 1000 : val;
-        put(id != P_FX1, send_id[row * 4 + col], val);
+        if (bar && !v[(id == P_FX1 ? G_BAR1 : G_BAR2) + BAR_TOUCH])
+            f->held &= (uint8_t)~(id - P_FX1 + 1);       /* a finger put down now */
+        if (!bar || !(f->held & (id - P_FX1 + 1)))
+            put(id != P_FX1, send_id[row * 4 + col], val);
         cell_show(v, ref);
         return 0;
     }
@@ -935,7 +952,7 @@ int fx34_next(int now)
         f->page2 = 0;
         next = now == SCR_GRID ? SCR_XY : now == SCR_XY ? SCR_EQ : SCR_GRID;
     }
-    if (f->page2 != f->page_shown)
+    if (f->page2 != (f->shown & 1u))
         page_setup(f, v);
     return next;
 }
@@ -970,6 +987,43 @@ static void knob_header(uint8_t *view)
         fw_label(view + KNOBS_HEAD, want);
 }
 
+/* 2.10, a net under the picked pad's two bars: a unit showed FX 2's 80 % on FX 4's bar after the FX button, FX 4 at 0 and silent;
+   the emulator never did, and what caused it is not known. So 4, 16 and 48 frames after a page change they are put and drawn
+   again, and on page 2 a bar found off its send, looked at every 8 frames, is put back (nothing drawn otherwise). Page 1 is
+   left alone after that: it costs nothing there, nor on the other screens */
+static int bar_off(const uint8_t *b, int x)
+{
+    return *(const int32_t *)(b + BAR_FILL) != (int)((float)x / 1000.0f * (float)*(const int32_t *)(b + BAR_H));
+}
+
+static void bars_again(struct fx34 *f, uint8_t *v)
+{
+    uint32_t ref[2] = {REF_TAG, *(const uint16_t *)(v + G_PICK)};
+    unsigned n = f->shown >> 1, q = (ref[1] >> 4 & 3u) * 4u + (ref[1] & 3u);
+    if (APP[APP_SCREEN] != SCR_GRID || !v[G_PICKED])
+        return;
+    f->shown = (uint8_t)(!f->page2 && n == 48u ? 0u : f->page2 | (n < 63u ? n + 1u : 56u) << 1);
+    if (n == 4u || n == 16u || n == 48u) {
+        fw_cell_refresh(v, ref);
+        if (f->page2)
+            cell_show(v, ref[1]);
+    } else if (f->page2 && !(n & 7u) && (bar_off(v + G_BAR1, get((const uint8_t *)APP_FX3, send_id[q], 0)) ||
+                                         bar_off(v + G_BAR2, get((const uint8_t *)APP_FX4, send_id[q], 0))))
+        cell_show(v, ref[1]);
+}
+
+/* the grid's second page, on or just left */
+static __attribute__((noinline)) void page_frame(struct fx34 *f, uint8_t *v)
+{
+    unsigned scr = APP[APP_SCREEN];
+    if (f->page2 && scr != SCR_GRID && scr != 0x23 && scr != 0x13 && scr != 8 && scr != 0x10)
+        f->page2 = 0;                                    /* left for another screen (not the FX 3 / FX 4 knobs, MOD, or its
+                                                            files' browser and keyboard) */
+    if (f->page2 != (f->shown & 1u))
+        page_setup(f, v);
+    bars_again(f, v);
+}
+
 /* once a GUI frame (wavetable_b2.c wt_poll_b2) */
 __attribute__((optimize("O2"))) void fx34_frame(void)
 {
@@ -993,13 +1047,13 @@ __attribute__((optimize("O2"))) void fx34_frame(void)
     if (*(volatile uint16_t *)(r3 + ST_COUNT) == 0) {
         defaults(r3, 0);
         *(volatile uint16_t *)(r4 + ST_COUNT) = 0;
+        *(volatile uint16_t *)(r4 + ST_SLOTS) = 0;
     }
     if (*(volatile uint16_t *)(r4 + ST_COUNT) == 0)
         defaults(r4, 1);
     sends(f);
     knob_header(gui_view());
-    if (f->page2 && APP[APP_SCREEN] != SCR_GRID && APP[APP_SCREEN] != 0x23 && APP[APP_SCREEN] != 0x13)
-        f->page2 = 0;                                    /* left for another screen (not the FX 3 / FX 4 knobs or MOD) */
-    if (f->page2 != f->page_shown)
-        page_setup(f, v);
+    typedef uint16_t __attribute__((may_alias)) both;
+    if (*(const both *)&f->page2)                        /* (page2, shown) */
+        page_frame(f, v);
 }

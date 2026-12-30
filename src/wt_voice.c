@@ -242,7 +242,7 @@ struct wt_live
     uint8_t mw;      /* ... the audio block count's low byte then */
     uint8_t drew;    /* a GUI step drew a part of a table since a copy was last looked for */
 };
-_Static_assert(sizeof(struct wt_live) <= J3_WTLIVE_BYTES, "j3.h gives the live rows J3_WTLIVE_BYTES");
+_Static_assert(sizeof(struct wt_live) <= J3_BIGP - J3_WTLIVE, "j3.h gives the live rows J3_WTLIVE_BYTES, its last word to bigproj.c");
 #define LIVE(area) ((struct wt_live *)((area) - J3_WT + J3_WTLIVE))
 /* a Wavetable note's latch (struct wt_voice lv[]): Position (10 bits) and Unison (2: 0 = 3, 1 = 5, 2 = 7) as it last
    took them, its Root Note (7), the rows' gen it read (4) and a Wave waiting to be drawn (1).
@@ -422,15 +422,24 @@ static const uint8_t *pad_store(uint32_t id)
     return row < 4u && col < 4u ? (const uint8_t *)(APP_PADS + row * 0xf0u + col * 0x30u) : 0;
 }
 
-/* FUN_08093e9c's search, here: {u16 id, u16, s32 value} x count at *(store + 4); 0 when absent */
+/* FUN_08093e9c's search, here: {u16 id, u16, s32 value} x count at *(store + 4); 0 when absent. Five instructions an entry:
+   a note's reads go past the settings a pad holds and does not use (padfx.c) for less than they cost before those came */
 static int get(const uint8_t *store, unsigned id)
 {
     const uint8_t *e = *(const uint8_t *const *)(store + 4);
-    unsigned n = *(const uint16_t *)(store + 0xa);
-    for (unsigned i = 0; e && i < n; i++, e += 8)
-        if (*(const uint16_t *)e == id)
-            return *(const int32_t *)(e + 4);
-    return 0;
+    unsigned n = *(const uint16_t *)(store + 0xa), at;
+    if (!e || !n)
+        return 0;
+    __asm__("1: ldrh  %0, [%1], #8\n\t"
+            "cmp   %0, %3\n\t"
+            "beq   2f\n\t"
+            "subs  %2, %2, #1\n\t"
+            "bne   1b\n"
+            "2:"
+            : "=&r"(at), "+r"(e), "+r"(n)
+            : "r"(id), "m"(*(const uint32_t (*)[])e)
+            : "cc");
+    return n ? *(const int32_t *)(e - 4) : 0;
 }
 
 /* ids lo .. lo + k - 1 (k <= 8) in ONE walk of the store: each one's get (its first match, 0 when absent) */
@@ -456,15 +465,31 @@ static void get_run(const uint8_t *store, unsigned lo, unsigned k, int32_t *v)
 enum { N_DECAY, N_UNISON, N_DETUNE, N_POS, N_SWEEP, N_MODE, N_MULTI, N_ALL };
 _Static_assert(P_WT_UNISON == P_WT_DECAY + 1 && P_WT_DETUNE == P_WT_DECAY + 2 && P_WT_SWEEP == P_WT_POS + 1,
                "get_note reads Decay / Unison / Detune and Pos / Sweep as runs of ids");
+/* the seven as bits, by an id's low five: on to the next entry that may be one of them (five instructions for each other) */
+#define N_BIT(id) (1u << (((id) - 1u) & 31u))
+#define N_IDS (7u * N_BIT(P_WT_DECAY) | 3u * N_BIT(P_WT_POS) | N_BIT(P_MODE) | N_BIT(P_MULTISAM))
+_Static_assert((P_WT_DECAY & 31u) < 30u && (P_WT_DECAY & 31u) && (P_WT_POS & 31u) < 31u && (P_WT_POS & 31u), "the two runs do not wrap");
 static void get_note(const uint8_t *store, int32_t *v)
 {
     const uint8_t *e = *(const uint8_t *const *)(store + 4);
     unsigned n = e ? *(const uint16_t *)(store + 0xa) : 0u, want = (1u << N_ALL) - 1u;
+#pragma GCC unroll 7
     for (int j = 0; j < N_ALL; j++)
         v[j] = 0;
-    for (; n && want; n--, e += 8)
+    for (; n; n--)
     {
-        unsigned id = *(const uint16_t *)e, j;
+        unsigned id, t, j;
+        __asm__("1: ldrh  %0, [%1], #8\n\t"
+                "rors  %2, %4, %0\n\t"
+                "bmi   2f\n\t"
+                "subs  %3, %3, #1\n\t"
+                "bne   1b\n"
+                "2:"
+                : "=&r"(id), "+r"(e), "=&r"(t), "+r"(n)
+                : "r"(N_IDS), "m"(*(const uint32_t (*)[])e)
+                : "cc");
+        if (!n)
+            return;
         if (id - P_WT_DECAY < 3u)
             j = id - P_WT_DECAY;
         else if (id - P_WT_POS < 2u)
@@ -480,8 +505,9 @@ static void get_note(const uint8_t *store, int32_t *v)
             __asm__ volatile(""); /* a branch, not an IT block, around the load: Unicorn loses an IT block's state when
                                      a memory hook (the profilers' SDRAM counters) fires on a load inside it; the M7
                                      runs both alike */
-            v[j] = *(const int32_t *)(e + 4);
-            want &= ~(1u << j);
+            v[j] = *(const int32_t *)(e - 4);
+            if (!(want &= ~(1u << j)))
+                return;
         }
     }
 }
@@ -591,14 +617,18 @@ int wt_pad_table(const uint8_t *store)
 
 _Static_assert(WTA_IDX % 2u == 0u && J3_WT % 2u == 0u, "the kept places are read two at a time");
 /* pad_table(ix, store, -1) for the 16 pads a frame: osc_wt's look at the kept places here, no call, its Wave read first
-   (most pads: 0); a store whose places do not hold the two ids: pad_table (osc_wt's walk) */
-static inline __attribute__((always_inline)) int pad_table_ix(volatile uint8_t *ix, const uint8_t *store)
+   (most pads: 0); a store whose places do not hold the two ids: pad_table (osc_wt's walk). ids: IX_IDS, the two in one
+   word, from outside the caller's loop; the places' one read is written out (gcc widens a volatile one a second time) */
+#define IX_IDS (P_OSC | (uint32_t)P_WT << 16)
+static inline __attribute__((always_inline)) int pad_table_ix(volatile uint8_t *ix, const uint8_t *store, uint32_t ids)
 {
     const uint8_t *e = *(const uint8_t *const *)(store + 4);
     uint32_t k = *(const uint32_t *)(store + 8); /* its type, its count */
-    unsigned at = ((const volatile uint16_t *)(volatile void *)ix)[k & 1u]; /* the two places (WTA_IDX is even) */
+    uint32_t at;
+    __asm__ volatile("ldrh %0, %1" : "=r"(at) : "m"(((const volatile uint16_t *)(volatile void *)ix)[k & 1u])); /* the two places
+                                                                                                  (WTA_IDX is even) */
     unsigned n = e ? k >> 16 : 0u, a = at & 0xffu, b = at >> 8;
-    if (a >= n || b >= n || *(const uint16_t *)(e + 8u * a) != P_OSC || *(const uint16_t *)(e + 8u * b) != P_WT)
+    if (a >= n || b >= n || (*(const uint16_t *)(e + 8u * a) | (uint32_t)*(const uint16_t *)(e + 8u * b) << 16) != ids)
         return n ? pad_table(ix, store, -1) : -1; /* (no settings at all: no Wave) */
     unsigned t = *(const uint32_t *)(e + 8u * b + 4u) - 1u;
     return t >= WT_TABLES || *(const int32_t *)(e + 8u * a + 4u) || !plain_at(store, e, n) ? -1 : (int)t;
@@ -1241,12 +1271,14 @@ void wt_gui_step(uint8_t *area)
         struct wt_live *L = LIVE(area);
         uint32_t want = L->keep; /* the tables pads keep for their notes (live_scan) */
         const uint8_t *st = (const uint8_t *)APP_PADS;
+        uint32_t ids = IX_IDS;
+        __asm__("" : "+r"(ids)); /* (in a register for the whole loop) */
         do
         { /* the 16 pads' stores, row by row (pad_store's) */
             const uint8_t *end = st + 4u * 0x30u;
             do
             {
-                int t = pad_table_ix(area + WTA_IDX, st);
+                int t = pad_table_ix(area + WTA_IDX, st, ids);
                 if (t >= 0)
                     want |= 1u << t;
                 st += 0x30u;
@@ -1393,6 +1425,19 @@ void wt_fileop_idle(uint8_t *area)
     h->busy = 0;
     if (!h->giving)
         h->hold = 0;
+}
+
+/* The heap for the disk task between two commands (clipgrp.c), as wt_fileop gives it to one: 0 = the GUI is in it, the next
+   pass. wt_fileop_idle gives it back */
+int wt_heap_in(uint8_t *area)
+{
+    struct wt_heap *h = (struct wt_heap *)(area + WTA_HEAP);
+    h->hold = 1;
+    DMB();
+    if (h->gui_in)
+        return 0; /* (hold goes in this pass's wt_fileop) */
+    heap_cmd(h);
+    return 1;
 }
 
 /* Stock's file commands that use the SDRAM heap (research 12-20: only these reach tinyxml): settings load 0x04, project

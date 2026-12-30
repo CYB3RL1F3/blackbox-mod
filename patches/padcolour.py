@@ -32,9 +32,9 @@ PATCHES = [
     # a sequence's defaults (cell type 0x47), last add "0x7a = 0": Color and the name follow it
     hook(0x08094426, 0x08093EF6, "seq_defaults"),
     # "Color:" in the first free slot of each pad Conf page (page 4), both copies of the tables, every pad mode
-    # (filter.py fills the slots before these on Sample / Multisample / Clip / Slicer)
-    *[(at, b"\0\0", COLOR) for at in (0x080EFD50, 0x080EFBE6, 0x080EFA7E, 0x080EF916, 0x080EF640,       # copy 1
-                                      0x080EF4E0, 0x080EF376, 0x080EF20E, 0x080EF0A0)],                # copy 2
+    # (filter.py fills the slots before these)
+    *[(at, b"\0\0", COLOR) for at in (0x080EFD50, 0x080EFBE6, 0x080EFA7E, 0x080EF916, 0x080EF644,       # copy 1
+                                      0x080EF4E0, 0x080EF376, 0x080EF20E, 0x080EF0A4)],                # copy 2
     # ... and on the Seq tab (layer 1, page 0) after Duty Cycle, Quant Size, Step Mode, MIDI Out: DispMode PADS / KEYS,
     # then MIDI (FUN_080996b0 copies a page's ids into a struct with room for 9: 5 is safe)
     (0x080EEF30, b"\0\0", COLOR),

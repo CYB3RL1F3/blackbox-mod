@@ -356,7 +356,7 @@ for fn, stock_sites, name in ((0x0806002C, (0x0804CF62, 0x0804CF7C), "usbaud_tap
     sites += [(fn, STOCK, a + 4, clob) for a in stock_sites]
     a0 = sym[name] & ~1
     for i in md.disasm(code(NEW, a0, 0x80), a0):
-        if i.mnemonic == "blx":
+        if i.mnemonic == "blx" or (i.mnemonic == "bl" and int(i.op_str[1:], 16) == fn):      # (through a register, or straight to it)
             sites.append((fn, NEW, i.address + i.size, clob))
             break
 hit = [(hex(fn), hex(at), reads_after(img, at, clob)) for fn, img, at, clob in sites if reads_after(img, at, clob)]

@@ -10,10 +10,15 @@
  * THIS. A CC slot on one of the knobs below MOVES THE KNOB over its whole range, through stock's set path (FUN_0809fa50,
  * app message 0x6e, as a knob turn and the FX sends' CC do): CC 0 = the bottom, 64 = the centre (0 on a range across
  * 0, 0 dB on Level and Gain, the middle elsewhere), 127 = the top; a negative Amount reverses (CC 0 = the top, 63 = the
- * centre); its size is not used. The engine plays the knob: the slot's engine entry reads a constant 0. The needle,
- * the screens, LIVE REC and the save follow the setting as they follow a turn. MIDI Vol and MIDI Pan slots do the same
- * from CC 7 / CC 10 on the pad's MIDI In channel. FX 1-4 sends are not touched (fxsend.c moves them, as before); Mod
+ * centre); its size is not used (but on one knob, Main+'s Filter: below). The engine plays the knob: the slot's engine
+ * entry reads a constant 0. The needle, the screens, LIVE REC and the save follow the setting as they follow a turn. MIDI
+ * Vol and MIDI Pan slots do the same from CC 7 / CC 10 on the pad's MIDI In channel. FX 1-4 sends are not touched (fxsend.c moves them, as before); Mod
  * Wheel and pitch bend stay modulations.
+ *   2.9, Main+'s (padfx.h: the pad's second filter and its delay), on every pad kind. Cutoff, Res, Feedback, Send: as Res.
+ *   Time (2.10): so too, over its list: 5 ms, 64 its middle (660 ms), 4 s. The lists: their names on even stretches of the
+ *   0..127 (the two Modes' four from 0, 32, 64, 96; Sync's seventeen 7 or 8 apart); Filter 0 = Off, 1 and up = On, Filter
+ *   Delay once CC x Amount is half way up: a fader reaches the three, a button (0 / 127) is Off / Filter Delay at Amount
+ *   100 % and Off / On at 50 % or less. A negative Amount turns the CC round first (0 = 127).
  *   Knobs: a pad's Level, Filter, Pitch (whole semitones), Res, Pan, Attack, Decay, Release, LFO Rate (free and
  *   synced), LFO Depth, Grain Speed, and the Wavetable / Oscillator knobs Position, Sweep, Detune, Width, Sub, FM
  *   (Sample, Multi, Clip, Slicer, Granular, Wavetable and Oscillator pads alike: the same settings); Start, Length, Loop
@@ -83,6 +88,7 @@
  * Without bank 2 none of this runs: the MIDI object keeps stock's vtable, the CC adds as in 2.6.
  */
 #include <stdint.h>
+#include "padfx.h"
 #include "ccabs.h"
 #include "wt.h"
 
@@ -152,13 +158,15 @@ typedef int (*setting_fn)(const void *store, int param);
 #define P_LOOPEND    0x92
 #define PCH_POS      0x100         /* pad_ch: a Sample or Granular pad with its sample (Start / Length / Loop: pos_ok) */
 #define PCH_SLICER   0x200         /* ... a Slicer (Slice / Slice Seq keys) */
-#define PCH_HAS      0x40u         /* pch[]: | the pad has a slot on one of the six, ... */
+#define PCH_REV      0x2000        /* ... one of the first, or a Clip (Reverse) */
+#define PCH_HAS      0x40u         /* pch[]: | the pad has a slot on one of the seven, ... */
 #define PCH_WAS      0x80u         /* ... | it was such a pad with its sample when last read */
 #define P_SLICE      0x4e          /* a Slicer pad's Slice, 1 .. its slices */
 #define P_SLICESEQ   0xa2          /* ... and Slice Seq (its list) */
+#define MODE_CLIP    1
 #define MODE_SLICER  2             /* (ChopShop's too: chopmode.c) */
 #define MODE_GRAN    3             /* (a Sample pad's is 0) */
-#define SIG_NSH      8u            /* a pad's sig: its slices' count in it, if it has a slot on one of the six */
+#define SIG_NSH      8u            /* a pad's sig: its slices' count in it, if it has a slot on one of the seven */
 #define SIG_N        (0x3ffu << SIG_NSH)
 #define SIG_LY       (3u << SIG_NSH)   /* a sequence's sig: the layer it was read from */
 #define L_PICK       0x7fu         /* last[]: a key made by a layer picked: its bind sets nothing (no CC value is this) */
@@ -223,6 +231,11 @@ _Static_assert(CCA_BASE >= 0x30027c00u + 4u * 0x8000u, "above fx2_room.c's plate
 #define R_SLICER 4u                /* a Slicer pad's: its list, ... */
 #define R_SLICE  (4u | 8u)         /* ... its slices */
 #define R_STEPS  8u                /* a sequence's Step Count: 64 at most while it is EUCLID */
+#define R_LIST   16u               /* a list, its names on even stretches of the 0..127, ... */
+#define R_ONOFF  32u               /* ... or 0 = its first name, 1 and up = the second, the third (if any) from half way up of
+                                      CC x Amount (Main+'s Filter). With R_LIST: 0 = its first name, the others on even
+                                      stretches of the 0..127 */
+#define R_REV    64u               /* Reverse: a Sample or Granular pad with its sample, or a Clip (its own setting: moved_own) */
 #define R_TOP    (2u | 8u)         /* the pad (the sequence) gives the range's top */
 #define EU_TOP   64                /* euclid.c's EU_STEPS */
 #define P_SEQMODE 0xb7             /* a sequence's Mode (0 PADS), its EUCLID flag (bits 0..7): layer 0's settings */
@@ -273,13 +286,22 @@ static const struct tgt cca_tgts[] = {
     {0x085, K_SEQ, 0, 0, 14},           /* Step Len (its list) */
     {0x086, K_SEQ, R_STEPS, 1, 256},    /* Step Count (Transpose, 0x87, has no setting: the set path drops it, so it
                                            stays a modulation) */
-};
+    {0x0ed, K_PAD, R_LIST, 0, 3},       /* Main+ (padfx.h): Mode */
+    {0x182, K_PAD, R_LIST, 0, 16},      /* Sync */
+    {0x0ee, K_PAD, R_ONOFF, 0, 2},      /* Filter: Off, On, Delay */
+    {0x17d, K_PAD, R_LIST | R_ONOFF, 0, 4},   /* the delay's Mode: Off, then the four */
+    {0x06c, K_PAD, R_REV | R_ONOFF, 0, 1},    /* Reverse (revmod.c): 0 Off, 1 and up On. Where Start's CC moves Start, and on a Clip; on a
+                                                 Slicer pad the slot is Direction's: a source (revmod.c) */
+};                                      /* (Cutoff, Res, Feedback, Send, Time: Res's row, tgt_of) */
 #define NT (sizeof cca_tgts / sizeof cca_tgts[0])
 _Static_assert(NT <= 256u >> I_TGT, "a row fits in info");
-_Static_assert(R_POS << 7 == PCH_POS && R_SLICER << 7 == PCH_SLICER, "needs()");
+_Static_assert(R_POS << 7 == PCH_POS && R_SLICER << 7 == PCH_SLICER && R_REV << 7 == PCH_REV, "needs()");
 
 static const struct tgt *tgt_of(unsigned id, unsigned kind)
 {
+    int f = pf_index(id);                                  /* Main+'s Cutoff, Res, Feedback, Send: Res's range; Time: moved_own */
+    if (f >= 0 && !(PF_LISTS >> f & 1u))
+        id = 0x011u;
     for (unsigned i = 0; i < NT; i++)
         if (cca_tgts[i].id == id && (cca_tgts[i].kind & kind))
             return &cca_tgts[i];
@@ -297,11 +319,11 @@ static unsigned kind_of(unsigned s)
 static int32_t map(const struct tgt *t, unsigned cc, unsigned neg, int32_t top)
 {
     int32_t lo = t->lo, hi = t->hi, c, v;
+    if (neg)
+        cc = 127u - cc;
     if (t->semis & R_TOP)
         hi = top;
     c = lo < 0 && hi > 0 ? 0 : (int32_t)(((uint32_t)lo + (uint32_t)hi) >> 1);
-    if (neg)
-        cc = 127u - cc;
     if (cc >= 64u) {                                       /* (hi - c) = 63 q + r: no 64-bit divide (bank 2) */
         uint32_t d = (uint32_t)(hi - c), m = cc - 64u;
         v = c + (int32_t)(d / 63u * m + (d % 63u * m + 31u) / 63u);
@@ -431,7 +453,7 @@ static int pos_ok(const uint8_t *st)
 /* what a knob needs of its pad (pad_ch's flag; 0: nothing) */
 static inline __attribute__((always_inline)) int needs(const struct tgt *t)
 {
-    return (int)((t->semis & (R_POS | R_SLICER)) << 7);
+    return (int)((t->semis & (R_POS | R_SLICER | R_REV)) << 7);
 }
 
 /* slot e's key if this moves its knob, else 0 (pch: the pad's MIDI In, 0 None: MIDI Vol / Pan slots; s a pad) */
@@ -458,13 +480,13 @@ static unsigned src_of(uint32_t k)
 }
 
 /* store s's MIDI In and Pad Mode (a pad's; 0 elsewhere): pch, and the store's signature part. pos: it has a slot on
-   Start / Length / Loop / Slice / Slice Seq (asked only then: pos_ok, or a Slicer) */
+   Start / Length / Loop / Reverse / Slice / Slice Seq (asked only then: pos_ok, or a Slicer) */
 static int pad_ch(const uint8_t *st, unsigned s, unsigned pos, uint32_t *sig)
 {
     if (s >= S_FX || !st)
         return 0;
     int ch = set_at(st, P_MIDICH, AT_MIDICH), mode = set_at(st, P_MODE, AT_MODE);
-    unsigned p = !pos ? 0u : mode == MODE_SLICER ? PCH_SLICER : pos_ok(st) ? PCH_POS : 0u;
+    unsigned p = !pos ? 0u : mode == MODE_SLICER ? PCH_SLICER : mode == MODE_CLIP ? PCH_REV : pos_ok(st) ? PCH_POS | PCH_REV : 0u;
     *sig ^= (uint32_t)ch << 24 ^ (uint32_t)mode << 28 ^ (p & PCH_POS) << 15;   /* (PCH_SLICER: the mode says it) */
     return ch | (int)p;
 }
@@ -565,7 +587,7 @@ static void read_store(struct cca *c, unsigned s)
     unsigned pos = 0;
     for (unsigned i = 0; i < n; i++) {
         sig = (sig ^ (uint32_t)e[i].amount ^ ((uint32_t)e[i].src << 16 | e[i].dest) ^ (uint32_t)e[i].slot << 8) * 0x01000193u;
-        pos |= e[i].dest - 0x8fu < 4u || e[i].dest == P_SLICE || e[i].dest == P_SLICESEQ;
+        pos |= e[i].dest - 0x8fu < 4u || e[i].dest == P_SLICE || e[i].dest == P_SLICESEQ || e[i].dest == P_REVERSE;
     }
     int pch = pad_ch(st, s, pos, &sig);
     if (s >= S_SEQ)
@@ -837,6 +859,24 @@ static void set_knob(struct cca *c, unsigned s, unsigned dest, int32_t v)
         hush(c, s, r.id, dest, v, w0);
 }
 
+/* Main+'s and Reverse: knob dest of pad s by CC u, its slot's Amount amt (1000 = 100 %). Its row t: a list's own, or Res's */
+static __attribute__((noinline)) void moved_own(struct cca *c, unsigned s, unsigned dest, const struct tgt *t, unsigned u, int32_t amt)
+{
+    static const struct tgt time = {0x184, K_PAD, 0, 0, TIME_TOP};      /* (none in cca_tgts: no other knob's search is longer) */
+    unsigned neg = amt < 0, cc = neg ? 127u - u : u, size = neg ? 0u - (unsigned)amt : (unsigned)amt;
+    if (dest == time.id)
+        t = &time;
+    uint8_t *st = (uint8_t *)(APP + APP_PADS + (s >> 2) * 0xf0u + (s & 3u) * 0x30u);
+    if (dest == P_REVERSE && set_at(st, P_MODE, AT_MODE) == MODE_CLIP)
+        dest = P_CREV;
+    int32_t v = (t->semis & (R_LIST | R_ONOFF)) == (R_LIST | R_ONOFF) ? (!cc ? 0 : 1 + (int32_t)(cc * (uint32_t)t->hi >> 7))
+              : t->semis & R_LIST ? (int32_t)(cc * (uint32_t)(t->hi + 1) >> 7)
+              : t->semis & R_ONOFF ? (!cc ? 0 : t->hi > 1 && cc * size >= 64000u ? 2 : 1) : map(t, u, neg, 0);
+    pf_ensure(st, dest);
+    set_knob(c, s, dest, v);
+    pf_now(s);                                             /* the pad's settings to the audio side in this frame */
+}
+
 /* a word-aligned address in SDRAM or the AXI SRAM (where stock keeps the MIDI object and its CC tables) */
 static int in_ram(uint32_t a)
 {
@@ -851,7 +891,7 @@ static int store_of_ref(unsigned ref)
 
 /* key i (k) about to move its knob: its slot still says so (no frame looks at the stores while nothing is bound: a slot
    taken off outside the MOD page - a paste, a Clear - is found here, at its CC's next move), its direction as the slot
-   says now. Gone: the key goes (its slot, if any, bound again: stock's source back) */
+   says now, its Amount the answer. Gone, 0: the key goes (its slot, if any, bound again: stock's source back) */
 static inline __attribute__((always_inline)) int still(struct cca *c, unsigned i, uint32_t k, int need)
 {
     unsigned s = KEY_S(k);
@@ -862,14 +902,15 @@ static inline __attribute__((always_inline)) int still(struct cca *c, unsigned i
     int ok = 1;                                            /* key_of's answer is still k: a CC on a knob every pad has: dest
                                                               and source say it */
     if (need)
-        ok = need == PCH_POS ? pos_ok(st) : set_at(st, P_MODE, AT_MODE) == MODE_SLICER;
+        ok = need == PCH_SLICER ? set_at(st, P_MODE, AT_MODE) == MODE_SLICER
+                                : pos_ok(st) || (need == PCH_REV && set_at(st, P_MODE, AT_MODE) == MODE_CLIP);
     if (k & KEY_CTL)
         ok = ok && (unsigned)(set_at(st, P_MIDICH, AT_MIDICH) & 0xff) - 1u == KEY_CH(k);
     if (ok && n <= MAXSLOTS)
         for (const uint32_t *q = (const uint32_t *)(const void *)e, *z = q + 3u * n; q != z; q += 3)
             if (q[1] == want && q[0]) {
                 c->info[i] = (uint8_t)((c->info[i] & ~I_NEG) | ((int32_t)q[0] < 0 ? I_NEG : 0u));
-                return 1;
+                return (int32_t)q[0];
             }
     c->sig[s] &= ~1u;                                      /* (no signature is even; its slices' count kept) */
     c->unk = 1;                                            /* its store read again next frame (the key goes there) */
@@ -897,11 +938,15 @@ static __attribute__((noinline)) void moved(struct cca *c, const uint8_t *midi, 
             return;                                        /* (the controller never sent it, a layer picked: the knob stays) */
     }
     const struct tgt *t = &cca_tgts[c->info[i] >> I_TGT];
-    int need = needs(t);
-    if (!still(c, i, k, need))
+    int need = needs(t), amt = still(c, i, k, need);
+    if (!amt)
         return;                                            /* (its sample gone, another mode: the key goes, the slot is
                                                               bound again: it adds as before) */
     unsigned s = KEY_S(k);
+    if (KEY_D(k) != t->id || t->semis & (R_LIST | R_ONOFF)) {   /* (under Res's row: tgt_of) */
+        moved_own(c, s, KEY_D(k), t, u, amt);
+        return;
+    }
     int32_t v = map(t, u, c->info[i] & I_NEG, t->semis & R_TOP ? top_of(s, t) : 0);
     unsigned d2 = t->id == P_LOOPSTART ? P_LOOPEND : t->id == P_LOOPEND ? P_LOOPSTART : 0u;
     if (d2) {                                              /* the loop's two points never cross: one stops at the other,

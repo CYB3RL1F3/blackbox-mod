@@ -2,7 +2,7 @@
  * LFO 2 and LFO 3 for every pad. Original 1010music Blackbox, firmware 3.1.9.
  *
  * Stock gives a pad one LFO. These are two more, as modulation sources "LFO2" / "LFO3" (source codes 5 / 6, which the
- * preset format already calls lfo2 / lfo3), with four knobs each on a new "LFO+" tab of the pad parameter screen:
+ * preset format already calls lfo2 / lfo3), with four knobs each on the pad parameter screen's LFO+ page:
  *   Wave    Saw, RevSaw, Tri, Tri+, Sine, Sine+, Square, Sqr+, Random (stock's nine), ExpDn, ExpUp, Drift
  *           (+ = 0..1 instead of -1..1; ExpDn / ExpUp are front-loaded ramps, 0..1; Drift is a smooth random)
  *   Rate    always tempo-synced: 32 bars .. 1/32
@@ -11,20 +11,23 @@
  *
  * One LFO per pad, not per note (stock's is per note). Values are worked out once per engine block (5.33 ms) in
  * duck_block's tick, for the pads that have one of them routed; routing is the ENV mechanism (envmod.c).
- * Sample, Multisample, Clip and Slicer pads (3.1.D added the last two: envmod.c's class B path). Not Granular pads.
+ * Every pad kind: Sample, Multisample and Granular (one engine class: envmod.c), Clip and Slicer (3.1.D: envmod.c's class B
+ * path). Until 2.9 a Granular pad had no page to set them on; its slots could already be given both.
  *
  * Memory: 0x1000 bytes behind Prism's block (master.c takes both from the firmware's permanent allocator at boot).
- * UI: the pad parameter screen has three tab bars (FUN_080b8c0c builds them): 0 = Main Pos LFO Conf, 1 = the granular
- * one with a fourth tab "Gran" for page 3, 2 = Main LFO Conf for multisamples. Page 3 is empty for Sample, Multi, Clip
- * and Slicer pads, so its eight slots hold these knobs, and those pads are given bar 1 with the tab relabelled "LFO+".
- * (A multisample pad therefore also shows the Pos tab, whose page is empty for it.)
+ * UI: with bank 2 live, a second press on the LFO tab, on every pad kind (2.9, page2.c). Without it, as before 2.9, a
+ * tab of their own: the pad parameter screen has three tab bars (FUN_080b8c0c builds them): 0 = Main Pos LFO Conf, 1 =
+ * the granular one with a fourth tab "Gran" for page 3, 2 = Main LFO Conf for multisamples. Page 3 is empty for Sample,
+ * Multi, Clip and Slicer pads, so its eight slots hold these knobs, and those pads are given bar 1 with the tab
+ * relabelled "LFO+". (A multisample pad therefore also shows the Pos tab, whose page is empty for it.) With bank 2
+ * live too lfo_tabs puts that bar up; page2.c puts bar 0 in its place in the same frame, before anything is drawn.
  */
 #include <stdint.h>
 #include "lfo.h"
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*register_list_fn)(void *table, int param, const char *label, const char *const *names, int count,
                                  const char *xml);
 typedef void (*register_num_fn)(void *table, int param, int type, const char *label, int min, int max, const char *xml);

@@ -11,7 +11,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef int (*process_fn)(uint8_t *engine, void *a, void *b);
 #define fw_process ((process_fn)FN(0x08053164))
 

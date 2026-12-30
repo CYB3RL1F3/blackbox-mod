@@ -47,6 +47,9 @@ PATCHES += [
      bytes.fromhex("032828d020b9bdf8603023bb00bf00bf")),
 ]
 
+# A change of Step Mode (FUN_0809fa50, case 0x88) uses the grid's UNDO copy as its scratch: src/seqfile.c step_set_b2
+PATCHES += [(0x080A02AA, bl(0x080A02AA, 0x08098728), bl(0x080A02AA, sym["step_set"]))]
+
 # Ratchets (src/ratchet.h): the <seqevent> reader's note branch keeps the "value2" it already parsed ([sp,#0x14]) as the
 # note's +0x14 word (the hit count). Its two pre-zeroings of the lentks / lencount locals are dead (each is read only
 # after the QueryInt that writes it returned 0) and become `ldr r3,[sp,#0x14]; str r3,[sp,#0x3c]`. Bank 1, so the word

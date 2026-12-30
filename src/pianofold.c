@@ -27,7 +27,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 struct knob { int64_t acc; int32_t units, value, count; uint8_t wrap; };
 

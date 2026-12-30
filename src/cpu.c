@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include "b2.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef int (*receive_fn)(void *queue, void *item, uint32_t ticks, int peek);
 typedef void (*label_fn)(uint8_t *label, const char *s);

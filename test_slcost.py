@@ -1,9 +1,11 @@
 """CYBER2.8, what a .clip / .seq request costs and leaves (src/saveload.c, src/fragxml.c), on test_saveload.py's rig
 (slrig.py): the whole firmware, an exFAT card behind the firmware's own FatFs, stand-ins for the contents.
 
-  leak     100 saves and 100 loads: the heap, permanent memory and the card's clusters as before them
+  leak     100 saves and 100 loads: the heap, permanent memory and the card's clusters as before them; 2.11: UNDO's file one and
+           the same while nothing is begun, two in turn once loads are
   cost     each pass of the disk task (instructions, transfers, sectors; its stack) for 3 KB saved and loaded, beside a
-           project's save, its load and a sample's stream on the same card
+           project's save, its load and a sample's stream on the same card; 2.11: the pass that writes the old pad for UNDO keeps
+           to the same limits; a page's, 16 pads, to a project's save
   writer   a pad and a sequence written by fragxml.c = the project's own text, and the settings a project leaves out
            because they are at their default
   take     a LIVE REC take too long for the encode buffer, in a .clip and in a project: whole, every transfer aligned
@@ -79,19 +81,38 @@ if want("leak"):
         assert load(path=f"\\Clips\\{name}.clip") == WAIT
         disk()
         gui("sl_frame", state())
+        assert result() is None and getc("begins", 0) == i
+        disk()                                        # UNDO's file
+        gui("sl_frame", state())
         ends.add(result()["status"])
         if i == 15:                                   # (the queue's 16 slots have their strings, permanent, from then on)
             was, free = heap(), card.img.free()
     tree = card.tree()
+    old = undo_files()
     check("100 saves and 100 loads: the heap and permanent memory as after the 16th", ends == {OK} and heap() == was and
           blocks() == [], (ends, was, heap(), blocks()))
-    check("... 100 files, all alike, each its own cluster (the folder grew by 1 to 3)", len(tree) == 101 and card.check() and
-          len({v for v in tree.values() if v}) == 1 and 0 < free - 84 - card.img.free() < 4, (len(tree), free, card.img.free()))
+    check("... 100 files, all alike, each its own cluster (the folder grew by 1 to 3); one more, UNDO's, the same all along", len(tree) == 102
+          and card.check() and len({v for k, v in tree.items() if v and k not in old}) == 1 and list(old) == [UNDO1] and holds(old[UNDO1], 1 << 6)
+          and 0 < free - 84 - card.img.free() < 4, (len(tree), free, card.img.free(), list(old)))
     n = len(card.ops)
     for i in range(100):
         gui("sl_frame", state())
         disk()
     check("... nothing done on the card once they have ended", len(card.ops) == n, len(card.ops) - n)
+    setc(begin_ret=[WAIT] * 2, frame_ret=[OK] * 2)
+    ends, bad, was, free = set(), [], heap(), card.img.free()
+    gain = next(i for i in range(0x1F4) if bytes(uc.mem_read(s.call(0x0808E33C, i, on="disk")[1] or SCR + 0x3F0, 7)) == b"gaindb\0")
+    for i in range(20):
+        s.setting(PADS + 0xF0 + 2 * 0x30, gain, -100 - i)          # (the pad's own, another one each time)
+        assert load(path="\\Clips\\Take 7.clip") == WAIT
+        ends.add(finish()["status"])
+        now = undo_files()
+        got = [(re.search(rb' gaindb="(-?\d+)"', t).group(1), holds(t, 1 << 6)) for t in (now.get(UNDO1), now.get(UNDO2)) if t]
+        if gui("sl_undo_is") != 1 or got != [(b"%d" % (-100 - k), True) for k in ((i, i - 1) if i % 2 == 0 else (i - 1, i)) if k >= 0]:
+            bad.append((i, got))
+    check("... 20 loads that are begun: the pad before each is there to go back to, in two files in turn; a cluster each, nothing else taken",
+          ends == {OK} and not bad and heap() == was and blocks() == [] and free - card.img.free() == 1 and card.check()
+          and len(card.tree()) == 103, (ends, bad[:3], was, heap(), free, card.img.free(), len(card.tree())))
     restore(BEGIN)
 
 # ------------------------------------------------------------------------------------------------ cost
@@ -150,7 +171,14 @@ if want("cost"):
     assert save() == WAIT
     b = show("... again: Bass 2", passes())
     assert load() == WAIT
-    c = show(f"{size:,} bytes loaded", passes())
+    c = passes()
+    show(f"{size:,} bytes loaded", c[0])
+    show("... UNDO's file, the pad it replaces", c[1:])
+    setc(cells=12)
+    assert save(CLIPS, 0, stem="Page") == WAIT and finish()["status"] == OK and load(CLIPS, 0, "\\Clips\\Page.clipgrp") == WAIT
+    g = passes()
+    show("a page's UNDO file, its 16 pads", g[-1])
+    old = undo_files()
     with Meter() as m:
         saved_project(card)
     p = show(f"a project saved ({len(card.tree()[chr(92) + 'Presets' + chr(92) + 'Boot' + chr(92) + 'out.xml']):,} bytes)", m.got())
@@ -171,6 +199,9 @@ if want("cost"):
     ours = a + b + c
     top = [max(v[i] for v in ours) for i in range(4)]
     check(f"3,000 bytes: {size:,}", 2800 < size < 3300)
+    check("a load's passes: its read, then UNDO's file (a page's: the 16 pads), neither read nor written by the other", len(c) == 2 and len(g) == 3
+          and holds(old[UNDO1], 0xFFFF) and list(old) == [UNDO1], (len(c), len(g), list(old)))
+    check("a page's UNDO file: under a project's save, in instructions, transfers, sectors, stack", all(g[-1][i] < p[0][i] for i in range(4)), (g, p))
     check("the longest pass is under a project's save and its load, in instructions, transfers and sectors",
           all(top[i] < min(p[0][i], q[0][i]) for i in range(2)) and top[2] < p[0][2], (top, p, q))
     check("... and reads or writes fewer sectors than one pass of a sample's stream", top[2] <= smp[0][2], (top, smp))

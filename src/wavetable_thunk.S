@@ -19,6 +19,7 @@ perm_rescue_thunk:
     pop     {r0, r1}
     cbz     r2, 1f
     pop     {r3, pc}                        @ FUN_0804436c's own return, with the block
-1:  ldr     r12, =0x08044397                @ the crash branch's `bl 0x0808a37c` (its message print is an empty
-    bx      r12                             @ stub): the hang, as before
-    .ltorg
+1:  b.w     perm_fw_hang                    @ the crash branch's `bl 0x0808a37c` (its message print is an empty
+                                            @ stub): the hang, as before
+    .type   perm_fw_hang, %function
+    .set    perm_fw_hang, 0x08044397        @ (Thumb)

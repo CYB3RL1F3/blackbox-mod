@@ -6,7 +6,8 @@ firmware (cliprig.py), 250 BPM (a bar is 360 audio blocks), T = the pad replaced
           nothing is loaded (a zero's sign apart: the two silent buses' zeros take it from the pads they do not play)
   fade    a pad of each kind stopped: no step in its output above those it makes playing (a clean 150 Hz sine), also with
           an LFO on Level, a 100 % Release, and with what rings on behind the mute: Saturation (its DC blocker), a filter
-          at full Resonance; silent within 9 blocks (those two: 50); nothing more of it afterwards
+          at full Resonance; silent within 8 blocks of the exchange's start (those two: 49), which comes two blocks after LOAD at
+          most (the file read, the UNDO's written); nothing more of it afterwards
   card    the card task held for 40 blocks in the middle of it and the pad hit every 6 blocks meanwhile: silence, never the
           old WAV; then the new one only
   mute    a muted pad stays muted (the engine's and the pad's flag), an unmuted one sounds
@@ -117,14 +118,17 @@ def fade(first, second, tail=30):
     step(30, gui=False)
     ROWS.clear()
     step(3)
-    k = len(ROWS)
+    k, at = len(ROWS), []
+    h = uc.hook_add(UC_HOOK_CODE, lambda *_: at.append(len(ROWS)), begin=sym("cf_begin") & ~1, end=sym("cf_begin") & ~1)
     r = K.load_clip(T, second)
+    uc.hook_del(h)
     step(tail)
     z = K.bus_f(ROWS, 6).reshape(-1)
     pk = np.abs(z.reshape(-1, 128)).max(axis=1)
     d = np.abs(np.diff(z))
     q = next((b for b in range(k, len(pk)) if pk[b:].max() < 1e-6), None)
-    return STAT[r["status"]], float(d[:k * 128].max()), float(d[k * 128 - 1:].max()), q and q - k, [round(float(v), 3) for v in pk[k:k + 14]]
+    assert at and at[0] - k <= 2 and len(at) == 1, (k, at)  # the read, then the UNDO's file: a block each; the old pad plays on
+    return STAT[r["status"]], float(d[:k * 128].max()), float(d[k * 128 - 1:].max()), q and q - at[0], [round(float(v), 3) for v in pk[k:k + 14]]
 
 
 if want("fade"):
@@ -137,7 +141,7 @@ if want("fade"):
               "Oscillator, Release 100 %": clip("Oscillator", envrel=1000), "Sample, Release 100 %": clip("Sample", envrel=1000)})
     out = {k: K.forked(fade, d, SIL) for k, d in F.items()}
     RING = lambda k: "Satur" in k or "filter" in k   # noqa: E731
-    bad = {k: v for k, v in out.items() if v[0] != "OK" or v[2] > v[1] * 1.05 or v[3] is None or v[3] > (50 if RING(k) else 9)}
+    bad = {k: v for k, v in out.items() if v[0] != "OK" or v[2] > v[1] * 1.05 or v[3] is None or v[3] > (49 if RING(k) else 8)}
     check(f"fade: {len(F)} kinds of pad: no step above the playing one's, silent in "
           f"{max(v[3] or 99 for k, v in out.items() if not RING(k))} blocks at most ({max(v[3] or 99 for v in out.values())} where it rings)",
           not bad and min(v[1] for v in out.values()) > 1e-3, bad or out)

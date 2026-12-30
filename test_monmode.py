@@ -327,11 +327,12 @@ check("Off: the audio side kept still (its span never moves); On: it moved (94 b
       set(off_spans) == {0} and max(on_spans) >= 2, (set(off_spans), max(on_spans)))
 cost_off = [0]
 mb = sym["mon_block"] & ~1
-hk = a_off.uc.hook_add(UC_HOOK_CODE, lambda *x: cost_off.__setitem__(0, cost_off[0] + 1), begin=mb, end=mb + 0x200)
+mb_end = min(a & ~1 for a in sym.values() if a & ~1 > mb)     # the next function: its first instructions are not mon_block's
+hk = a_off.uc.hook_add(UC_HOOK_CODE, lambda *x: cost_off.__setitem__(0, cost_off[0] + 1), begin=mb, end=mb_end - 2)
 a_off.s.audio_block()
 a_off.uc.hook_del(hk)
-check(f"Off: mon_block costs {cost_off[0]} instructions a block (at most 20; On: at most 48, test_monitor.py)",
-      0 < cost_off[0] <= 20, cost_off[0])
+check(f"Off: mon_block costs {cost_off[0]} instructions a block (at most 16; On: at most 48, test_monitor.py)",
+      0 < cost_off[0] <= 16, cost_off[0])
 
 # ---- a reboot: Off is read back from settings.tml; a missing or other value is On
 b = Unit(files={"settings.tml": f_off})
@@ -394,9 +395,10 @@ def table(tab):
         out.append(v)
 
 
+PGM = [0xB1, 0xB3]                                    # MIDI's PGM Out and PGM Ch, last there, with bank 2 (2.12, test_pgm.py)
 check("no bank 2: Rec, MIDI and Clock the same rows as with bank 2, each its table's (stock's page builder's list; "
-      "only Main gets the row, only with bank 2)", tabs_n == tabs_b2 == [table(t) for t in (1, 2, 3)]
-      and main_n == table(0), (tabs_n, tabs_b2))
+      "only Main gets the row, only with bank 2; MIDI's two of 2.12 the same way)", tabs_n == [table(t) for t in (1, 2, 3)]
+      and tabs_b2 == [table(1), table(2) + PGM, table(3)] and main_n == table(0), (tabs_n, tabs_b2))
 n.s.setting(SET, P_LIVE, 0)
 n.uc.mem_write(SCRATCH + 0x300, b"settings.tml\0")
 n.s.call(0x08090CBC, DISK, SCRATCH + 0x300, SET)
@@ -613,10 +615,10 @@ check("Off with stock's red card figure up (200MB): the stock image's pixels", r
 r.free(23 << 20)
 r.e.call(0x080AB78C, SB, 0, count=5_000_000)
 hot_before = bytes(r.e.uc.mem_read(MON, 0x30))
-blk = r.count(lambda: r.blocks(1, 850), sym["mon_block"] & ~1, (sym["mon_block"] & ~1) + 0x200)
+blk = r.count(lambda: r.blocks(1, 850), mb, mb_end - 2)
 frm = r.count(lambda: r.e.call("mon_frame", J3), B2LO, B2LO + len(B2))
-check(f"Off: an audio block costs {blk} instructions in mon_block (at most 20), a GUI frame {frm} in the readout "
-      f"(at most 40); no meter or allocator figure taken", 0 < blk <= 20 and 0 < frm <= 40
+check(f"Off: an audio block costs {blk} instructions in mon_block (at most 16), a GUI frame {frm} in the readout "
+      f"(at most 40); no meter or allocator figure taken", 0 < blk <= 16 and 0 < frm <= 40
       and bytes(r.e.uc.mem_read(MON + 8, 16)) == bytes(16), (blk, frm))
 r.set(1)
 r.dirty()

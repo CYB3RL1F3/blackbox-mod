@@ -28,7 +28,7 @@
 
 #pragma GCC optimize("Os", "no-tree-loop-distribute-patterns")
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef int (*setting_fn)(const void *store, int param);
 typedef int (*src_len_fn)(void *sample);
 typedef unsigned (*src_rate_fn)(void *sample);

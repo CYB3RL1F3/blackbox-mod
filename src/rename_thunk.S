@@ -86,6 +86,9 @@ rn_hook:
     HOOK sx_src_name
     HOOK sx_src_code
     HOOK dfill
+    HOOK usbh_step
+    HOOK usbh_wait
+    HOOK step_set
 
     .balign 4
     .global rn_pairs             /* (for test_rename.py) */
@@ -129,3 +132,7 @@ rn_pairs:
                                                            <modsource> readers) */
 .Ldfill:          .word 0x08041c69, dfill_b2            /* a rect fill's DMA2D set-up (bl @0x0808f95e, FUN_0808f920 on
                                                            an orientation 1 surface): small L8 rects on the CPU (dfill.c) */
+.Lusbh_step:      .word 0x0808953f, usbh_step_b2        /* USBH_Process (bl @0x08089b78, the USB host's thread) */
+.Lusbh_wait:      .word 0x08077959, usbh_wait_b2        /* HAL_Delay, that thread's four waits (usbsleep.c) */
+.Lstep_set:       .word 0x08098729, step_set_b2         /* a sequence's Step Mode changes (bl @0x080a02aa): then what UNDO's
+                                                           copy, its scratch, is worth (seqfile.c) */

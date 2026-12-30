@@ -28,20 +28,31 @@ BANK2_SRCS="$BANK2_SRCS insedit"   # a pad's insert / LFO 2-3 / Stretch edit rea
 BANK2_SRCS="$BANK2_SRCS itcm"   # fast code: copies the functions src/itcm.list names into ITCM once the pairing scan has passed (cpu.c b2_paired)
 BANK2_SRCS="$BANK2_SRCS gridorder"   # 2.8: which corner of the 4 x 4 grids number 1 sits in (GUI, once a frame from wt_poll_b2)
 BANK2_SRCS="$BANK2_SRCS saveload saveload_ui fragxml clipfile seqfile"   # 2.8: .clip and .seq files (saveload.h)
+BANK2_SRCS="$BANK2_SRCS grp_ui colmenu clipgrp seqgrp"   # 2.10: .clipgrp and .seqgrp, a whole page as one file (saveload.h)
+BANK2_SRCS="$BANK2_SRCS fxfile"   # 2.11: .fx1 .. .fx4, one FX as a file (saveload.h)
+BANK2_SRCS="$BANK2_SRCS padfx"
+BANK2_SRCS="$BANK2_SRCS padfx_dsp pdmem"   # 2.9: a pad's own filter and delay, the delays' memory (audio)
+BANK2_SRCS="$BANK2_SRCS revmod"   # 2.11: Reverse as a modulation target (audio: seqsrc.c, wavetable_b2.c, stretch_dsp.c; GUI: padfx.c, insedit.c)
+BANK2_SRCS="$BANK2_SRCS page2"   # 2.9: the pad view's second pages, Main+ and LFO+ (GUI)
+BANK2_SRCS="$BANK2_SRCS bigproj"   # 2.10: a project too big for the memory, read in pieces (disk task, patches/bigproj.py)
+BANK2_SRCS="$BANK2_SRCS usbsleep"   # 2.9: the USB host's thread sleeps where stock spins (rename_thunk.S usbh_step / usbh_wait)
+BANK2_SRCS="$BANK2_SRCS resample_b2"   # 2.10: the reverb's and the pitched stereo clips' resampler, both channels in a pass (audio; patches/fx2.py, filter.py)
+BANK2_SRCS="$BANK2_SRCS pgm"   # 2.12: PGM Out, a project's MIDI Program Change (GUI task; Tools > MIDI)
 BANK2_SRCS="$BANK2_SRCS ccabs"   # 2.7: a CC slot moves the knob (GUI frame through monitor.c; the MIDI object's lookup swapped in a RAM vtable)
 
 # The objects that go where stock's dead preset writer was (src/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
 # fails if one outgrows its region). Plain bank-1 code: anything may go here, hooks included. rotate, modes_thunk,
 # pads_thunk and seqmode_thunk moved out of the cave (12-22: DEAD1 grew by the rest of FUN_0809557c), unchanged, for room
 # under the installer's limit (test_room.py).
-DEAD1_SRCS="envmod seqmode rotate modes_thunk pads_thunk"
-DEAD2_SRCS="meter seqlayer_thunk seqmode_thunk"
+DEAD1_SRCS="envmod seqmode rotate modes_thunk pads_thunk wavnext_thunk cond_thunk wavetable_thunk"
+DEAD2_SRCS="meter seqlayer_thunk seqmode_thunk euclid_thunk"
+# ... and five smaller ones: src/dead.list
 
 # One id for both banks in a build, so bank 1 can tell a matching bank 2 from a stale one. It is a hash of the
 # bank 2 sources and the per-file flags (src/cflags.list), NOT a timestamp: identical code has to give an
 # identical id, or reflashing an older image would need bank 2 reprogrammed even though the payload up there is
 # already right.
-B2_ID=$(for b in $BANK2_SRCS; do cat "src/$b.c"; done | cat - src/munchi_dsp.cpp src/b2head.c src/itcm.list src/cflags.list src/savexml.inc | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
+B2_ID=$(for b in $BANK2_SRCS; do cat "src/$b.c"; done | cat - src/munchi_dsp.cpp src/b2head.c src/itcm.list src/cflags.list src/b2place.list src/b2place.py src/savexml.inc src/padfx_kern.inc | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
 
 CFLAGS="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror -DB2_ID=$B2_ID -DB2LOAD_WRITE=${B2LOAD_WRITE:-1}"
 
@@ -89,12 +100,16 @@ arm-none-eabi-objcopy --localize-symbol=memset out/munchi_dsp.o   # its own mems
 # objects are compiled with one section per function, so the link can take them one by one.
 ITCM_LIST=$(cat src/itcm.list 2>/dev/null | grep -v '^#' | awk 'NF == 2')   # none: an empty list
 ITCM_OBJS=" $(echo "$ITCM_LIST" | awk 'NF == 2 {print $1}' | sort -u | tr '\n' ' ')"
+# Where bank 2's busiest functions sit in the instruction cache (src/b2place.list, src/b2place.py): their objects are compiled the
+# same way, a section per function.
+PLACED_OBJS=" $(python3 src/b2place.py objects) "
 OBJS=""
 for f in src/*.c; do
   b=$(basename "$f" .c)
   OPT=$(awk -v b="$b" '$1 == b { $1 = ""; print }' src/cflags.list)   # this file's own flags
   case "$ITCM_OBJS" in *" $b "*) OPT="$OPT -ffunction-sections";; esac   # fast code (src/itcm.list)
-  arm-none-eabi-gcc $CFLAGS $OPT -c -o "out/obj/$b.o" "$f"
+  case "$PLACED_OBJS" in *" $b "*) SECT=-ffunction-sections;; *) SECT=;; esac
+  arm-none-eabi-gcc $CFLAGS $OPT $SECT -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
 for f in src/*.S; do
@@ -104,7 +119,8 @@ for f in src/*.S; do
 done
 
 # The linker script needs the bank 2 object list as a pattern it can match.
-B2_PAT=""
+python3 src/b2place.py > out/b2place.ld   # the placed functions, first in bank 2: what is placed is not taken again below
+B2_PAT="INCLUDE out/b2place.ld"
 for b in $BANK2_SRCS; do B2_PAT="$B2_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
 for o in $BANK2_OBJS; do B2_PAT="$B2_PAT $o(.text .text.* .rodata .rodata.*)"; done
 D1_PAT=""
@@ -122,7 +138,7 @@ sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D
 # 16-aligned: itcm_load copies 16 bytes a step. An empty list gives an empty section, and itcm_load copies nothing.
 ITCM_PAT=$(echo "$ITCM_LIST" | awk 'NF == 2 {printf " out/obj/%s.o(.text.%s)", $1, $2}')
 python3 - "$ITCM_PAT" <<'ITCMPY'
-import sys
+import re, sys
 s = open("out/cave.ld").read()
 r = "  DEAD2 (rx) : ORIGIN = 0x08096754, LENGTH = 0x380\n"
 b = "  .bank2  : {"
@@ -130,8 +146,23 @@ assert s.count(r) == 1 and s.count(b) == 1, "cave.ld layout changed: fast code n
 s = s.replace(r, r + "  ITCM  (rx) : ORIGIN = 0x00000400, LENGTH = 0xFC00\n")
 s = s.replace(b, "  .itcm   : ALIGN(16) {" + sys.argv[1] + " . = ALIGN(16); } > ITCM AT> BANK2\n"
               "  __itcm_vma = ADDR(.itcm);\n  __itcm_end = ADDR(.itcm) + SIZEOF(.itcm);\n  __itcm_lma = LOADADDR(.itcm);\n" + b)
+# src/dead.list: the same for the smaller pieces of dead stock code, each a region and a section of its own before .cave
+c = "  .cave   : {"
+assert s.count(c) == 1, "cave.ld layout changed: dead.list not placed"
+for ln in open("src/dead.list"):
+    if ln.strip() and not ln.startswith("#"):
+        name, at, n, *what = re.sub(r"\s+(?=[^()]*\))", "~", ln).split()
+        s = s.replace(r, r + f"  {name.upper()} (rx) : ORIGIN = {at}, LENGTH = {n}\n")
+        s = s.replace(c, f"  .{name}  : {{ " + " ".join("out/obj/" + re.sub(r"\(", ".o(", w).replace("~", " ") for w in what)
+                      + f" }} > {name.upper()}\n" + c)
 open("out/cave.ld", "w").write(s)
 ITCMPY
+
+# The stock functions bank 1 calls by name (src/stock.h): stk_0x<address>, one absolute function symbol each.
+arm-none-eabi-nm -u $OBJS out/munchi.o | awk '$2 ~ /^stk_0x/ {print $2}' | sort -u | awk 'BEGIN {print ".syntax unified\n.thumb"}
+  {print ".global " $1 "\n.type " $1 ", %function\n.set " $1 ", " substr($1, 5) " + 1"}' > out/obj/stock_syms.s
+arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -c -o out/obj/stock_syms.o out/obj/stock_syms.s
+OBJS="$OBJS out/obj/stock_syms.o"
 
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostdlib \
   -T out/cave.ld -Wl,-e,0 -Wl,-Map=out/cave.map -o out/cave.elf $OBJS out/munchi.o
@@ -139,6 +170,7 @@ arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostd
 arm-none-eabi-objcopy -O binary -j .cave out/cave.elf out/cave.bin
 arm-none-eabi-objcopy -O binary -j .dead1 out/cave.elf out/dead1.bin      # patches/cave.py writes these two over
 arm-none-eabi-objcopy -O binary -j .dead2 out/cave.elf out/dead2.bin      # stock's dead preset writer
+for d in $(awk '$1 ~ /^dead/ {print $1}' src/dead.list); do arm-none-eabi-objcopy -O binary -j .$d out/cave.elf out/$d.bin; done
 arm-none-eabi-objcopy -O binary -j .b2head -j .itcm -j .bank2 out/cave.elf out/bank2.raw   # .itcm at its bank-2 address
 
 # Finish bank 2's header: length and a sum over everything after it, so bank 1 can tell intact from half-written.

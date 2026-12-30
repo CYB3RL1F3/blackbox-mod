@@ -26,6 +26,7 @@ APP_PADS = 0x24020088 + 0x1840
 VOICE = PAD + 0x260 + 0x410
 MASTER, AREA = 0xC0000000, 0xC0100000
 PMEM, PCHECK = 0x38800F70, 0x38800F74
+MB_CACHE = 0x2405FF54                               # master_alloc's own copy of PMEM's address, as at every boot (master.c)
 SEG = PAD + 0x30
 N = 256                                           # stock's engine block
 LEN = 96000
@@ -81,6 +82,7 @@ e.uc.mem_write(MASTER, b"\xa5" * 0x94910)         # whatever the SDRAM held (the
 e.uc.mem_write(AREA, b"\xa5" * 0x80000)
 e.w32(PMEM, MASTER)
 e.w32(PCHECK, MASTER ^ 0x5052534D)
+e.w32(MB_CACHE, MASTER)
 e.w32(MASTER + 0x94900, AREA)
 e.meter_up()
 
@@ -183,6 +185,15 @@ for model, name in ((1, "Smooth"), (2, "Keyframe"), (3, "Cyclic")):
             avg, peak = sum(cost) / len(cost) / N, max(cost) / N
             print(f"     cost {name}: {avg:.0f} instructions / frame on average, peak block {peak:.0f} / frame "
                   f"(~{avg / 100:.1f} % / {peak / 100:.1f} % of the CPU per playing stereo clip at ~100 instr = 1 %)")
+
+# a long file, its position past frame 2^24 (5 min 49.5 s at 48 kHz): a block reads the few frames it needs, never on to the end
+L.most_read.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int, ctypes.c_int]
+TWO24 = 1 << 24
+near = L.most_read(0, 96000, 96000, 2, 400)
+# (sixteen places of the blocks around it: the old endless read needs one to end between the last keyframe before it and it)
+past = [L.most_read(at, 60_000_000, TWO24 + 20000, 2, 60) for at in (*range(TWO24 - 1128, TWO24 - 1000, 8), TWO24 + 30000)]
+check(f"Keyframe past frame 2^24 of a 20 min file: the most a block reads is {max(past)} frames (from a file's start: {near})",
+      max(past) <= 4 * near and near > 0, (past, near))
 
 # --- what stays stock
 setting(0)
@@ -582,7 +593,8 @@ e.uc.mem_write(VARS + 4 + 0x22, b"\0")
 check("a Stock read with frac outside the pad's segments and that byte set: stock's own read",
       a == read(int(2 * SPS), 0.0, 1.0))
 
-# cost (bank 2's instructions a Stock read; stock's reader not counted). The base: 120 a Slicer read, 113 a Clip read
+# cost (bank 2's instructions a Stock read; stock's reader not counted). 110 a Slicer read, 103 a Clip read since 2.10
+# (120 and 113 in 2.5, when every look at the master block read the backup RAM)
 newnote(0)
 rd(END - 1024)
 c_slicer = b2n[0]
@@ -592,8 +604,8 @@ read(int(2 * SPS), 0.0, 1.0)
 b2on[0] = False
 c_clip = b2n[0]
 print(f"     bank 2 instructions a Stock read: Slicer {c_slicer}, Clip {c_clip}")
-check(f"cost: a Stock read, at most 2 more bank 2 instructions than the base (owner 25 Dec): Slicer {c_slicer} (<= 122), "
-      f"Clip {c_clip} (<= 115)", c_slicer <= 122 and c_clip <= 115, (c_slicer, c_clip))
+check(f"cost: a Stock read, at most 2 more bank 2 instructions than the base (owner 25 Dec): Slicer {c_slicer} (<= 112), "
+      f"Clip {c_clip} (<= 105)", c_slicer <= 112 and c_clip <= 105, (c_slicer, c_clip))
 
 # WITHOUT BANK 2: no record, nothing folded, the byte never read: stock's own read everywhere
 saved = bytes(e.uc.mem_read(0x08100000, 0x40000))

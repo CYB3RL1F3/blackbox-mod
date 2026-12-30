@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include "name.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef void (*register_num_fn)(void *table, int param, int type, const char *label, int min, int max, const char *xml);
 typedef void (*store_add_fn)(void *store, int param, int value);
 #define fw_register_num  ((register_num_fn)FN(0x0808c12c))

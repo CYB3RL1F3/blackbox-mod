@@ -83,6 +83,10 @@ def map_range(obj):
 
 
 EQX_CODE = [map_range("eqx_thunk"), map_range("eqx")]
+MEMO = BLK_END - 48                                         # 2.10: the block's last 48 bytes are groove.c's kept conversion
+GROOVE = sym["groove_s2t"] & ~1
+GROOVE = (GROOVE, min(v & ~1 for v in sym.values() if GROOVE < v & ~1 < 0x08200000))
+check("eqx.h's struct ends before the block's last 48 bytes (groove.c's, 2.10)", BLK + O_RUN <= MEMO, hex(BLK + O_RUN))
 check("map: eqx.o is in bank 2, eqx_thunk.o in the bank 1 cave (DEAD2 is full since test_room.py)",
       EQX_CODE[1][0] >= 0x08100000 and 0x080F1E78 <= EQX_CODE[0][0] < EQX_CODE[0][1] <= 0x08100000, EQX_CODE)
 writers = set()
@@ -90,7 +94,8 @@ writers = set()
 
 def wr(uc_, acc, addr, size, val, u):
     pc = uc_.reg_read(UC_ARM_REG_PC)
-    if not any(a <= pc < b for a, b in EQX_CODE):
+    a, b = GROOVE
+    if not (a <= pc < b and addr >= MEMO) and not (addr + size <= MEMO and any(a <= pc < b for a, b in EQX_CODE)):
         writers.add(hex(pc))
 
 
@@ -337,7 +342,8 @@ frames(2)
 # Unicorn loses an IT block's condition when a memory hook fires inside it (a conditional store into the block, then a
 # call: the callee's first `ldr` was skipped), so the watch ends here: boot, the screen and every edit ran under it.
 uc.hook_del(watch)
-check("the block is written only by eqx code (boot, the EQ screen, '+', '-', knobs, taps, drags, INFO)", not writers,
+check("the block is written only by eqx code, its last 48 bytes only by groove_s2t (boot, the EQ screen, '+', '-', knobs, taps, "
+      "drags, INFO)", not writers,
       sorted(writers)[:5])
 check("2.5: the 4 KB below it (FX3 / FX4's buses, no send up here) is written by nothing (the EQ screen, its edits)",
       not bus_writers, sorted(bus_writers)[:5])

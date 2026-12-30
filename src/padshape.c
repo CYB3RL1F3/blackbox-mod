@@ -38,9 +38,17 @@ typedef int (*setting_fn)(const void *store, int param);
 #define PRISM_CHECK (*(volatile uint32_t *)0x38800f74u)
 #define PRISM_KEY 0x5052534du
 #define MASTER_BYTES (0x56800u + 0x3e110u) /* master.c PRISM_BYTES + EXTRA_BYTES */
+/* 2.10: bank 1's copy of the answer (master.c MB_CACHE: patch RAM, cached), as bank 1's master_block takes it since 2.7,
+   instead of an RCC register and two backup SRAM words every time. master_alloc writes it once a boot, in main, before
+   any call of this function or of j3_block_b2, whatever the power-on left there, with what the check below gives; nothing
+   writes it after (test_mbcache.py). 0, as in a rig that never runs master_alloc: worked out as before. */
+#define MB_CACHE (*(const volatile uint32_t *)0x2405ff54u)
 
 uint8_t *master_block_b2(void)
 {
+    uint32_t c = MB_CACHE;
+    if (c)
+        return (uint8_t *)c;
     if (!(RCC_AHB4ENR & BKPRAMEN))
         return 0;
     uint32_t m = PRISM_MEM;

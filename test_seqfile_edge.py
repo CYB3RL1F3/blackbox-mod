@@ -245,6 +245,25 @@ def _():
     check(f"... the other sequence identical event for event ({n})", n > 100 and x[:n] == y[:n], diff(x[:n], y[:n]))
 
 
+@scene("section")
+def _():
+    # a section lasts as long as the longest pattern it calls: worked out again after a load, as after a hand's Step Count
+    items = "".join(f'<seqevent step="{st}" chan="0" type="sceneitem" silayer="{p}" cond="1"/>' for st, p in ((0, 0), (20, 3)))
+    base = lambda x: re.sub(r'(<cell type="song">)', '<cell row="0" column="0" layer="2" seqsublayer="0" type="section"><params/><sequence>'  # noqa: E731
+                            + items + r"</sequence></cell>\n\1", project(u.base, {T: x, O: OTHER}, 240).decode(), count=1).encode()
+    u.load(base(SEQS["pads"]))
+    want = u.section()
+    u.load(base(OLD))
+    old = u.section()
+    r = u.seq_load(T, doc(SEQS["pads"])), u.finish()["status"]
+    u.step(60)
+    got = u.section()
+    u.gui("sf_undo")
+    u.step(60)
+    check("a file whose pattern is longer: the song's section that calls it is as long as in a project that had it; UNDO: as before",
+          r == (WAIT, OK) and want == got == (6, 8) and old == u.section() == (6, 4), (r, want, old, got, u.section()))
+
+
 @scene("random")
 def _():
     """what a player can do while files come and go: patterns, start, stop, mute, notes edited, UNDO, a save, a New load"""
@@ -276,7 +295,7 @@ def _():
                         mute ^= 1
                         u.param(T, 0x64, mute)
                     elif k == "save":
-                        u.gui("sl_save", 1, 0x100, u.text(0x900, "0:\\Sequences"), u.text(0xA00, "s"))
+                        u.gui("sl_save", 1, 0x100, u.text(0x900, "0:\\Sequences"), u.text(0xA00, "s"), 1)
                     elif k == "len":                      # the app's own knob: Step Count of the shown pattern
                         u.uc.mem_write(SCR + 0x700, struct.pack("<IHH", 0x080EAF38, 0x100, 0))
                         u.gui(0x0809FA50, APP, SCR + 0x700, 0x86, rnd.randrange(1, 20), rnd.randrange(4))

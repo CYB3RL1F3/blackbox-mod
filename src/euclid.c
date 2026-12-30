@@ -672,8 +672,9 @@ struct euclid {                   /* J3 + J3_EUCLID (zeroed at boot) */
     struct eu_list_n list;        /* the type list of list.n (built when n changes) */
     struct eu_scene scene;        /* the last drawn scene (touch reads it) */
 };
-_Static_assert(sizeof(struct euclid) <= J3_EUCLID_BYTES - STEPMOD_SMQ_BYTES,
-               "struct euclid outgrew its J3 slot (its last STEPMOD_SMQ_BYTES are stepmod.c's struct smq)");
+_Static_assert(sizeof(struct euclid) <= J3_PGM - J3_EUCLID &&
+               J3_PGM + J3_PGM_BYTES <= J3_EUCLID + J3_EUCLID_BYTES - STEPMOD_SMQ_BYTES,
+               "struct euclid outgrew its J3 slot (after it: pgm.c's struct pgm, stepmod.c's struct smq)");
 _Static_assert(__builtin_offsetof(struct euclid, mask) == 0 && __builtin_offsetof(struct euclid, pend_cell) == 4,
                "stepmod.c EU_MASK / EU_PEND read the first two words");
 

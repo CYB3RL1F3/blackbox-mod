@@ -28,6 +28,11 @@ PATCHES = [
     hook(0x0804CF7C, 0x0806002C, "usbaud_tap"),
     hook(0x0804CF8E, 0x0805FEB4, "usbaud_tap1"),
     hook(0x0804CFA0, 0x0805FEB4, "usbaud_tap1"),
+    # the USB host's thread: its pass, USBH_Delay, and the port reset's 100 + 10 ms (src/usbsleep.c)
+    hook(0x08089B78, 0x0808953E, "usbh_step"),
+    hook(0x080465BC, 0x08077958, "usbh_wait"),
+    hook(0x08083B84, 0x08077958, "usbh_wait"),
+    hook(0x08083B94, 0x08077958, "usbh_wait"),
     # vector 77 (OTG_HS): stock points it at a stub and never enables it
     (0x08040174, bytes.fromhex("89620408"), (sym["usbaud_isr"] | 1).to_bytes(4, "little")),
 ]

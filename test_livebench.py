@@ -38,6 +38,12 @@ other pin is unchanged.
    needle and number show the knob itself, in white (2.6: the knob + the CC, in cyan). With the needles and cca_frame
    off the six are 2.6's. (The scene gives that CC slot 3, one past stock's 0..2, which no unit writes: stock's page then
    puts the slot's source, 0x804a, over the Res knob's value, so it reads 3284.2 %; 2.6 drew its clamped sum, 100 %.)
+2.9 (29 Dec 2026): 25 ':px' pins were taken again, once; nothing else. Every picture of the tour and of the edits, 2.8's against
+2.9's, pixel for pixel and CLUT for CLUT, differs in two places at most: the pad pages' tab bar (the owner's one LFO button and
+Main+: rows 202..239), and, while stopped, the last digit of the status bar's R figure (28 % for 27 %: the new settings' 4 KB).
+2.11 (30 Dec 2026): 6 ':px' pins were taken again, once; nothing else. The same pictures, 2.10's against 2.11's, differ in two places alone: the
+word FILE in the delay page's header (the owner's button: 216 px, rows 31..44, columns 61..106) and the "..." box of the Slicer's Direction
+row when it is the row selected (the owner's Reverse to modulate: 288 px, rows 173..198, columns 304..315).
 """
 import collections
 import hashlib
@@ -48,6 +54,7 @@ import pickle
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import time
 
@@ -404,9 +411,12 @@ MARK = collections.Counter()
 MARKS = ["wt_voice_read", "osc_render", "gran_grain_b2", "str_clip", "str_read_b2", "filter_voice_a", "filter_voice_b", "od_process",
          "munchi_process", "motion_block", "room", "crusher_run", "flanger_run", "prism_block", "smash_block", "clip_block",
          "lr_tick", "rt_play_b2", "seqsrc_tick", "fx34_mix_b2", "fxs_mix", "merge", "dir_read", "dir_fetch", "fetch_rev"]
+# (two functions may share a name, one of them a file's own: the marker is the one the linker knows)
+GLOBAL = {f[2]: int(f[0], 16) for f in (l.split() for l in subprocess.run(["arm-none-eabi-nm", "-g", fwrig.ELF], capture_output=True, text=True,
+                                                                          check=True).stdout.splitlines()) if len(f) == 3}
 for nm in MARKS:
     if nm in e.sym:
-        a_ = e.sym[nm] & ~1
+        a_ = GLOBAL.get(nm, e.sym[nm]) & ~1
         uc.hook_add(UC_HOOK_CODE, lambda u, a, sz, k: MARK.__setitem__(k, MARK[k] + 1) if s.b.stage.startswith("audio") else None,
                     nm, begin=a_, end=a_)
 # gran_voice: the granular voice's call of the grain renderer (0x08057db8, stock's own until 2.8's gran_grain took the call)
@@ -1113,43 +1123,43 @@ BASE = {
     "gui": [45776, 82210],
     "stream": [0, 0],
     "S:page0:pads": [404, 163135, 13502, 13502, 13502, 13502, 13502, 13671, 13579],
-    "S:page0:pads:px": "fac32edcb4d747e3",
+    "S:page0:pads:px": "23f7458bacc2c7b4",
     "S:page1:filter page": [92, 422837, 22897, 22923, 22855, 22857, 22843, 22829, 22829],
-    "S:page1:filter page:px": "5ffdcef555f6ca63",
+    "S:page1:filter page:px": "86e56334cca7d21a",
     "S:page2:roll PADS": [3623, 288342, 206405, 206633, 206405, 206405, 206405, 206574, 206482],
-    "S:page2:roll PADS:px": "6f7a11c9c1bb55df",
+    "S:page2:roll PADS:px": "6cdb3fac3210f949",
     "S:page3:pads": [404, 161427, 13570, 13596, 13528, 13530, 13516, 13502, 13502],
-    "S:page3:pads:px": "615db26088372277",
+    "S:page3:pads:px": "d870bf99211d5e78",
     "S:page4:roll EUCLID": [5757, 246764, 15408, 15408, 15408, 15408, 15408, 15577, 15485],
-    "S:page4:roll EUCLID:px": "b895404e9cbeebda",
+    "S:page4:roll EUCLID:px": "bbaceae069f69104",
     "S:page5:slicer POS": [92, 245927, 20687, 20713, 20645, 20647, 20633, 20619, 20619],
-    "S:page5:slicer POS:px": "83512bcfdcfb157c",
+    "S:page5:slicer POS:px": "501d2671080b6d3d",
     "S:page6:WT A main": [92, 419366, 22829, 22829, 22829, 22829, 22829, 22998, 22906],
-    "S:page6:WT A main:px": "9a2be8c797f82a32",
+    "S:page6:WT A main:px": "78648bbb09a12090",
     "S:page7:WT A page": [92, 270404, 22957, 22983, 22915, 22917, 22903, 22889, 22889],
-    "S:page7:WT A page:px": "4b6e5c4690adc42d",
+    "S:page7:WT A page:px": "03fc5efae2d09479",
     "S:page8:delay": [89, 234945, 12139, 12139, 12139, 12139, 12139, 12308, 12216],
-    "S:page8:delay:px": "7306167bd7ebc8f3",
+    "S:page8:delay:px": "1a156aa38b524826",
     "S:page9:pads": [404, 161246, 13570, 13596, 13528, 13530, 13516, 13502, 13502],
-    "S:page9:pads:px": "615db26088372277",
+    "S:page9:pads:px": "d870bf99211d5e78",
     "S:edit:filter": [3271, 396491, 22829, 22829, 22829, 22998, 22906, 22987, 22897],
-    "S:edit:filter:px": "9b3fccbce29359d2",
+    "S:edit:filter:px": "0dc158c9793e45aa",
     "S:edit:ratchet": [606, 206545, 206547, 206533, 206519, 206519, 206519, 206519, 206747],
-    "S:edit:ratchet:px": "1ad0c89a5f3c3846",
+    "S:edit:ratchet:px": "20e3fe1695d65865",
     "S:edit:euclid": [18396, 186322, 15436, 15422, 15408, 15408, 15408, 15408, 15636],
-    "S:edit:euclid:px": "985f6eb2cb1e1a5a",
+    "S:edit:euclid:px": "f863a17c0bd43d51",
     "S:edit:slicedir": [5580, 244728, 20696, 20777, 20687, 20713, 20645, 20647, 20633],
-    "S:edit:slicedir:px": "088ecd96b586c949",
+    "S:edit:slicedir:px": "968c677ffaec3b84",
     "S:edit:wtpos": [5910, 242090, 22966, 23047, 22957, 22983, 22915, 22917, 22903],
-    "S:edit:wtpos:px": "2f7861eb60ac16b5",
+    "S:edit:wtpos:px": "e2b04b88a269177f",
     "S:edit:wttable": [5037, 195402, 23088, 933102, 979085, 976702, 167644, 929321, 979033],
-    "S:edit:wttable:px": "b6fe2eb391538575",
+    "S:edit:wttable:px": "952b2b9797e39c85",
     "S:edit:fxtype": [37142, 222579, 12139, 12139, 12139, 12308, 12216, 12297, 12207],
-    "S:edit:fxtype:px": "d68928fb85955385",
+    "S:edit:fxtype:px": "e431897d1f087dfb",
     "P:page0:pads": [404, 174833, 37687, 37927, 37893, 37943, 37681, 37469, 37989],
     "P:page0:pads:px": "25df11eb42dae336",
     "P:page1:filter page": [92, 431400, 22825, 22825, 22825, 22825, 22825, 22825, 22825],
-    "P:page1:filter page:px": "5799d37a590123e1",
+    "P:page1:filter page:px": "a2054f93f6a8245a",
     "P:page2:roll PADS": [3623, 295034, 206482, 206563, 207813, 206499, 206431, 206433, 206419],
     "P:page2:roll PADS:px": "528adbbde5b1b1a6",
     "P:page3:pads": [404, 175008, 37348, 37372, 37218, 36788, 37053, 37373, 37409],
@@ -1157,29 +1167,29 @@ BASE = {
     "P:page4:roll EUCLID": [5757, 249453, 15610, 15691, 15601, 15627, 15559, 174117, 180847],
     "P:page4:roll EUCLID:px": "6958a84b38e10059",
     "P:page5:slicer POS": [92, 245799, 20619, 20619, 20619, 20619, 20619, 20619, 20619],
-    "P:page5:slicer POS:px": "f3166c9148d1bfee",
+    "P:page5:slicer POS:px": "654d3cf7a7c19e9c",
     "P:page6:WT A main": [92, 428034, 22902, 22983, 22893, 22919, 22851, 22853, 22839],
-    "P:page6:WT A main:px": "8f278c448fc6c9e8",
+    "P:page6:WT A main:px": "d761fafbe82cadf2",
     "P:page7:WT A page": [92, 278739, 22885, 22885, 22885, 22885, 22885, 22885, 251766],
-    "P:page7:WT A page:px": "008d6ddd14b03b3f",
+    "P:page7:WT A page:px": "9cebc091f30dd505",
     "P:page8:delay": [89, 235138, 12216, 12297, 12207, 12233, 12165, 12167, 12153],
-    "P:page8:delay:px": "aae01e15098a7578",
+    "P:page8:delay:px": "b2bb3ae7424f4592",
     "P:page9:pads": [404, 177312, 39970, 40282, 40340, 40400, 40462, 40518, 40090],
     "P:page9:pads:px": "951a4e6f07415504",
     "P:edit:filter": [3271, 405142, 22893, 22919, 22851, 22853, 22839, 23053, 22825],
-    "P:edit:filter:px": "8e7da0d38aaa7381",
+    "P:edit:filter:px": "a4b3035c5cc77479",
     "P:edit:ratchet": [606, 206519, 206519, 206519, 206519, 206519, 206688, 206596, 206677],
     "P:edit:ratchet:px": "460179f579ada3e6",
     "P:edit:euclid": [18396, 188943, 15533, 15533, 15533, 15533, 15702, 15610, 15691],
     "P:edit:euclid:px": "c5f824d2b796bf05",
     "P:edit:slicedir": [5580, 244611, 20633, 20847, 20619, 20619, 20619, 20619, 20619],
-    "P:edit:slicedir:px": "8ee002cd1f811726",
+    "P:edit:slicedir:px": "266d97d9b6596a17",
     "P:edit:wtpos": [5910, 251038, 22899, 23113, 22885, 22885, 22885, 22885, 22885],
-    "P:edit:wtpos:px": "d68781ee7f123374",
+    "P:edit:wtpos:px": "07d6644ee69e4e28",
     "P:edit:wttable": [5037, 224089, 23021, 1004378, 979013, 976604, 167614, 929289, 979015],
-    "P:edit:wttable:px": "01f213bed138ddc1",
+    "P:edit:wttable:px": "b1efd7af80ce5243",
     "P:edit:fxtype": [37142, 222761, 12207, 12233, 12165, 12167, 12153, 12367, 12139],
-    "P:edit:fxtype:px": "13593842d0a0a7af"
+    "P:edit:fxtype:px": "0bbcd5a661d06842"
 }
 # (key, index): (extra instructions, the owner's reason). Pad (0,0)'s Main page (screen 0x18) opened, twice in the tour,
 # and its Filter turned: 2.7's grey needles (LFO 2 on Filter, LFO 3 on Res) are on the glass in every one of these 48

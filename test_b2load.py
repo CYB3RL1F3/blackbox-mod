@@ -383,6 +383,7 @@ check("the payload the suites load is the one this image expects",
 fresh()
 step = []
 e.stub(FILE_STEP, lambda: step.append(tuple(uc.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3))))
+e.w32(0x2401F508 + 0x124, e.r32(0x2401F508 + 0x120) + 1)      # a command is asked for (none: bigproj.c returns, as stock's own first look)
 e.call("file_step", 0x2401F508, 0x11, 0x22, 0x33, count=400_000_000)
 check("file_step runs the loader, then stock's step with its argument", [s[0] for s in step] == [0x2401F508] and card.opens == 1,
       (step, card.opens))

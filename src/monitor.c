@@ -60,6 +60,7 @@
 #include "j3.h"
 #include "monitor.h"
 #include "gridorder.h"
+#include "pgm.h"
 #include "padshape.h"
 
 #define FN(addr) ((addr) | 1u)
@@ -82,6 +83,8 @@ typedef void (*row_add_fn)(void *list, int id, int value);
 #define MON_OFF 0x80u                /* struct mon .hot: Monitoring Off (the GUI writes it, the audio side reads it) */
 #define ROW_HEADPHONE 0xba           /* Tools Main's first row (patches/master.py) ... */
 #define ROW_THEME 0x144              /* ... and its last (theme.c) */
+#define ROW_GLOBAL_IN 0x76           /* Tools MIDI's first row ... */
+#define ROW_LIVE 0x1f0               /* ... and its last (live.h) */
 
 #define GUI_PTR (*(uint8_t *const volatile *)0x24002e6cu)
 #define GUI_BAR 0x450u               /* GUI + 0x280 the holder, + 0x3c its status bar, + 0x194 the progress box */
@@ -260,7 +263,7 @@ static inline __attribute__((always_inline)) int mon_on(void)
 /* chopmode_b2.c chop_rows_page, a page other than 1 (bank 2 live): Tools Main's rows (Headphone first, Theme last) get
    Monitoring and Clips Order (gridorder.c) after them; any other page is left as it is. Monitoring's row shows the state
    the readout uses (mon_on: 1 for any value but 0), so a hand-edited value (-1, 2, 7) reads On on both; a turn writes 0
-   or 1 as before */
+   or 1 as before. Tools MIDI's (Global In first, Live Mode last) get PGM Out and PGM Ch (pgm.c, 2.12) */
 void mon_rows(void *list)
 {
     const uint32_t *l = (const uint32_t *)list;
@@ -268,6 +271,8 @@ void mon_rows(void *list)
     if (n && *(const uint16_t *)(l + 1) == ROW_HEADPHONE && *(const uint16_t *)(l + 1 + 3u * (n - 1u)) == ROW_THEME) {
         fw_row_add(list, P_MON, mon_on());
         gord_row(list);
+    } else if (n && *(const uint16_t *)(l + 1) == ROW_GLOBAL_IN && *(const uint16_t *)(l + 1 + 3u * (n - 1u)) == ROW_LIVE) {
+        pgm_rows(list);
     }
 }
 

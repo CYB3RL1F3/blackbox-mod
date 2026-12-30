@@ -29,7 +29,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 #include "savexml.inc"
 

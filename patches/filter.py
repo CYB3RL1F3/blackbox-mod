@@ -2,7 +2,7 @@
 import os
 import struct
 
-from thumb import ROOT, bl, symbols
+from thumb import ROOT, bl, symbols, word
 
 sym = symbols(os.path.join(ROOT, "out", "cave.elf"))
 
@@ -54,6 +54,10 @@ PATCHES = [
      struct.pack("<11H", 0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA0, 0x6A, 0xF5)),            # Slicer
     (0x080EF360, struct.pack("<11H", 0xDB, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5, 0, 0, 0),
      struct.pack("<11H", 0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0xA1, 0x6A, 0xF5)),            # Clip
+    # Granular pads, both copies (2.12): Insert and Input at the same place, under Saturation (stock gives them no Interp);
+    # Color goes on after them (patches/padcolour.py). The engine is a Sample pad's: insert.c's hooks are in their pad process
+    *[(at, struct.pack("<10H", 0xDB, 0x93, 0x95, 0x62, 0xC4, 0x6A, 0xD0, 0xF5, 0, 0),
+       struct.pack("<10H", 0xDB, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0x6A, 0xD0, 0xF5)) for at in (0x080EF630, 0x080EF090)],
     # Clip pads, page 1 (POS): "Stretch:" (0x14c, src/stretch.c) under Sync, in both copies of the tables
     (0x080EF990, struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0), struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0x14C)),
     (0x080EF288, struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0), struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0x14C)),
@@ -67,4 +71,30 @@ PATCHES = [
     # writes. stretch_dsp.c (a Slicer slice's Direction) marks a note's first read in +0x3f (stretch.h SEG_MARK)
     (0x08065318, bytes.fromhex("82f86cc0"), bytes.fromhex("c2f86cc0")),   # strb.w ip, [r2, #108] -> str.w (ip = 0)
     (0x080656D4, bytes.fromhex("81f86c30"), bytes.fromhex("c1f86c30")),   # strb.w r3, [r1, #108] -> str.w (r3 = 0)
+    # a Loop None note's end (FUN_08056f0c, 2.11: src/revmod.c turns a note while it sounds): which end it is comes from the way
+    # the note goes (voice + 0x24, 1 = forwards), not from its pad's Reverse (pad + 0x10c). A note keeps the way its pad's
+    # Reverse gave it at its start, so the two say the same (each the other's opposite: the branches are turned round) unless
+    # Reverse was changed meanwhile: that note was cut there, and now plays on. Same instruction count. Also without bank 2
+    (0x08056F48, bytes.fromhex("96f80c11"), bytes.fromhex("95f82410")),   # ldrb.w r1, [r6, #268] -> [r5, #36]
+    (0x08056F4E, bytes.fromhex("e9b9"), bytes.fromhex("e9b1")),           # cbnz r1 -> cbz r1
+    (0x08056F62, bytes.fromhex("96f80c31"), bytes.fromhex("95f82430")),   # ldrb.w r3, [r6, #268] -> [r5, #36]
+    (0x08056F6A, bytes.fromhex("1bbb"), bytes.fromhex("1bb3")),           # cbnz r3 -> cbz r3
+    (0x08056F80, bytes.fromhex("96f80c11"), bytes.fromhex("95f82410")),   # ldrb.w r1, [r6, #268] -> [r5, #36]
+    (0x08056F8A, bytes.fromhex("e1d0"), bytes.fromhex("e1d1")),           # beq -> bne
 ]
+
+# A pitched stereo Clip / Slicer segment (2.10): the reader FUN_080662e4 ran its kernel FUN_080603ec twice, the left channel
+# (@0x080663ec) then the right (@0x08066404). In place, in those calls' own 62 bytes (0x080663cc..0x0806640a, nothing jumps
+# into them), no byte of the cave:
+#   bl b2_live; cbz r0, 1f; vmov s0, s16; mov r0, sp; mov r1, r6; ldr r3, =clip_pair_b2; blx r3; b 0x08066390
+#                                                                 both in one pass, off this frame: src/resample_b2.c
+#   1: ldr r3, [sp, #80]; ldr r3, [r3]; str r3, [sp, #36]; ldr r2, [sp, #24]; ldr r4, [sp, #72]; strd r2, r4, [sp]
+#   vmov s0, s16; ldr r0, [sp, #16]; mov r1, r6; add r2, sp, #32; add r3, sp, #36; bl 0x080603ec    stock's left call
+#   ldr r5, [sp, #28]; ldr r4, [sp, #20]; b 0x0806637a          the right: the one-channel path's call, the same arguments
+# (the left call's count of samples used, [sp, #32], is no longer set first: the kernel writes it and never reads it).
+# test_resample.py runs both halves against stock's bytes.
+_stock = open(os.path.join(ROOT, "firmware", "BLACKBOX-3.1.9.bin"), "rb").read()
+PATCHES.append((0x080663CC, _stock[0x080663CC - 0x08040000:0x0806640A - 0x08040000],
+                bl(0x080663CC, sym["b2_live"])
+                + bytes.fromhex("30b1b0ee480a684631460a4b9847d7e7149b1b680993069a129ccde90024b0ee480a0498314608aa09abf9f7f7ff"
+                                "079d059cbae7") + word(sym["clip_pair_b2"] | 1) + bytes.fromhex("00bf")))

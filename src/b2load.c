@@ -39,7 +39,7 @@
  */
 #include "b2.h"
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 typedef int (*f_open_fn)(void *file, const char *path, unsigned mode);
 typedef int (*f_read_fn)(void *file, void *to, unsigned bytes, unsigned *got);
 typedef int (*f_close_fn)(void *file);

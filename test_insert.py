@@ -129,6 +129,9 @@ pages = {"Sample": 0x080EFD38, "Multisample": 0x080EFBD0, "Slicer": 0x080EF900, 
 rows = {k: struct.unpack_from("<4H", img, a - BASE) for k, a in pages.items()}
 check("every pad type's Conf list reads Saturation, Fidelity, Insert, Input",
       all(v == (0xDB, 0xF1, 0x1B6, 0x1C7) for v in rows.values()), rows)
+gran = [struct.unpack_from("<4H", img, a - BASE) for a in (0x080EF630, 0x080EF090)]
+check("... a Granular pad's, both copies, Saturation, Insert, Input (2.12; stock gives it no Interp / Fidelity)",
+      gran == [(0xDB, 0x1B6, 0x1C7, 0x93)] * 2, gran)
 check(f"the image is one the SD installer takes ({len(img)} of at most 785651 bytes, the most it is proven to take: "
       "test_imagesize.py)", len(img) <= 785651)
 

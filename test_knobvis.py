@@ -59,7 +59,7 @@ Checked:
     loop, not to the sample). In every frame the text the widget draws, and the text last drawn on the screen, are stock's text of
     the value the engine plays then: its own sum of the parameter (hooked, or stock's sum of the engine's object where it
     sums at a note only) and, for the four of Pos, the int its pad holds; the Pos and the Conf page each opened from stock's
-    own rows; cyan while it is not the setting. The take
+    own rows, the Conf page's list gone to Pan; cyan while it is not the setting. The take
     alone, with Pitch bend on top, while the knob is turned over it (the hand, then the take again), the slots at Amount
     50 % and 0 (the four of Pos play their ints at any Amount), LFO 2 on one of them (no hand: not in the number), stopped
     (the settings). The LIVE REC slots taken off the engine's object while the lane says it plays (nothing but the setting
@@ -1338,10 +1338,12 @@ def fill_model(v):
     return int(np.float32(np.float32(v) - np.float32(0)) / np.float32(1000.0) * np.float32(BAR_H))
 
 
-# the audio side's y: lfo_gain's sum at its vmul (s0 = y, before x log2(10) / 500), keyed by the send (r2 at its entry)
+# the audio side's y: lfo_gain's sum at its first vmul onto itself (sN = y, before x log2(10) / 500; the compiler picks N),
+# keyed by the send (r2 at its entry)
 LG = e.sym["lfo_gain"] & ~1
 _md = __import__("capstone").Cs(__import__("capstone").CS_ARCH_ARM, __import__("capstone").CS_MODE_THUMB + __import__("capstone").CS_MODE_MCLASS)
-LG_MUL = next(i.address for i in _md.disasm(bytes(uc.mem_read(LG, 0x200)), LG) if i.mnemonic == "vmul.f32" and i.op_str.startswith("s0, s0,"))
+LG_MUL, LG_Y = next((i.address, int(i.op_str.split(",")[0][1:])) for i in _md.disasm(bytes(uc.mem_read(LG, 0x200)), LG)
+                    if i.mnemonic == "vmul.f32" and len(set(i.op_str.replace(" ", "").split(",")[:2])) == 1)
 AY = {"sb": None, "y": {}, "pad": {}, "v": {}}
 
 
@@ -1351,7 +1353,7 @@ def _lg_in(uc_, a, sz, _):
         pad = AY["pad"][AY["sb"]] = uc_.reg_read(fwrig.arm_const.UC_ARM_REG_R3) & 0xFFFFFFFF
         AY["v"][AY["sb"]] = u.u32(pad + 0x2C)
     elif AY["sb"] is not None:
-        AY["y"][AY["sb"]] = uc_.reg_read(UC_ARM_REG_S0) & 0xFFFFFFFF
+        AY["y"][AY["sb"]] = uc_.reg_read(UC_ARM_REG_S0 + LG_Y) & 0xFFFFFFFF
         AY["sb"] = None
 
 
@@ -2265,9 +2267,19 @@ def k4_look(frames, act=None, keys=None, cases=K4C):
                     u.e.w32(k, 0x080F0C88)
         u.screen(c, scr, 3)
         vw = u.view()
+        turn = 0x32, 0, TAG_MSG, 1, 0, 0, 0
         if scr == 0x19 and pids == [0x4E]:     # K5: the Slice row, below the page's first ones: the encoder down to it
             for _ in range(8):
-                uc.mem_write(SCRATCH + 0xA00, struct.pack("<HHIHHHHhH", 0x32, 0, TAG_MSG, 1, 0, 0, 0, 400, 0) + bytes(12))
+                uc.mem_write(SCRATCH + 0xA00, struct.pack("<HHIHHHHhH", *turn, 400, 0) + bytes(12))
+                assert s.call(0x080B91CC, vw, SCRATCH + 0xA00)[0], s.b.crashes
+                u.steps(1)
+        if scr == 0x1C:                        # the Pan row picked, so seen (a Granular pad's too is below the page's first ones, 2.12)
+            to = next(i for i in range(48) if u.u32(vw + 0xE70 + i * 0x328 + 0x14) == 0x62)
+            for _ in range(40):
+                at = u.u32(vw + 0xD50 + 0x986C)
+                if at == to:
+                    break
+                uc.mem_write(SCRATCH + 0xA00, struct.pack("<HHIHHHHhH", *turn, 400 if at < to else -400, 0) + bytes(12))
                 assert s.call(0x080B91CC, vw, SCRATCH + 0xA00)[0], s.b.crashes
                 u.steps(1)
         if scr == 0x2E:

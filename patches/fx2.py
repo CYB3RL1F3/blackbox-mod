@@ -1,7 +1,7 @@
 """Reverb slot effect selector (Type: Plate / Room) and the Room algorithm (see src/fx2.c). Apply together with `cave`."""
 import os
 
-from thumb import ROOT, bl, symbols
+from thumb import ROOT, bl, symbols, word
 
 sym = symbols(os.path.join(ROOT, "out", "cave.elf"))
 
@@ -41,3 +41,21 @@ PATCHES += [
     (0x080630EE, bl(0x080630EE, 0x0806A484), bytes.fromhex("416100bf")),   # str r1, [r0, #0x14]; nop
     (0x08063154, bl(0x08063154, 0x0806A488), bl(0x08063154, 0x0806A492)),  # the process, 10 bytes on
 ]
+
+# The reverb's resampler object, FUN_08075b94 (2.10): one call takes the send down to 29.8 kHz (one channel), one takes the
+# wet back up to 48 kHz (two channels, one after the other, about 1 % of a block). In place, in the function's own 260 bytes
+# (0x08075b94..0x08075c98), no byte of the cave:
+#   push {r0-r4, lr}; bl b2_live; cbz r0, 1f; pop.w {r0-r4, lr}; ldr.w pc, =rs_obj_b2       bank 2 does the whole call:
+#   1: pop.w {r0-r4, lr}                                                                       src/resample_b2.c
+#   then stock's function, instruction for instruction, but for the two calls of its two-channel path
+#   (0x08075bd2..0x08075c34: 98 bytes, now 60): the frame count asked once (FUN_0804d8e8 only reads it) and left in the
+#   stack for both calls, the second call's counter not cleared first (FUN_08060490 clears it at once).
+# test_resample.py runs both halves against stock's bytes.
+_rs = [bytes.fromhex("1fb5"), bl(0x08075B96, sym["b2_live"]),
+       bytes.fromhex("18b1bde81f40dff8e0f0bde81f402de9f04300f10807044691b0154638460026d8f781f9637ed4f80c800996002b39d00baa0aa9"
+                     "3846cde90a66d7f7f4fe0daa0ca92846cde90c66d7f7edfe2846d7f77efe019063680e930c9b009394ed000a0a98414609aa0eab"
+                     "eaf7f3fb63680e930d9b00930fab029394ed000a0b98414609aa0eabeaf737fc0f992846d7f753fe0e9b636038460999d8f7bbf9"
+                     "012011b0bde8f08338460593d7f75ffe059bb4ec010a814628460f938ded050ad7f76dfe06462846d7f743fe0faa414623460292"
+                     "09aa9ded050acde900604846eaf70bfc0f992846d7f727fed4e7"),
+       word(sym["rs_obj_b2"] | 1), bytes.fromhex("00bf") * 8]
+PATCHES.append((0x08075B94, _stock[0x08075B94 - 0x08040000:0x08075C98 - 0x08040000], b"".join(_rs)))

@@ -8,6 +8,7 @@ from padcolour import PATCHES as PADCOLOUR   # pad / sequence colours and names 
 from live import PATCHES as LIVE             # Live Mode, upstream PR #31 (patches/live.py)
 from fxsend import PATCHES as FXSEND         # the FX button's page order, the FX sends' modulation (patches/fxsend.py)
 from fx34 import PATCHES as FX34             # FX3 / FX4: rows 3 / 4's defaults before a preset's values (patches/fx34.py)
+from bigproj import PATCHES as BIGPROJ       # a project too big for the memory: read in pieces (patches/bigproj.py)
 from pixels import PATCHES as PIXELS         # stock's outline / line / glyph draws without a call per pixel (patches/pixels.py)
 
 STOCK_END = 0x080F1E78
@@ -30,6 +31,8 @@ _sym = symbols(os.path.join(ROOT, "out", "cave.elf"))
 # Stock's dead preset writer and its helpers, reused for our code (src/cave.ld.in DEAD1 / DEAD2, test_deadcode.py).
 _STOCK = open(os.path.join(ROOT, "firmware", "BLACKBOX-3.1.9.bin"), "rb").read()
 _DEAD = [(0x08095328, 0x5E8, "dead1.bin"), (0x08096754, 0x380, "dead2.bin")]
+_DEAD += [(int(_l[1], 16), int(_l[2], 16), _l[0] + ".bin")            # the smaller pieces: src/dead.list, test_deadmore.py
+          for _l in map(str.split, open(os.path.join(ROOT, "src", "dead.list"))) if _l and _l[0].startswith("dead")]
 _DEAD_PATCHES = []
 for _at, _room, _name in _DEAD:
     _code = open(os.path.join(ROOT, "out", _name), "rb").read()
@@ -40,4 +43,4 @@ for _at, _room, _name in _DEAD:
 PATCHES = [
     *[(a, struct.pack("<I", 0x080CF290), struct.pack("<I", _sym["fw_version"])) for a in VERSION_REFS],
     (STOCK_END, b"", open(os.path.join(ROOT, "out", "cave.bin"), "rb").read()),
-] + SAVEXML + PADCOLOUR + LIVE + FXSEND + FX34 + PIXELS + _DEAD_PATCHES
+] + SAVEXML + PADCOLOUR + LIVE + FXSEND + FX34 + PIXELS + BIGPROJ + _DEAD_PATCHES

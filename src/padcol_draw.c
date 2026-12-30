@@ -69,10 +69,17 @@ int padcol_label(unsigned colour, int playing)
    name_get asks it too. */
 int store_last(const void *store, unsigned id)
 {
-    const uint8_t *e = *(const uint8_t *const *)((const uint8_t *)store + 4);
-    for (unsigned n = *(const uint16_t *)((const uint8_t *)store + 0xa); n--;)
-        if (*(const uint16_t *)(e + 8 * n) == id)
-            return *(const int32_t *)(e + 8 * n + 4);
+    const uint8_t *const base = *(const uint8_t *const *)((const uint8_t *)store + 4);
+    const unsigned n = *(const uint16_t *)((const uint8_t *)store + 0xa);
+    const uint8_t *e = base + 8 * n;
+    if ((n & 1u) && *(const uint16_t *)(e -= 8) == id)
+        return *(const int32_t *)(e + 4);
+    while (e != base) {                     /* two at a time: a pad may hold Main+'s settings behind these (padfx.c) */
+        if (*(const uint16_t *)(e - 8) == id)
+            return *(const int32_t *)(e - 4);
+        if (*(const uint16_t *)(e -= 16) == id)
+            return *(const int32_t *)(e + 4);
+    }
     return 0;
 }
 

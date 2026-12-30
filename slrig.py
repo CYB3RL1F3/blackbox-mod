@@ -1,7 +1,8 @@
-"""The rig of test_saveload.py and test_slorder.py (CYBER2.8, .clip and .seq files): the firmware booted (fwrig.py), an exFAT
+"""The rig of test_saveload.py, test_slorder.py and test_grpfile.py (.clip and .seq files; 2.10: the groups): the firmware booted (fwrig.py), an exFAT
 card behind its own FatFs (cardrig.py), and stand-ins, compiled here, in the place of clipfile.c's and seqfile.c's functions
 (saveload.h): cf_write / sf_write print CTL.cells <cell>s with fragxml.c, cf_read / sf_read read them with stock's reader,
-cf_begin .. answer what CTL says; every call is counted. slu_frame is left out (it would take the results)."""
+cf_begin .. answer what CTL says; every call is counted. clipgrp.c's and seqgrp.c's (2.10) are answered the same way from a second
+such block, CTL2: setc(group=1, ...), getc(..., group=1). slu_frame is left out (it would take the results)."""
 import os
 import re
 import struct
@@ -20,10 +21,11 @@ T0, FAILS = time.time(), []
 STAMP = lambda: f"  ({time.time() - T0:.0f} s)" if os.environ.get("SL_TIME") else ""  # noqa: E731
 DISK, APP, J3_WT = fwrig.DISK_OBJ, fwrig.APP, 0x40
 CMD = 0x1A
-OK, WAIT, BUSY, ROOM, CARD, FULL, BAD, WAV, ZONES = range(9)
-CLIP, SEQ, SAVE, LOAD = 0, 1, 0, 1
+OK, WAIT, BUSY, ROOM, CARD, FULL, BAD, WAV, ZONES, EXISTS, SOME = range(11)
+CLIP, SEQ, CLIPS, SEQS = range(4)
+SAVE, LOAD = 0, 1
 SL_BYTES = int(re.search(r"#define SL_BYTES (0x[0-9a-f]+)u", open("src/saveload.h").read()).group(1), 16)
-BLOB, CTL, SCR = 0x72000000, 0x72008000, 0x72009000
+BLOB, CTL, CTL2, SCR = 0x72000000, 0x72008000, 0x72008400, 0x72009000
 G_END = 0x7200FF00                       # (not emu.py's RET: a block translated without an end there would not end later)
 
 STANDIN = r"""
@@ -35,7 +37,9 @@ struct ctl {
     unsigned cells, longval, read_cells, read_sum, active[2];
     char path[256];
 };
-#define C ((volatile struct ctl *)CTL)
+#define C0 ((volatile struct ctl *)CTL)
+#define C ((volatile struct ctl *)(CTL + (kind >> 1) * 0x400))    /* a group's: CTL2 */
+#define k (kind & 1)
 #define fx_open ((void (*)(void *, const char *))(A_fx_open | 1))
 #define fx_close ((void (*)(void *))(A_fx_close | 1))
 #define fx_int ((void (*)(void *, const char *, int32_t))(A_fx_int | 1))
@@ -45,11 +49,11 @@ struct ctl {
 #define fx_sequence ((void (*)(void *, uint8_t *, int, int, int, int))(A_fx_sequence | 1))
 #define FN(a) ((a) | 1u)
 #define P(x) ((char *)0x72008800 + (x))
-static int snap(int k, unsigned id) { C->snaps[k]++; C->id[k] = id; return C->snap_ret[k]; }
-static void put(void *prn, int k)
+static int snap(int kind, unsigned id) { C->snaps[k]++; C->id[k] = id; return C->snap_ret[k]; }
+static void put(void *prn, int kind)
 {
     C->writes[k]++;
-    for (unsigned i = 0; i < C->cells; i++) {
+    for (unsigned i = 0; i < C0->cells; i++) {
         fx_open(prn, "cell");
         fx_int(prn, "row", (int)(i * 7919u) - 5);
         fx_int(prn, "column", (int)i);
@@ -62,17 +66,17 @@ static void put(void *prn, int k)
         fx_close(prn);
         fx_close(prn);
     }
-    if (C->longval) {
+    if (C0->longval) {
         char *v = (char *)0x7200a000;
-        for (unsigned i = 0; i < C->longval; i++)
+        for (unsigned i = 0; i < C0->longval; i++)
             v[i] = i % 449 == 448 ? '\'' : (char)('A' + i % 26);
-        v[C->longval] = 0;
+        v[C0->longval] = 0;
         fx_open(prn, "modsource");
         fx_str(prn, "src", v);
         fx_close(prn);
     }
 }
-static int get(const char *path, int k)
+static int get(const char *path, int kind)
 {
     uint32_t doc[0x16c / 4 + 1];
     unsigned n = 0, sum = 0, i;
@@ -104,14 +108,14 @@ static int get(const char *path, int k)
     C->read_sum = sum;
     return ok ? C->read_ret[k] : SL_E_BAD;
 }
-static int begin(int k, unsigned id)
+static int begin(int kind, unsigned id)
 {
     C->begins[k]++;
     C->on[k] = id;
     C->active[k] = C->begin_ret[k] == SL_WAIT;
     return C->begin_ret[k];
 }
-static int frame(int k)
+static int frame(int kind)
 {
     C->frames[k]++;
     if (!C->active[k])
@@ -120,7 +124,7 @@ static int frame(int k)
         C->active[k] = 0;
     return C->frame_ret[k];
 }
-static int cancel(int k)
+static int cancel(int kind)
 {
     C->cancels[k]++;
     if (C->cancel_ret[k] > 0) {           /* a few passes before it lets go */
@@ -134,10 +138,9 @@ int x_cf_snap(unsigned id) { return snap(0, id); }
 int x_sf_snap(unsigned id) { return snap(1, id); }
 void x_cf_write(void *p) { put(p, 0); }
 void x_sf_write(void *p) { put(p, 1); }
-int x_cf_read(const char *p, struct sl_res *r)
+static int missing(int v, struct sl_res *r)
 {
-    int v = get(p, 0);
-    if (v == SL_E_WAV) {
+    if (v == SL_E_WAV || v == SL_SOME) {
         const char *w = "Presets\\Boot\\gone.wav";
         unsigned i = 0;
         for (; w[i]; i++)
@@ -147,6 +150,7 @@ int x_cf_read(const char *p, struct sl_res *r)
     }
     return v;
 }
+int x_cf_read(const char *p, struct sl_res *r) { return missing(get(p, 0), r); }
 int x_sf_read(const char *p, struct sl_res *r) { (void)r; return get(p, 1); }
 int x_cf_begin(unsigned id) { return begin(0, id); }
 int x_sf_begin(unsigned id) { return begin(1, id); }
@@ -154,8 +158,24 @@ int x_cf_frame(void) { return frame(0); }
 int x_sf_frame(void) { return frame(1); }
 int x_cf_cancel(void) { return cancel(0); }
 int x_sf_cancel(void) { return cancel(1); }
-int x_cf_waiting(unsigned id) { return C->active[0] && C->on[0] == id; }
-int x_sf_waiting(unsigned id) { return C->active[1] && C->on[1] == id; }
+int x_cf_waiting(unsigned id) { return C0->active[0] && C0->on[0] == id; }
+int x_sf_waiting(unsigned id) { return C0->active[1] && C0->on[1] == id; }
+int x_cg_snap(unsigned id) { return snap(2, id); }
+int x_sg_snap(unsigned id) { return snap(3, id); }
+void x_cg_write(void *p) { put(p, 2); }
+void x_sg_write(void *p) { put(p, 3); }
+int x_cg_read(const char *p, struct sl_res *r, uint16_t *pass) { return (*pass)++ ? missing(get(p, 2), r) : SL_WAIT; }
+int x_sg_read(const char *p, struct sl_res *r, uint16_t *pass) { (void)r; return (*pass)++ ? get(p, 3) : SL_WAIT; }
+int x_cg_begin(unsigned id) { return begin(2, id); }
+int x_sg_begin(unsigned id) { return begin(3, id); }
+int x_cg_frame(void) { return frame(2); }
+int x_sg_frame(void) { return frame(3); }
+int x_cg_cancel(void) { return cancel(2); }
+int x_sg_cancel(void) { return cancel(3); }
+#define C2 ((volatile struct ctl *)(CTL + 0x400))
+int x_cg_waiting(unsigned id) { return C2->active[0] && id < 0x100; }
+int x_sg_waiting(unsigned id) { return C2->active[1] && id >= 0x100; }
+int x_sg_open(void) { return C2->longval ? (int)C2->longval : SL_OK; }
 /* the same text through stock's printer on an open FIL, as savexml.c prints a project */
 void x_ref(void *fil, unsigned kind)
 {
@@ -191,7 +211,8 @@ void x_pad(void *prn)
     }
 }
 """
-NAMES = [f"{p}f_{n}" for p in "cs" for n in ("snap", "write", "read", "begin", "frame", "cancel", "waiting")]
+NAMES = [f"{p}_{n}" for p in ("cf", "sf", "cg", "sg") for n in ("snap", "write", "read", "begin", "frame", "cancel", "waiting")]
+NAMES += ["sg_open"]
 F = {n: 4 * i for i, n in enumerate(
     "snap_ret.0 snap_ret.1 read_ret.0 read_ret.1 begin_ret.0 begin_ret.1 frame_ret.0 frame_ret.1 cancel_ret.0 cancel_ret.1 "
     "snaps.0 snaps.1 writes.0 writes.1 reads.0 reads.1 begins.0 begins.1 frames.0 frames.1 cancels.0 cancels.1 id.0 id.1 on.0 on.1 "
@@ -235,18 +256,19 @@ for n in NAMES:
 e.stub(S["slu_frame"])
 
 
-def setc(**kw):
+def setc(group=0, **kw):
     for k, v in kw.items():
         for i, x in enumerate(v if isinstance(v, (tuple, list)) else [v]):
-            e.w32(CTL + F[k if k in F else f"{k}.{i}"] , x)
+            e.w32((CTL2 if group else CTL) + F[k if k in F else f"{k}.{i}"] , x)
 
 
-def getc(name, k=None):
-    return e.r32(CTL + F[name if k is None else f"{name}.{k}"])
+def getc(name, k=None, group=0):
+    return e.r32((CTL2 if group else CTL) + F[name if k is None else f"{name}.{k}"])
 
 
 def fresh():
     uc.mem_write(CTL, bytes(0x300))
+    uc.mem_write(CTL2, bytes(0x300))
     setc(cells=20, longval=0)
 
 
@@ -261,8 +283,11 @@ def gui(fn, *a):
     return r - (1 << 32) if r >> 31 else r
 
 
-def save(kind=CLIP, id_=0x12, folder="\\Clips", stem="Bass"):
-    return gui("sl_save", kind, id_, text(SCR, folder), text(SCR + 0x200, stem))
+ASK, KEEP, REPLACE = 0, 1, 2
+
+
+def save(kind=CLIP, id_=0x12, folder="\\Clips", stem="Bass", how=KEEP):
+    return gui("sl_save", kind, id_, text(SCR, folder), text(SCR + 0x200, stem), how)
 
 
 def load(kind=CLIP, id_=0x12, path="\\Clips\\Bass.clip"):
@@ -295,6 +320,22 @@ def finish(limit=60, frames=True):
         if r:
             return r
     raise AssertionError("the request did not end")
+
+
+UNDO1, UNDO2 = "\\Clips\\.undo1.clipgrp", "\\Clips\\.undo2.clipgrp"     # saveload.c undo_file
+
+
+def undo_files():
+    """2.11, the pads a .clip / .clipgrp load is about to replace, written in a pass of the disk task of its own after the read
+    (saveload.c keep_old): name -> text, of those on the card"""
+    t = ON_IT[0].tree()
+    return {k: t[k] for k in (UNDO1, UNDO2) if k in t}
+
+
+def holds(t, pads):
+    """an UNDO file's text is whole and has the live <cell> of these pads (bit row * 4 + col), of no others"""
+    return bool(t) and t.startswith(b"\xef\xbb\xbf<?xml") and t.endswith(b"</document>\n") and re.findall(
+        rb'<cell row="(\d)" column="(\d)" layer="0"', t) == [(b"%d" % (q >> 2), b"%d" % (q & 3)) for q in range(16) if pads >> q & 1]
 
 
 def state():

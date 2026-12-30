@@ -52,7 +52,7 @@ static inline float fclamp(float x, float lo, float hi)
 }
 #endif
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 extern "C" {
 void bkp_enable(void);
@@ -70,6 +70,9 @@ int fxout_list(void *list, const void *store, int which);
 void fxout_before_build(void);
 void fxout_after_build(uint8_t *screen);
 int fxout_tap(const uint16_t *msg);
+void slu_fx_menu(const uint8_t *view);                    /* saveload_ui.c, bank 2: FILE, the tab beside OUT */
+int slu_fx_asks(void);
+#define FXF_CLEAR 0x211f0c1eu                            /* fxfile.h: this 0x66 follows a file's LOAD or its UNDO */
 void confetti_block(void *state, float *rev, int16_t *a, int16_t *b, uint32_t half, const struct confetti_params *p, float bpm,
                  const float *il, const float *ir, float *ol, float *orr, int n, int fresh);
 void relapse_block(uint8_t *state, int16_t *a, int16_t *b, uint32_t half, const void *store, float bpm,
@@ -431,6 +434,7 @@ static void slot_out(uint8_t *obj, void *bus, const float *wl, const float *wr, 
     }
 }
 
+#define fw_filt_rest ((void (*)(uint8_t *))FN(0x080601f8))    /* a filter's four floats to 0 */
 /* One chunk of the type-change clear: words [k * CLR_WORDS, (k + 1) * CLR_WORDS) of the three lines taken end to end.
    Returns 1 when that was the last; then the lines' positions are reset as stock's clear (FUN_0806aac0) does. */
 static int clear_chunk(uint8_t *obj, uint32_t k)
@@ -457,6 +461,8 @@ static int clear_chunk(uint8_t *obj, uint32_t k)
         line[1] = line[4];
         line[2] = line[3] = 0;
     }
+    fw_filt_rest(obj + 0xb0);            /* the delay's own filter, left and right: it still held the last sound's when the Delay came */
+    fw_filt_rest(obj + 0xc0);            /* back, and let it out as a click (stock clears it so when Filter is switched, @0x08054efe) */
     return 1;
 }
 
@@ -663,15 +669,43 @@ typedef void (*screen_msg_fn)(uint8_t *screen, const uint16_t *msg);
 #define GUI_PTR    0x24002e6cu   /* the GUI task's object pointer (literal @0x08043e54) */
 #define GUI_HOLDER 0x280         /* GUI: current-view holder; +0x38 / +0x39 = redraw / full redraw wanted */
 
+/* A rebuild hides the slots the new type does not use, but hidden widgets are only skipped, not erased: going
+ * Room -> Plate left four bare knob arcs on the right (the 3.1.n photo). Ask for the full clear + redraw the GUI
+ * does on a screen switch (FUN_080ab4fc sets the same two flags; FUN_0808b2d0 consumes them next frame). */
+static __attribute__((noinline)) void fx_screen_clear(void)
+{
+    uint8_t *gui = *(uint8_t *volatile *)GUI_PTR;
+    if (gui) {
+        gui[GUI_HOLDER + 0x38] = 1;
+        gui[GUI_HOLDER + 0x39] = 1;
+    }
+}
+
+/* message 0x66, all of its other fields 0. Word by word: as an array's "= {0x66}" it was a call of memset, byte by byte */
+struct rebuild {
+    uint16_t type, r0;
+    uint32_t a, b, c, d, e, f, g;
+};
+static void rebuild_msg(struct rebuild *m)
+{
+    m->type = 0x66;
+    m->r0 = 0;
+    m->a = m->b = m->c = m->d = m->e = m->f = m->g = 0;
+}
 
 void fx_screen_msg(uint8_t *screen, const uint16_t *msg)
 {
+    if (msg && msg[0] == 0x32 && b2_live() && slu_fx_asks())
+        return;                              /* FILE's menu is over the knobs */
     const int build = msg && (msg[0] == 0x66 || msg[0] == 0x67);
     if (build)
         fxout_before_build();
     fw_screen_msg(screen, msg);
-    if (build)
+    if (build) {
         fxout_after_build(screen);           /* the OUT tab, or the empty tab back on a page that is not an effect's */
+        if (msg[0] == 0x66 && ((const uint32_t *)msg)[5] == FXF_CLEAR)
+            fx_screen_clear();               /* (the Type may be another) */
+    }
     if (!msg || msg[0] != 0x32)
         return;
     uint8_t *view = screen + 0x450;
@@ -682,20 +716,14 @@ void fx_screen_msg(uint8_t *screen, const uint16_t *msg)
     if (id != P_TYPE && id != P_FX2_TYPE && id != P_COMP_MODEL && id != P_MASTER_FX && id != 0x1b6)
         return;                          /* the master pages (master.c) and a pad's insert page (0x1b6 = its Type,
                                             insert.c) also show per-type knobs */
-    uint16_t rebuild[16] = {0x66};
+    struct rebuild m;
+    rebuild_msg(&m);
     DROP_GUI(30, id & 0xffu);                /* GUI: into stock's handler a second time, from inside its own 0x32 */
     fxout_before_build();
-    fw_screen_msg(screen, rebuild);
+    fw_screen_msg(screen, &m.type);
     fxout_after_build(screen);
     DROP_GUI(31, id & 0xffu);                /* GUI: it came back out */
-    /* The rebuild hides the slots the new type does not use, but hidden widgets are only skipped, not erased: going
-     * Room -> Plate left four bare knob arcs on the right (the 3.1.n photo). Ask for the full clear + redraw the GUI
-     * does on a screen switch (FUN_080ab4fc sets the same two flags; FUN_0808b2d0 consumes them next frame). */
-    uint8_t *gui = *(uint8_t *volatile *)GUI_PTR;
-    if (gui) {
-        gui[GUI_HOLDER + 0x38] = 1;
-        gui[GUI_HOLDER + 0x39] = 1;
-    }
+    fx_screen_clear();
 }
 
 /*
@@ -708,15 +736,17 @@ typedef int (*child_msg_fn)(uint8_t *screen, const uint16_t *msg);
 
 int fx_screen_child(uint8_t *screen, const uint16_t *msg)
 {
+    if (msg && msg[0] - 1u < 2u && *(const uint32_t *)(msg + 6) == 0x7e02u && b2_live()) {
+        if (msg[0] == 2)                      /* FILE, released: as the SAVE, LOAD and UNDO buttons elsewhere */
+            slu_fx_menu(screen);
+        return 0;
+    }
     if (!fxout_tap(msg))
         return fw_screen_child(screen, msg);
-    uint16_t rebuild[16] = {0x66};
-    fx_screen_msg(screen, rebuild);           /* a rebuild keeps the page; only an open drops it (fxout_open) */
-    uint8_t *gui = *(uint8_t *volatile *)GUI_PTR;
-    if (gui) {                                /* the full clear + redraw: the two pages have different knob counts */
-        gui[GUI_HOLDER + 0x38] = 1;
-        gui[GUI_HOLDER + 0x39] = 1;
-    }
+    struct rebuild m;
+    rebuild_msg(&m);
+    fx_screen_msg(screen, &m.type);           /* a rebuild keeps the page; only an open drops it (fxout_open) */
+    fx_screen_clear();                        /* the two pages have different knob counts */
     return 0;
 }
 

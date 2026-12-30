@@ -23,7 +23,7 @@
  */
 #include <stdint.h>
 
-#define FN(addr) ((addr) | 1u)
+#include "stock.h"
 
 typedef void (*view_fn)(uint8_t *view, uint8_t *arg);
 typedef void (*fill_fn)(const int32_t *rect, int colour, void *canvas);

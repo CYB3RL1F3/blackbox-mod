@@ -8,15 +8,16 @@ never ran master_alloc) it works the answer out as before.
 Checked, on the image, bank 2 and stock (disassembly, every halfword a decode start, constants followed through
 registers): every store that can reach RCC_AHB4ENR, RCC_C1_AHB4ENR or PWR_CR1 reads the register and ORs bits in (none
 clears BKPRAMEN or DBP); the only stores that reach PRISM_MEM / PRISM_CHECK (0x38800f70..77) and the cache word
-(0x2405ff54..57) are master_alloc's; only master_block loads the cache word; stock never touches 0x2405ff54..5f (its
-heap ends there).
+(0x2405ff54..57) are master_alloc's; only master_block loads the cache word, and since 2.10 its bank-2 copy
+master_block_b2 (padshape.c, which read an RCC register and two backup SRAM words at every call); stock never touches
+0x2405ff54..5f (its heap ends there).
 A module rig: the cache 0 = the old path (bkp_enable, then the check: valid, bad check, out of range, clock off); the
 cache set = its value in exactly four instructions, no device read, no backup SRAM read; master_alloc stores what
 prism_mem() reads back (also 0 when the block it got fails the check). The cache 0 runs od.c's bkp_enable inline and
 falls into prism_mem: against od.c's bkp_enable then prism_mem, in 16 cases (4 blocks x BKPRAMEN x DBP), the same
 device and backup SRAM accesses in the same order, the same r0-r3, r12 kept, no stack, and at least 2 instructions
 fewer than 2.6's master_block (pinned; module rigs never run master_alloc, so test_loops and the other module suites
-measure this path). master_register makes the same 34 calls as 2.6 (its VHS lines became a loop: bytes for the above).
+measure this path). master_block_b2: the cache set = its value, one load, no device or backup SRAM read; 0 = 2.9's answer. master_register makes the same 34 calls as 2.6 (its VHS lines became a loop: bytes for the above).
 The whole firmware (fwrig.Sim, FZ + DN), bank 2 paired and not: the boot runs master_alloc (in main) before any other
 mod code; a project with eight sample pads playing KEYS sequences, an insert, the clipper and FX sends, loaded twice,
 the Master FX switched Off / VHS / Prism / Tape / Off while it plays. At every master_block return the value is what
@@ -82,6 +83,7 @@ def fn_range(name):
 
 MA = fn_range("master_alloc")
 MB = fn_range("master_block")
+MB2 = fn_range("master_block_b2")
 
 
 # ---- static: stores through constants, in stock, the image and bank 2 ------------------------------------------------
@@ -189,7 +191,10 @@ for name, blob, base in BLOBS:
     hits = scan(blob, base, CACHE, hi)
     st = sorted(a for a, r in hits.items() if r[0] == "st")
     ld = sorted(a for a, r in hits.items() if r[0] == "ld")
-    if name == "image":
+    if name == "bank 2":
+        check("the cache word in bank 2: no store, one load, in master_block_b2", not st and len(ld) == 1 and MB2[0] <= ld[0] < MB2[1],
+              ([hex(a) for a in st], [hex(a) for a in ld]))
+    elif name == "image":
         check("the cache word: one store, in master_alloc; one load, in master_block; nothing else reaches 0x2405ff54..57",
               len(st) == 1 and MA[0] <= st[0] < MA[1] and len(ld) == 1 and MB[0] <= ld[0] < MB[1], ([hex(a) for a in st], [hex(a) for a in ld]))
     else:
@@ -291,6 +296,21 @@ e.w32(CACHE, 0xC0123450)
 got = mb()
 check("cache set: its value, in 4 instructions, no device read, no backup SRAM read", got == 0xC0123450 and NI[0] == 4 and DEV[0] == 0 and BKR[0] == 0,
       (hex(got), NI[0], DEV[0], BKR[0]))
+# bank 2's copy (2.10): the cache set = its value and nothing else read; the cache 0 = what it answered up to 2.9 (the backup SRAM
+# words while their clock is on, 0 while it is off: it turns nothing on)
+bad2 = []
+for cache in (0xC0123450, BLK, 0):
+    for label, m, c in (("valid", BLK, BLK ^ PKEY), ("check word wrong", BLK, 0x12345678), ("under SDRAM", 0x24000000, 0x24000000 ^ PKEY),
+                        ("too high for its size", 0xC4000000 - PSIZE, (0xC4000000 - PSIZE) ^ PKEY)):
+        for rcc in (BKPRAMEN, 0):
+            e.w32(CACHE, cache); e.w32(PMEM, m); e.w32(PCHECK, c); e.w32(RCC_AHB4ENR, rcc); e.w32(PWR_CR1, 0)
+            n, tr, regs, _ = traced("master_block_b2")
+            want = cache or (valid(m, c) if rcc else 0)
+            if regs[0] != want or (cache and (tr or n > 6)) or any(t[0] == "w" for t in tr) or e.r32(RCC_AHB4ENR) != rcc or e.r32(PWR_CR1):
+                bad2.append((hex(cache), label, rcc, hex(regs[0]), n, tr[:3]))
+check("bank 2's master_block_b2: the cache set = its value in at most 6 instructions, no device or backup SRAM read; the cache 0 = "
+      "2.9's answer (4 block cases x BKPRAMEN on / off), nothing written", not bad2, bad2[:3])
+e.w32(CACHE, 0xC0123450)
 ALLOC = []
 
 

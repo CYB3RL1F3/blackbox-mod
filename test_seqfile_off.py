@@ -26,10 +26,10 @@ def go(live):
     u.param(T, 0xC0, 1)
     u.step(200)
     was = u.cell(T)
-    u.grid_button(T, 0x174)
+    u.grid_button(T, "CLR")
     u.step(60)
     gone = u.cell(T)
-    u.grid_button(T, 0xD4)
+    u.grid_button(T, "UNDO")
     u.step(160)
     return u.log, was, gone, u.cell(T), u.engine(T), entered, n[0]
 
