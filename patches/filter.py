@@ -1,4 +1,4 @@
-"""Pad crunch (Interp list) + 24 dB state-variable filter with resonance drive in place of the stock biquad (see src/filter.c). Apply with `cave`."""
+"""Pad crunch (Interp list) + 24 dB state-variable filter with resonance drive in place of the stock biquad (see filter.c). Apply with `cave`."""
 import os
 import struct
 
@@ -23,7 +23,7 @@ PATCHES = [
     hook(0x080574CE, 0x08055F0C, "voice_read_a"),
     hook(0x080575D2, 0x08055F0C, "voice_read_a"),
     hook(0x08057694, 0x08055F0C, "voice_read_a"),
-    # granular voices (CYBERBOX 2.8, src/gran_thunk.S): the grain renderer, one grain's block, at its one call
+    # granular voices (CYBERBOX 2.8, src/grain/gran_thunk.S): the grain renderer, one grain's block, at its one call
     hook(0x08058086, 0x08057DB8, "gran_grain"),
     # clip / slicer voices: their own reader, replaced for the machine modes (3.1.U)
     hook(0x08066622, 0x080662E4, "clip_read_b"),
@@ -37,7 +37,7 @@ PATCHES = [
     hook(0x080560BC, 0x08061A64, "read_kernel"),
     # pad-mode parameter pages (FUN_08098d40, 5 pages x 36 ids per mode), page 4 = the pad page: Interp right under
     # Saturation (0xdb) on Sample, Multisample, Slicer and Clip (stock had it only on Sample / Multisample, further down),
-    # and under it Insert (0x1b6) and Input (0x1c7, src/insert.c: the pad's insert effect and the live input
+    # and under it Insert (0x1b6) and Input (0x1c7, src/insert/insert.c: the pad's insert effect and the live input
     # played through it); each list grows into its next empty slot(s)
     (0x080EFD38, struct.pack("<12H", 0xDB, 0x93, 0x95, 0x62, 0xA0, 0xC4, 0xF1, 0x6A, 0xD0, 0xF5, 0, 0),
      struct.pack("<12H", 0xDB, 0xF1, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xA0, 0xC4, 0x6A, 0xD0, 0xF5)),      # Sample
@@ -58,7 +58,7 @@ PATCHES = [
     # Color goes on after them (patches/padcolour.py). The engine is a Sample pad's: insert.c's hooks are in their pad process
     *[(at, struct.pack("<10H", 0xDB, 0x93, 0x95, 0x62, 0xC4, 0x6A, 0xD0, 0xF5, 0, 0),
        struct.pack("<10H", 0xDB, 0x1B6, 0x1C7, 0x93, 0x95, 0x62, 0xC4, 0x6A, 0xD0, 0xF5)) for at in (0x080EF630, 0x080EF090)],
-    # Clip pads, page 1 (POS): "Stretch:" (0x14c, src/stretch.c) under Sync, in both copies of the tables
+    # Clip pads, page 1 (POS): "Stretch:" (0x14c, src/stretch/stretch.c) under Sync, in both copies of the tables
     (0x080EF990, struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0), struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0x14C)),
     (0x080EF288, struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0), struct.pack("<5H", 0x8D, 0xD2, 0x47, 0x94, 0x14C)),
     # Slicer pads, page 1 (POS): "Stretch:" in its free last slot, both copies (research/slicer/SLICER_PLAYBACK_RE.md 4.2)
@@ -71,7 +71,7 @@ PATCHES = [
     # writes. stretch_dsp.c (a Slicer slice's Direction) marks a note's first read in +0x3f (stretch.h SEG_MARK)
     (0x08065318, bytes.fromhex("82f86cc0"), bytes.fromhex("c2f86cc0")),   # strb.w ip, [r2, #108] -> str.w (ip = 0)
     (0x080656D4, bytes.fromhex("81f86c30"), bytes.fromhex("c1f86c30")),   # strb.w r3, [r1, #108] -> str.w (r3 = 0)
-    # a Loop None note's end (FUN_08056f0c, 2.11: src/revmod.c turns a note while it sounds): which end it is comes from the way
+    # a Loop None note's end (FUN_08056f0c, 2.11: revmod.c turns a note while it sounds): which end it is comes from the way
     # the note goes (voice + 0x24, 1 = forwards), not from its pad's Reverse (pad + 0x10c). A note keeps the way its pad's
     # Reverse gave it at its start, so the two say the same (each the other's opposite: the branches are turned round) unless
     # Reverse was changed meanwhile: that note was cut there, and now plays on. Same instruction count. Also without bank 2
@@ -87,7 +87,7 @@ PATCHES = [
 # (@0x080663ec) then the right (@0x08066404). In place, in those calls' own 62 bytes (0x080663cc..0x0806640a, nothing jumps
 # into them), no byte of the cave:
 #   bl b2_live; cbz r0, 1f; vmov s0, s16; mov r0, sp; mov r1, r6; ldr r3, =clip_pair_b2; blx r3; b 0x08066390
-#                                                                 both in one pass, off this frame: src/resample_b2.c
+#                                                                 both in one pass, off this frame: resample_b2.c
 #   1: ldr r3, [sp, #80]; ldr r3, [r3]; str r3, [sp, #36]; ldr r2, [sp, #24]; ldr r4, [sp, #72]; strd r2, r4, [sp]
 #   vmov s0, s16; ldr r0, [sp, #16]; mov r1, r6; add r2, sp, #32; add r3, sp, #36; bl 0x080603ec    stock's left call
 #   ldr r5, [sp, #28]; ldr r4, [sp, #20]; b 0x0806637a          the right: the one-channel path's call, the same arguments

@@ -1,7 +1,7 @@
 """test_busfast.py part 5: the heavy mix (mpc.py, the 2.5 master-bus profile) for each master setting: per audio block, the
 output digest and the instruction count (all, the bus helpers, the lookup). env IMG (image), OUT (json), CONFIGS, NB"""
 import re, sys, collections, time, struct, os, json
-sys.path.insert(0, ".")
+sys.path.insert(0, "tests/rigs")
 import fwrig
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_MEM_READ

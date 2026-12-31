@@ -2,7 +2,7 @@
 usage (from a built tree): peak.py <nwt> <ns> <cellmode> <notes_per_wt_pad> <blocks...>
 env MIX=1 (default), SEC sample seconds, OUT json path"""
 import re, sys, collections, time, struct, os, json
-sys.path.insert(0, ".")
+sys.path.insert(0, "tests/rigs")
 import fwrig
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_MEM_READ

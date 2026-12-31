@@ -1,8 +1,8 @@
-"""The boot splash image for the firmware: python3 host/splash/make_splash.py -> src/splash_img.c (+ splash-B-screen.png).
+"""The boot splash image for the firmware: python3 host/splash/make_splash.py -> splash_img.c (+ splash-B-screen.png).
 
 The pick is mock-up B (splash-B.svg): the faceplate logo, "CYBERBOX" in dot-matrix, "BLACKBOX MOD / By Cyberlife /
 and Justin Joe", on black. The mock-up's small label bottom right only stands in for the firmware's
-own version label, which a test build still draws there (src/splash.c), so it is taken out here.
+own version label, which a test build still draws there (src/screens/splash.c), so it is taken out here.
 Steps: render the SVG at exactly 320 x 240 (headless Chrome, as the mock-ups were checked), cut to the screen's 15-bit
 colour (ARGB1555), quantize to 222 colours (CLUT entries 34..255: 0..33 are the GUI's palette), run-length encode
 the indices top row first (pairs: count 1..255, index), and write them as bank 2 data.
@@ -69,6 +69,6 @@ out += ["};", f"/* run-length pairs (count 1..255, CLUT index), the top row firs
 for k in range(0, len(rle), 24):
     out.append("    " + ", ".join(str(v) for v in rle[k:k + 24]) + ",")
 out.append("};")
-open(os.path.join(ROOT, "src", "splash_img.c"), "w").write("\n".join(out) + "\n")
-print(f"src/splash_img.c: {used} colours, worst error {err}/255, {len(rle)} bytes RLE ({W * H} pixels); "
+open(os.path.join(ROOT, "src", "screens", "splash_img.c"), "w").write("\n".join(out) + "\n")
+print(f"src/screens/splash_img.c: {used} colours, worst error {err}/255, {len(rle)} bytes RLE ({W * H} pixels); "
       f"preview host/splash/splash-B-screen.png")

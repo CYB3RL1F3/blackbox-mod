@@ -18,7 +18,7 @@ description: Package a CYBERBOX release once the checks and the unit tests are g
    - **Identical** (or only the README differs; no test reads it): don't run the suite again.
    - **Any other difference:** run the tests of the features it concerns first.
 3. **The owner's OK on the unit.** They have tried a test-named build of this same code (both files) and said it works. If the code changed after that build, say so and give them a new one.
-4. **Set the name.** Check that `src/release.h` `RELEASE_NAME` is the new name (`CYBER2.x`, 8 characters at most).
+4. **Set the name.** Check that `src/core/release.h` `RELEASE_NAME` is the new name (`CYBER2.x`, 8 characters at most).
    - When the owner wants a fix to go into a version that has already shipped (as with the red figures in 2.4), rebuild that version under the same name and replace `out/CYBER-V<x>/` and its backup. A point number like `CYBER2.4.1` wouldn't fit the 8 characters anyway.
 5. **Build:**
    ```sh

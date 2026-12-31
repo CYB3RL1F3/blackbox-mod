@@ -1,0 +1,65 @@
+# Where bank 2's busiest functions sit in the instruction cache: "object function place" lines, read by b2place.py (build.sh).
+# The core's instruction cache is 16 KB, 2 ways of 256 lines of 32 bytes: an address has one place in it, (address >> 5) & 255, and
+# three busy pieces of code on one place push each other out, once a turn, every audio block. The numbers keep the functions an audio
+# block runs off each other's places, and off the places of stock's code, which cannot move.
+#
+# - The link puts these first in bank 2, each at the next address with its place (0..255); build.sh prints how many bytes the gaps take.
+#   A function that changes size changes the gaps, never a place: nothing to do here.
+# - A function that is gone, renamed or inlined away: the build prints a WARNING and test_b2place.py fails. Take its line out, or give the
+#   new name. A copy the compiler makes (name.part.0, name.isra.0) is found under the plain name.
+# - An object's functions are compiled in a section each when it has lines here (same code, moved). "*" is an object's whole code, as one
+#   piece, its first byte at the place: for those a test reads as one piece (fx34, pitch_dsp, wt_dsp); its functions with a section of their own
+#   in the source (wt_dsp's) may have lines too.
+# - The places were searched for on traces of five scenes (the heavy project, the live bench, a grid of Clips with the four FX, the pad
+#   delays, an idle grid), for a cache that drops the oldest line and for one that drops any, and checked on two others (live chords; streams
+#   and Wavetable): up to 28 % fewer misses, an idle grid the same (29 Dec 2026). A number means nothing alone: do not adjust one by hand.
+# - No result depends on this file: code runs the same wherever it sits. With no line at all bank 2 is laid out as before 2.10.
+filter_dsp filt_block 84
+filter_dsp filt_machine 94
+filter_dsp filt_runs 192
+filter_dsp fk_id0h0st 9
+filter_dsp fk_id0h1st 224
+filter_dsp fk_id1h0st 2
+filter_dsp fk_id1h1st 4
+filter_dsp pad_setting 177
+filter_dsp run 114
+wt_voice guard_now 108
+wt_voice wt_voice_read 175
+wt_voice wt_voice_read_fast 235
+wt_dsp * 226
+wt_dsp lvm_find 150
+wt_dsp wt_k0_fr0 39
+wt_dsp wt_k0_up 93
+wt_dsp wt_k1_up 77
+wt_dsp wt_k2_up 63
+osc_dsp edge 195
+osc_dsp interval 52
+osc_dsp one 227
+osc_dsp osc_cost 17
+osc_dsp osc_render 42
+osc_dsp run_lin 132
+stretch_dsp fw_src_fetch 103
+stretch_dsp str_clip 2
+stretch_dsp str_read_b2 141
+gran_b2 gran_grain_b2 230
+gran_b2 sound 233
+gran_b2 rs2 101
+pitch_dsp * 119
+fxsend fx_send_b2 201
+fxsend fxs_mix 138
+fxsend master_b2 97
+fx34 * 105
+smash smash_block_fast 2
+padfx_dsp pfx_run 23
+padfx_dsp sounds 232
+padfx_dsp span_at 6
+pdmem pd_gate 76
+pdmem pd_read 235
+pdmem pd_wrote 243
+pdmem reclaim 9
+insedit ins_input 111
+insert_dsp ins_render 197
+seqsrc seqsrc_tick 78
+padshape j3_block_b2 210
+padshape master_block_b2 240
+monitor mon_block 64

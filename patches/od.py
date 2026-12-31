@@ -1,4 +1,4 @@
-"""Pad overdrive: warm asymmetric soft clip + DC blocker + tape tone in place of the stock curve (see src/od.c)."""
+"""Pad overdrive: warm asymmetric soft clip + DC blocker + tape tone in place of the stock curve (see od.c)."""
 import os
 
 from thumb import ROOT, bl, symbols

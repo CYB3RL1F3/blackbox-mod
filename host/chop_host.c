@@ -1,6 +1,6 @@
 /* Mac harness for ChopShop's attack scan (chop_dsp.c) and placement (chop.c's pure functions): host/chop_check.py. */
 #include <stdlib.h>
-#include "../src/chop.h"
+#include "../src/chop/chop.h"
 
 int chop_beats(int32_t *out, int max, int32_t len, int32_t anchor, float fpb, float unit_beats);
 int chop_onto_hits(int32_t *pos, int n, float step, const struct chop_job *j);

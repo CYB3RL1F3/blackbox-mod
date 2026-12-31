@@ -1,4 +1,4 @@
-"""Master compressor models: the Tools Compressor switch becomes Off/Stock/Glue/Punch/Opto/Squash/Limit (see src/comp.c)."""
+"""Master compressor models: the Tools Compressor switch becomes Off/Stock/Glue/Punch/Opto/Squash/Limit (see comp.c)."""
 import os
 import struct
 
@@ -25,7 +25,7 @@ PATCHES = [
      struct.pack("<11H", 0xBA, 0xB4, 0x1D0, 0xBB, 0xBC, 0xBD, 0x7F, 0xCD, 0xF6, 0xF7, 0x19B)),
     # pad Overdrive label -> "Saturation:" (literal in the parameter registration; xml name stays "overdrive")
     (0x0808D878, word(0x080CC614), word(sym["od_label"])),
-    # Record pre-roll (src/preroll.c). Tools Rec page (address 0x40, page 1, 0x080eed60): RecToPlay, RecConfig,
+    # Record pre-roll (src/liverec/preroll.c). Tools Rec page (address 0x40, page 1, 0x080eed60): RecToPlay, RecConfig,
     # Lead In, then Pre-roll in the first empty slot
     (0x080EED66, struct.pack("<H", 0), struct.pack("<H", 0x1B1)),
     hook(0x08062108, 0x08061C94, "preroll_start"),      # WAV recorder: its start routine, on message 0x25

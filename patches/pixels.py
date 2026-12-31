@@ -1,9 +1,9 @@
-"""Stock's rectangle outline, line and doubled-glyph draws without a set-pixel call per pixel (src/pixels.c, bank 2).
+"""Stock's rectangle outline, line and doubled-glyph draws without a set-pixel call per pixel (pixels.c, bank 2).
 Applied with `cave` (patches/cave.py pulls these in).
 
 Every `bl` of FUN_0808e994 (outline), FUN_0808ea7e (line) and FUN_0808ed4c (a glyph at twice its size) in the image -
 all of their callers: none is reached by a `b.w`, and no literal holds their addresses - goes to px_rect / px_line /
-px_text (src/pixels_thunk.S), rename_thunk.S's shared dispatcher: with bank 2 live pixels.c, otherwise the stock function
+px_text (pixels_thunk.S), rename_thunk.S's shared dispatcher: with bank 2 live pixels.c, otherwise the stock function
 itself, with the call's registers, stack and lr unchanged."""
 import os
 

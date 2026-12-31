@@ -1,4 +1,4 @@
-"""The FX screen's page order and the FX sends' modulation (src/fxsend.c, bank 2; the stubs in src/rename_thunk.S).
+"""The FX screen's page order and the FX sends' modulation (fxsend.c, bank 2; the stubs in rename_thunk.S).
 Applied with `cave` (patches/cave.py pulls these in), so the build command and the image's name do not change.
 Without bank 2 each stub goes straight to the stock function it replaces."""
 import os

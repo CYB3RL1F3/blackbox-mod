@@ -1,4 +1,4 @@
-"""gen_padfx.py: the loops of a pad's own filter (src/padfx_kern.inc, for src/padfx_dsp.c) as scheduled asm: the filter alone (filt_*),
+"""gen_padfx.py: the loops of a pad's own filter (padfx_kern.inc, for padfx_dsp.c) as scheduled asm: the filter alone (filt_*),
 On with the delay (on_*), In the delay (in_*), and the same two in Ping-Pong (pon_*, pin_*); _m one channel, _s two; v: the
 coefficients move.
 
@@ -6,8 +6,8 @@ A body does, per frame, the float operations of the C loops they stand in for (p
 value's own order; the frames of a turn (one, two or four) and the independent work in them are only interleaved, by gen_gran.py's
 scheduler on the cycle model's issue rules. So the outputs are the C's, bit for bit (test_padfx_kern.py).
 
-  .venv/bin/python tools/gen_padfx.py src/padfx_kern.inc            writes the file
-  .venv/bin/python tools/gen_padfx.py --check src/padfx_kern.inc    ends with 1 if the file is not the generator's
+  .venv/bin/python tools/gen_padfx.py src/padfx/padfx_kern.inc            writes the file
+  .venv/bin/python tools/gen_padfx.py --check src/padfx/padfx_kern.inc    ends with 1 if the file is not the generator's
 
 Deterministic (fixed seeds). STEPS (environment): how far the search goes; the file is made with the default.
 Registers: r0 l, r1 r, r2 the line's near point, r3 the far one (Ping-Pong), r4 what goes in, r5 the or of its bits, r6 the end.

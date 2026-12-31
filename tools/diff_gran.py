@@ -1,4 +1,4 @@
-"""diff_gran.py: src/gran_b2.c's grain renderer against stock's FUN_08057db8 on random grains, on the built image.
+"""diff_gran.py: src/grain/gran_b2.c's grain renderer against stock's FUN_08057db8 on random grains, on the built image.
 
   .venv/bin/python -B tools/diff_gran.py [cases] [seed]        from the root of a built tree (default 20,000 cases)
 
@@ -23,7 +23,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+sys.path.insert(0, ROOT + "/tests/rigs")
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs  # noqa: E402
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_CODE, UcError  # noqa: E402
 from unicorn import arm_const as A  # noqa: E402
@@ -126,8 +126,8 @@ class Rig:
         self.uc.mem_write(pair + 4, struct.pack("<I", (at or self.sym["gran_grain_b2"]) | 1))
         self.uc.ctl_flush_tb()
 
-    def load(self, text, at=0x081A0000, name="gran_grain_b2"):
-        """src/gran_b2.c's text (changed), built with build.sh's flags and put at `at`, past this build's payload -> its
+    def load(self, text, at=0x081B8000, name="gran_grain_b2"):
+        """src/grain/gran_b2.c's text (changed), built with build.sh's flags and put at `at`, past this build's payload -> its
         function's address"""
         tc = "arm-none-eabi-"
         flags = ("-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-builtin -Wall "
@@ -156,6 +156,9 @@ class Rig:
         self.stage, self.count, self.trace = "entry", {}, []
         uc.mem_write(MEM, c["image"])
         uc.mem_write(OBJ, bytes(0x800))
+        for b, k in c["frames"].items():                  # a buffer's length, where stock's getter reads it: + 4, or + 0 if that is 0
+            e.w32(b, k & 0xFFFFFFFF)
+            e.w32(b + 4, k & 0xFFFFFFFF)
         e.w32(OBJ + 0x5BC, c["depth"])
         e.w32(VOICE + 0xC, 0x24071234)
         uc.mem_write(GRAIN, c["grain"])

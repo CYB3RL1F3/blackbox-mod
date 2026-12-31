@@ -1,5 +1,5 @@
-"""Slicer knobs: bottom = Start / End of the selected slice, top-right = Zoom (see src/slice.c); Clip pads: tempo from a
-selection, Waveform knobs Start / End / Beats / BPM (see src/clipsel.c). Apply together with `cave`."""
+"""Slicer knobs: bottom = Start / End of the selected slice, top-right = Zoom (see slice.c); Clip pads: tempo from a
+selection, Waveform knobs Start / End / Beats / BPM (see src/clips/clipsel.c). Apply together with `cave`."""
 import os
 
 from thumb import ROOT, bl, bw, symbols, word
@@ -11,7 +11,7 @@ def hook(at, stock, name):
     return (at, bl(at, stock), bl(at, sym[name]))
 
 
-COUNT = 7 + ("osc_mode_on" in sym) + ("wt_mode_on" in sym)   # the Mode list: src/chopmode.c chop_mode_names
+COUNT = 7 + ("osc_mode_on" in sym) + ("wt_mode_on" in sym)   # the Mode list: src/chop/chopmode.c chop_mode_names
 
 
 PATCHES = [
@@ -27,7 +27,7 @@ PATCHES = [
     hook(0x080A6C8E, 0x080A53B8, "slice_pos_moved"),
     # generic knob-change forward: intercept the private Start/End/Zoom ids
     hook(0x080A6C6C, 0x080AED14, "slice_forward"),
-    # Clip selection (src/clipsel.c), engine: setup through a trampoline (one patch for all nine callers; the stub in
+    # Clip selection (clipsel.c), engine: setup through a trampoline (one patch for all nine callers; the stub in
     # clipsel_thunk.S replays the push.w {r4-r8, sb, lr} it replaces), setup's two file-length calls, the three
     # spawns, the Quant / Sync regrid tail call
     (0x08064A94, bytes.fromhex("2de9f043"), bw(0x08064A94, sym["sel_setup"])),
@@ -52,11 +52,11 @@ PATCHES = [
     hook(0x080B06E4, 0x080C3B98, "sel_knob_text"),
     # ... the Waveform view's per-frame tick (vtable slot 0): a finished detection lands without waiting for a redraw
     (0x080F0004, word(0x080A6F21), word(sym["sel_view_tick"] | 1)),
-    # ... its message handler (vtable + 0x34): a Wavetable / Oscillator pad's bottom knobs (src/wtknob.c, bank 2 live)
+    # ... its message handler (vtable + 0x34): a Wavetable / Oscillator pad's bottom knobs (wtknob.c, bank 2 live)
     (0x080F0038, word(0x080A6D29), word(sym["wtk_view_msg"] | 1)),
     (0x080F1284, word(0x080B9591), word(sym["chop_view_tick"] | 1)),   # the pad view's tick: the Roll row's cue
     (0x080F1288, word(0x080AEAF9), word(sym["padview_draw"] | 1)),     # ... its draw: a Wavetable pad's wave in the
-                                                                        # header (src/wtshape.c)
+                                                                        # header (src/wavetable/wtshape.c)
     # ... a new sample clears the selection: every place stock resets its own Start / Length (FUN_0809aa94), but the
     # project loader's call for empty pads (0x0809CB78)
     hook(0x0809D618, 0x0809AA94, "sel_reset_cell"),     # recording done (x3)
@@ -71,12 +71,12 @@ PATCHES = [
     hook(0x080A0B6C, 0x08093ECC, "sel_assign_clear"),   # a sample assigned to a pad that had one (0x90 = 0)
     hook(0x0809D622, 0x08093ECC, "sel_assign_clear"),   # recording done (0x95), after a reset
     hook(0x0809D686, 0x08093ECC, "sel_assign_clear"),   # recording done (0x95) into a pad already in Clip mode
-    # ChopShop (src/chopmode.c, research/slicer/MODE_LIST_RE.md): the Mode list gets a 7th entry (Slicer + flag)
+    # ChopShop (src/chop/chopmode.c, research/slicer/MODE_LIST_RE.md): the Mode list gets a 7th entry (Slicer + flag)
     (0x0808D0E4, word(0x080EC87C), word(sym["chop_mode_names"])),       # the names: our table (up to 9 entries)
     # movs r1,#6 -> #9: + ChopShop, + Oscillator and Wavetable at the end (CYBERBOX); one less without either (OSC=0 /
     # WT=0 ./build.sh, a build that goes out before that engine is in)
     (0x0808CF0E, bytes.fromhex("0621"), bytes([COUNT, 0x21])),
-    # ... 9 entries: both Mode popups lay them out 5 to a column (src/modes_thunk.S), else a third column falls off the
+    # ... 9 entries: both Mode popups lay them out 5 to a column (modes_thunk.S), else a third column falls off the
     # screen's left edge; the fill as stock's otherwise
     *([hook(0x080B8A9A, 0x080BD398, "chop_modes_fill"), hook(0x080A5A52, 0x080BD398, "chop_modes_fill")] if COUNT == 9 else []),
     hook(0x080A1BE6, 0x0809FA50, "chop_set"),           # app msg 0x6e: positions -> stored mode + flag; Chop / Roll run

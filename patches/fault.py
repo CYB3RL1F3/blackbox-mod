@@ -1,4 +1,4 @@
-"""Point the four fault vectors at src/fault.c's recorder, and IRQ 0 at its watchdog early-wakeup handler.
+"""Point the four fault vectors at src/core/fault.c's recorder, and IRQ 0 at its watchdog early-wakeup handler.
 
 Stock's HardFault / MemManage / BusFault / UsageFault handlers are stubs that spin, so a crash resets the unit and
 leaves nothing to look at. The recorder latches the faulting PC, the stacked registers and the fault status
@@ -23,7 +23,7 @@ PATCHES = [
     # interrupt, and it only ever fires one watchdog tick before a reset that was going to happen anyway.
     (0x08040040, struct.pack("<I", 0x080402AB), W),
     # The WAV reader (FUN_08076af4) on a damaged file: its two loops' step to the next chunk (adds r7, #1; bic r7, r7, #1;
-    # add r5, r7) becomes bl wav_next; bcs.w 0x08076dbc, the way out stock takes at the end of the file (src/wavnext_thunk.S)
+    # add r5, r7) becomes bl wav_next; bcs.w 0x08076dbc, the way out stock takes at the end of the file (wavnext_thunk.S)
     *[(at, bytes.fromhex("013727f001073d44"), bl(at, sym["wav_next"]) + bytes.fromhex(out))
       for at, out in ((0x08076BA6, "80f00781"), (0x08076EAE, "bff483af"))],
     # ...and a frame of 32 KB or more (nBlockAlign; stock refuses 0 here): above 0xc000 the disk's fill (FUN_080713bc)

@@ -21,7 +21,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 STOCK_BASE = 0x08040000
-B2_MAGIC = 0x21324242                                     # "BB2!", src/b2head.c
+B2_MAGIC = 0x21324242                                     # "BB2!", src/b2/b2head.c
 
 ap = argparse.ArgumentParser()
 ap.add_argument("image")
@@ -73,7 +73,7 @@ def linked_payload():
 
 
 def expected_sum():
-    """The sum of the bank 2 payload this image was linked with (src/cpu.c: b2_expect_sum), read out of the image."""
+    """The sum of the bank 2 payload this image was linked with (cpu.c: b2_expect_sum), read out of the image."""
     nm = subprocess.run(["arm-none-eabi-nm", a.elf], capture_output=True, text=True, check=True).stdout
     at = next(int(line.split()[0], 16) for line in nm.splitlines() if line.endswith(" b2_expect_sum"))
     return struct.unpack_from("<I", built, at - STOCK_BASE)[0]

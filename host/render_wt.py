@@ -1,4 +1,4 @@
-"""The Wavetable pad engine (src/wt_dsp.c) on the Mac: load it, draw tables, play notes, write WAVs.
+"""The Wavetable pad engine (src/wavetable/wt_dsp.c) on the Mac: load it, draw tables, play notes, write WAVs.
 
   python3 host/render_wt.py [out_dir]     -> one pad chord per table, plus all 20 in one file (wavetables_tour.wav)
 
@@ -14,8 +14,8 @@ import wave
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "..", "src", "wt_dsp.c")
-HDR = os.path.join(HERE, "..", "src", "wt.h")
+SRC = os.path.join(HERE, "..", "src", "wavetable", "wt_dsp.c")
+HDR = os.path.join(HERE, "..", "src", "wavetable", "wt.h")
 LIB = os.path.join(HERE, "libwt.dylib")
 SR = 48000
 NAMES = ["Analog", "Warm", "Strings", "Choir", "Glass", "Organ", "PWM", "Sync", "FM", "Air", "Hollow", "Formant",
@@ -24,7 +24,7 @@ TABLES, FRAMES, FRAME_LEN, LEVELS = 20, 8, 10176, 9
 WORK_FLOATS = 2 * 2048 + 2 * 513
 LVL_OFF = [0, 2048, 4096, 6144, 8192, 9216, 9728, 9984, 10112]
 LVL_LEN = [2048, 2048, 2048, 2048, 1024, 512, 256, 128, 64]
-SLOTS = 8                                              # src/wt.h: the cache
+SLOTS = 8                                              # src/wavetable/wt.h: the cache
 STEP_IDLE, STEP_DREW, STEP_WORK, STEP_BLOCK = 0, 1, 2, 3   # wt_cache_step: STEP_BLOCK + s = slot s wants a block
 
 
@@ -34,7 +34,7 @@ class Voice(ctypes.Structure):
 
 
 class Cache(ctypes.Structure):
-    """struct wt_cache (src/wt.h). A slot's table lives in the block its caller gives it (base[s]), host memory here."""
+    """struct wt_cache (wt.h). A slot's table lives in the block its caller gives it (base[s]), host memory here."""
     _fields_ = [("magic", ctypes.c_uint32), ("clock", ctypes.c_uint32), ("table", ctypes.c_int8 * SLOTS),
                 ("frames", ctypes.c_uint8 * SLOTS), ("used", ctypes.c_uint32 * SLOTS),
                 ("base", ctypes.c_void_p * SLOTS)]
@@ -43,7 +43,7 @@ class Cache(ctypes.Structure):
 def lib():
     newest = max(os.path.getmtime(SRC), os.path.getmtime(HDR))             # wt.h too: the cache's layout lives there
     if not os.path.exists(LIB) or os.path.getmtime(LIB) < newest:
-        subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-Wno-unknown-pragmas", "-Wno-ignored-pragmas", "-o", LIB, SRC],
+        subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-I" + os.path.join(HERE, "..", "src"), "-Wno-unknown-pragmas", "-Wno-ignored-pragmas", "-o", LIB, SRC],
                        check=True)
     L = ctypes.CDLL(LIB)
     L.wt_generate.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]

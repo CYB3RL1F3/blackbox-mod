@@ -1,5 +1,5 @@
-"""Live mode (upstream pull request #31): the MIDI Seq channel plays the selected pad (see src/live.c; the hook itself
-is src/live_thunk.S). Applied with `cave` (patches/cave.py pulls these in, so the build command and the image's name do
+"""Live mode (upstream pull request #31): the MIDI Seq channel plays the selected pad (see live.c; the hook itself
+is live_thunk.S). Applied with `cave` (patches/cave.py pulls these in, so the build command and the image's name do
 not change); comp.c registers the setting and its default."""
 import os
 import struct

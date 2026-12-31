@@ -1,4 +1,4 @@
-"""Write src/fxout_coef.inc: the FX OUT page's Low Cut as 12 dB/oct high-pass biquads (RBJ cookbook, Q = 0.7071),
+"""Write src/fx/fxout_coef.inc: the FX OUT page's Low Cut as 12 dB/oct high-pass biquads (RBJ cookbook, Q = 0.7071),
 one row per list entry, for the delay slot (48 kHz) and the reverb's core (29.8 kHz). python3 host/gen_fxout_coef.py"""
 import math
 import os
@@ -24,5 +24,5 @@ for name, fs in RATES:
         out.append("        {" + ", ".join(f"{v:.9g}f" for v in hp(f, fs)) + f"}},   /* {f} Hz */")
     out.append("    },")
 out.append("};")
-open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "fxout_coef.inc"), "w").write("\n".join(out) + "\n")
-print("src/fxout_coef.inc:", len(CUTS), "cut-offs x", len(RATES), "rates")
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "fx", "fxout_coef.inc"), "w").write("\n".join(out) + "\n")
+print("src/fx/fxout_coef.inc:", len(CUTS), "cut-offs x", len(RATES), "rates")

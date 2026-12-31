@@ -3,7 +3,7 @@ usage (from a built tree): stream.py <nwt> <nstream> <blocks> [draw_at] [starve_
   draw_at: block at which pad (0,3) (a Wavetable pad, not playing) is switched to a new table (-1: never)
   starve_from/len: the disk task gets no pass for len blocks from that block (audio + GUI go on)"""
 import re, sys, collections, time, struct, os
-sys.path.insert(0, ".")
+sys.path.insert(0, "tests/rigs")
 import numpy as np
 import fwrig
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs

@@ -1,4 +1,4 @@
-"""Audition renders for the delay's Motion types: out/render/motion/*.wav. Runs src/motion.c itself.
+"""Audition renders for the delay's Motion types: out/render/motion/*.wav. Runs src/fx/motion.c itself.
 
 The Blackbox's delay is a send, so these files are built the way the unit builds them: the dry loop, plus a delay's
 repeats (a plain stereo ping-pong at a dotted eighth, feedback 55 %, like the stock delay), with motion.c applied to
@@ -26,7 +26,7 @@ BPM, BLOCK = 126.0, 128
 
 def lib():
     os.makedirs(os.path.dirname(LIB), exist_ok=True)
-    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", LIB, os.path.join(HERE, "..", "src", "motion.c")], check=True)
+    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-I" + os.path.join(HERE, "..", "src"), "-o", LIB, os.path.join(HERE, "..", "src", "fx", "motion.c")], check=True)
     d = ctypes.CDLL(LIB)
     d.motion_block.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, F, F, ctypes.c_int]
     return d

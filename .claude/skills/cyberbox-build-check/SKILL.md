@@ -37,16 +37,16 @@ Outputs:
 Sizes: `arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|dead'`.
 
 ## Size limits (check every time)
-- **RELEASE patched `BLACKBOX.bin` ≤ 785,651 B.** That is the SD installer's limit; above it, "Unable to verify". `src/cave.ld.in` (`CAVE LENGTH`) and `test_imagesize.py` enforce it.
+- **RELEASE patched `BLACKBOX.bin` ≤ 785,651 B.** That is the SD installer's limit; above it, "Unable to verify". `src/link/cave.ld.in` (`CAVE LENGTH`) and `test_imagesize.py` enforce it.
 - **The dev build must link, under the same limit.** Its cave is about 124 B bigger than RELEASE, so it is the real limit (2.4: 520 B left, against 644 B for RELEASE).
 - **DEAD1 and DEAD2 must not outgrow their regions.** The link fails if they do.
-- **BBEXTRA.BIN must fit sectors 0-5** (`B2_LIMIT` 0xC0000 = 768 KiB). The BANK2 region in `src/cave.ld.in` fails the link above it. `test_bank2.py` checks it, and `test_b2load.py` checks that the loader never erases sector 6 or 7.
+- **BBEXTRA.BIN must fit sectors 0-5** (`B2_LIMIT` 0xC0000 = 768 KiB). The BANK2 region in `src/link/cave.ld.in` fails the link above it. `test_bank2.py` checks it, and `test_b2load.py` checks that the loader never erases sector 6 or 7.
 
 ## Tests
-- **Sequential:** `./check.sh` (dev build + patch + every `test_*.py`; prints only failures).
+- **Sequential:** `./check.sh` (dev build + patch + every `tests/*/test_*.py`; prints only failures).
 - **Parallel:** `sh <repo>/.claude/skills/cyberbox-build-check/pcheck.sh <tree> 4` (bundled here; `<repo>` is the repo root). If `patch.py` fails, it stops instead of testing an old image. It builds, patches, rebuilds `host/` and runs the slowest suites first. Its last line reads "N suites (N ran), M failed".
   - It writes `out_build.log`, `out_host.log` and `out_patch.log` in the tree root: delete them afterwards.
-- **One suite**, after a build and patch, from the tree root: `.venv/bin/python -B test_x.py`.
+- **One suite**, after a build and patch, from the tree root: `.venv/bin/python -B tests/<family>/test_x.py`.
 - **`test_savexml` takes about 7 minutes.**
 - **Shared machine:** use at most 4 jobs per agent.
 - **New behaviour** needs a test that fails on the base and passes on the new tree.

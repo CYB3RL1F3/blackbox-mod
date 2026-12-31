@@ -1,4 +1,4 @@
-"""Pad and sequence colours and names (src/padcolour.c, src/name.c). Applied with `cave` (patches/cave.py pulls these in),
+"""Pad and sequence colours and names (padcolour.c, name.c). Applied with `cave` (patches/cave.py pulls these in),
 so the build command does not change.
 
 The ids: Color 0x181 on pads and sequences, the name's three words 0x185 / 0x187 / 0x18a (no page shows those)."""
@@ -27,7 +27,7 @@ PATCHES = [
     hook(0x080A4440, 0x0808EA22, "padcol_fill"),
     # the Pads tick's per-pad status setter: a coloured pad redrawn whole when it starts / stops playing
     hook(0x080B47D0, 0x080A4F38, "padcol_status"),
-    # the Sequence Grid's empty-step dots (r4 = the overlay: src/padcol_thunk.S)
+    # the Sequence Grid's empty-step dots (r4 = the overlay: src/padcolour/padcol_thunk.S)
     hook(0x080C196E, 0x0808EA22, "padcol_dot_thunk"),
     # a sequence's defaults (cell type 0x47), last add "0x7a = 0": Color and the name follow it
     hook(0x08094426, 0x08093EF6, "seq_defaults"),
@@ -39,13 +39,13 @@ PATCHES = [
     # then MIDI (FUN_080996b0 copies a page's ids into a struct with room for 9: 5 is safe)
     (0x080EEF30, b"\0\0", COLOR),
     (0x080EEEE8, b"\0\0", COLOR),
-    # ... and that Color is the sequence's, in layer 0, whichever pattern is current (src/seqlayer_thunk.S, in DEAD2):
+    # ... and that Color is the sequence's, in layer 0, whichever pattern is current (seqlayer_thunk.S, in DEAD2):
     # the get's and the set's read of the current pattern (setting 0xc0) answers 0 for Color, stock's value otherwise
     hook(0x08099654, 0x08093E9C, "seq_layer_get"),
     hook(0x0809FE48, 0x08093E9C, "seq_layer_set"),
     # Rename: stock's naming keyboard's notify, the pad editing view's header and notify, the Pads screen's cell name,
     # the status bar's two sequence titles, the Sequence Grid's step-dot overlay draw. Each goes to a bank 1 stub
-    # (src/rename_thunk.S): the names' code (src/rename.c, bank 2) with bank 2 live, the stock call replaced here otherwise
+    # (rename_thunk.S): the names' code (rename.c, bank 2) with bank 2 live, the stock call replaced here otherwise
     (0x080F1814, word(0x080C4305), word(sym["rn_kb_notify"] | 1)),
     hook(0x080B89FE, 0x080A3DEC, "pn_header"),
     (0x080F12B4, word(0x080B9405), word(sym["pn_notify"] | 1)),
@@ -59,17 +59,17 @@ PATCHES = [
     hook(0x0809C0DA, 0x080C89F4, "seq_title"),
     hook(0x0809C0CA, 0x080C89F4, "seq_title_roll"),
     (0x080F169C, word(0x080C18F3), word(sym["seqov_draw"] | 1)),
-    # The empty pad's screen (src/emptypad.c, bank 2 live only: rename_thunk.S): the Record view's notify and message
+    # The empty pad's screen (emptypad.c, bank 2 live only: rename_thunk.S): the Record view's notify and message
     # handler (its Osc / Wavetable buttons), and the four "no file" tests that open it for an Oscillator / Wavetable pad
     (0x080F1588, word(0x080BEEB9), word(sym["rec_notify"] | 1)),
     (0x080F158C, word(0x080BF175), word(sym["rec_msg"] | 1)),
     *[hook(at, 0x08046070, "pad_empty") for at in (0x0809F320, 0x0809FA0C, 0x080A3006, 0x080A316C)],
-    # Wavetable (src/wavetable.c): voice start's sample lookup - a Wavetable pad's voice gets the fake source
+    # Wavetable (src/wavetable/wavetable.c): voice start's sample lookup - a Wavetable pad's voice gets the fake source
     hook(0x080588CA, 0x08055054, "wt_find"),
     # ... and the permanent SDRAM allocator's crash branch (FUN_0804436c: `ldr r0, =msg` + the first half of `bl print`,
     # whose message print is an empty stub): the Wavetable's heap blocks go back, then it returns or hangs as it did
-    # (src/wavetable_thunk.S jumps to the `bl 0x0808a37c` at 0x08044396, which stays)
+    # (src/wavetable/wavetable_thunk.S jumps to the `bl 0x0808a37c` at 0x08044396, which stays)
     (0x08044390, bytes.fromhex("0448fff7"), bw(0x08044390, sym["perm_rescue_thunk"])),
-    # a rect fill on an orientation 1 surface (FUN_0808f920 -> FUN_08041c68): small L8 rects on the CPU (src/dfill.c)
+    # a rect fill on an orientation 1 surface (FUN_0808f920 -> FUN_08041c68): small L8 rects on the CPU (dfill.c)
     hook(0x0808F95E, 0x08041C68, "dfill"),
 ]

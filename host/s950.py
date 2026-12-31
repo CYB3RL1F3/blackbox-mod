@@ -1,4 +1,4 @@
-"""The firmware's S950 path (src/s950.c, compiled for the Mac by host/build.sh) driven the way the Blackbox drives it:
+"""The firmware's S950 path (s950.c, compiled for the Mac by host/build.sh) driven the way the Blackbox drives it:
 64-frame blocks, the stock reader's scratch buffer (source[P - 4 ..], int(n x rate) + 8 samples), then the filter.
 Also the 3.1.l - 3.1.S "S950" mode and a clean re-pitch, for comparison renders (host/render_s950.py)."""
 import ctypes

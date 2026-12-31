@@ -1,14 +1,14 @@
-"""gen_gran.py: the granular grain renderer's three loop bodies (src/gran_b2.c: mix4, and rs2's two), the one-channel
-resampler's two (src/resample_b2.c: rs1's) and the pad delay's eight (src/padfx_dsp.c: line_* and ping_*) as scheduled asm.
+"""gen_gran.py: the granular grain renderer's three loop bodies (gran_b2.c: mix4, and rs2's two), the one-channel
+resampler's two (resample_b2.c: rs1's) and the pad delay's eight (padfx_dsp.c: line_* and ping_*) as scheduled asm.
 
 Each body does, per sample, the float operations of stock's loops (FUN_08057db8's mix loop 0x08057ee2, FUN_080603ec's
 0x08060408; the pad delay's: of its own loops in C, fuse and ping) with the same operands, in each value's own order; only the interleaving of independent work is chosen here:
 gen_wt.py's list scheduler, then a random walk over the orders the register dependencies allow, both on the cycle model's
 issue rules (cycles.py). So the outputs are bit for bit stock's (tools/diff_gran.py, test_gran.py, test_granclip.py; test_padfx_loop.py).
 
-  .venv/bin/python tools/gen_gran.py src/gran_b2.c          rewrites the bodies between the file's "gen_gran" marks
-                                                            (or src/resample_b2.c, src/padfx_dsp.c)
-  .venv/bin/python tools/gen_gran.py --check src/gran_b2.c  ends with 1 if the file's bodies are not the generator's
+  .venv/bin/python tools/gen_gran.py gran_b2.c          rewrites the bodies between the file's "gen_gran" marks
+                                                            (or src/stretch/resample_b2.c, src/padfx/padfx_dsp.c)
+  .venv/bin/python tools/gen_gran.py --check gran_b2.c  ends with 1 if the file's bodies are not the generator's
 
 Both print each body's cost in the model. Deterministic (a fixed seed), about a second. It needs what gen_wt.py needs:
 capstone (.venv) and the arm-none-eabi assembler.
@@ -133,7 +133,7 @@ def rs1_same():
             "add.w r0, r0, r4, lsl #2", "vstr s15, [r1]", "add.w r1, r1, #4"], ["cmp.w r4, #0", "bne.w L0"]
 
 
-# The pad delay (src/padfx_dsp.c). r0 r1 the pad's two channels, in place; s0 gs, s1 gf; r5 the or of what goes in the line.
+# The pad delay (padfx_dsp.c). r0 r1 the pad's two channels, in place; s0 gs, s1 gf; r5 the or of what goes in the line.
 # line_*: r2 the line, s2 its scale, r3 what goes in, r4 the end. ping_*: r2 the near point, s2 its scale, r3 the far one, s3
 # its scale, r4 what goes in, r6 the end. _s two channels, _m one; the figure is the frames a pass
 def _goes_in(o, at, a, b, u, v):

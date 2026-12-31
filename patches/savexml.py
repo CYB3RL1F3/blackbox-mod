@@ -1,4 +1,4 @@
-"""Save / Save As / Pack write preset.xml by streaming (src/savexml.c) instead of through stock's document build.
+"""Save / Save As / Pack write preset.xml by streaming (src/xml/savexml.c) instead of through stock's document build.
 
 Stock's five calls to the preset writer FUN_08096754 (all in the disk task, under the file-command dispatcher
 FUN_08092f5c) go to savexml, which takes the same arguments and returns what stock would. Applied with `cave`

@@ -1,4 +1,4 @@
-"""Audition renders and measurements for the master clipper: out/render/clip/*.wav. Runs src/clip.c itself.
+"""Audition renders and measurements for the master clipper: out/render/clip/*.wav. Runs src/master/clip.c itself.
 
 Files: the four bars of 4X4DRUMS103 dry, then pushed by the Clip knob at several Shapes, Clean and Diode. Each is
 level-matched to the dry file's loudness on the way out, so what you compare is the tone, not "louder".
@@ -23,7 +23,7 @@ F = ctypes.POINTER(ctypes.c_float)
 
 def lib():
     os.makedirs(os.path.dirname(LIB), exist_ok=True)
-    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", LIB, os.path.join(HERE, "..", "src", "clip.c")], check=True)
+    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-I" + os.path.join(HERE, "..", "src"), "-o", LIB, os.path.join(HERE, "..", "src", "master", "clip.c")], check=True)
     d = ctypes.CDLL(LIB)
     d.clip_block.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float, F, F, ctypes.c_int]
     return d

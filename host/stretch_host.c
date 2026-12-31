@@ -5,7 +5,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
-#include "../src/stretch.h"
+#include "../src/stretch/stretch.h"
 
 struct arr { const float *l, *r; int n; };
 

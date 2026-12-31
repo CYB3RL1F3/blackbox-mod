@@ -1,4 +1,4 @@
-"""gen_wtratio.py: writes src/wt_ratio.inc, the Wavetable render's per-block set-up worked out ahead (2.7).
+"""gen_wtratio.py: writes src/wavetable/wt_ratio.inc, the Wavetable render's per-block set-up worked out ahead (2.7).
 
 What wt_dsp.c render() worked out every block from the note's Detune d (0..50 cents, clamped) and oscillator count k
 (0: Detune 0; 1, 2, 3: Unison 3 / 5 / 7) alone, as the unit's build computes it, operation for operation:
@@ -13,7 +13,7 @@ What wt_dsp.c render() worked out every block from the note's Detune d (0..50 ce
    n = 0.5 * (x / r + r) from r = max(x, 1) until n == r, 40 at most (vdiv / vadd / vmul, nothing fused).
 Each value is written as a hex float, so the table holds exactly these bits. test_wtmemo.py checks the image's tables
 against this model, every ratio against the image's own m_exp run under Unicorn, and the gains a block really uses.
-    python3 gen_wtratio.py            # writes src/wt_ratio.inc
+    python3 gen_wtratio.py            # writes src/wavetable/wt_ratio.inc
 """
 import math
 import sys
@@ -93,6 +93,6 @@ def text():
 
 
 if __name__ == "__main__":
-    path = sys.argv[1] if len(sys.argv) > 1 else "src/wt_ratio.inc"
+    path = sys.argv[1] if len(sys.argv) > 1 else "src/wavetable/wt_ratio.inc"
     open(path, "w").write(text())
     print("wrote", path)

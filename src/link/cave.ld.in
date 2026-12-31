@@ -1,0 +1,51 @@
+/* Two regions, generated into out/cave.ld by build.sh (which substitutes the bank 2 object list).
+
+   CAVE  - bank 1, appended directly after the stock image (which ends at 0x080F1E78: 728,696 bytes). The SD installer
+           says "unable to verify" for an image it will not take, and its limit is LOWER than the end of bank 1 at
+           0x08100000 (3.1.G, 76 bytes past it, was the first image it refused). On the owner's unit, 2026-12-21:
+           CYBERBOX images of 785,479 bytes and of 785,651 bytes (cave 56,955, ending at 0x080FFCF3) installed; one
+           of 785,663 bytes (cave 56,967, ending at 0x080FFCFF) was refused: "unable to verify". The true limit lies
+           between the last two and is not known (it may be size + 4 <= 0xBFD00, a check word after the image:
+           unproven). So the cave is 0xDE7B = 56,955 bytes at most - the largest image PROVEN to install - and
+           the linker enforces it for every build, RELEASE and dev; test_imagesize.py holds the image to 785,651 bytes
+           and this region to that number. Raise it only after a bigger image has installed on a unit.
+   BANK2 - flash bank 2, which the installer never writes and our own code programs over USB (see BANK2.md: the
+           chip has 2 MB, SWAP_BANK_OPT is 0, and program / erase / EXECUTE are all proven on the test unit).
+           Sectors 0-5 only: 0x08100000 to 0x081BFFFF, 0xC0000 = 786,432 bytes, header included - b2.h's B2_LIMIT,
+           the most the card loader (b2load.c) accepts and erases, so a payload it would refuse fails the LINK instead
+           of shipping (test_bank2.py). Sector 6 holds the loader's claim; SECTOR 7 IS THE UNIT'S FACTORY CALIBRATION
+           at 0x081E0000. Neither may ever be in this region.
+   Calls between the two are a plain BL - 57 KB apart, well inside range - so no veneers and no relocation. */
+MEMORY {
+  CAVE  (rx) : ORIGIN = 0x080F1E78, LENGTH = 0xDE7B
+  BANK2 (rx) : ORIGIN = 0x08100000, LENGTH = 0xC0000
+  DEAD1 (rx) : ORIGIN = 0x08095328, LENGTH = 0x5E8
+  DEAD2 (rx) : ORIGIN = 0x08096754, LENGTH = 0x380
+}
+/* DEAD1 / DEAD2 (CYBERBOX): stock code nothing runs any more, in bank 1, reused for code of ours.
+   DEAD2 is the preset writer FUN_08096754 (both parts of its body and the pool between them, to 0x08096ad3): savexml.c
+   replaced all five of its calls. DEAD1 is the three helpers only it called (FUN_08095328, FUN_08095440 and all of
+   FUN_0809557c: its first block, then from 0x080956b0 the rest of its body and pool to 0x0809590f, which only that first
+   block branches into; FUN_08095910 follows) with their pools: 904 bytes until the room fix of 12-22, 1,512 since. test_deadcode.py proves nothing outside reaches into either range - no branch, no
+   literal load, no pointer word anywhere in the image or in bank 2 - and patches/cave.py writes them over stock's bytes
+   (checked first, like every patch). The two 32-byte name helpers savexml.c still calls (FUN_0808e3d0 / FUN_0808e45c)
+   are not in them. Objects go here BY NAME (build.sh DEAD1_SRCS / DEAD2_SRCS): ordinary bank-1 code, hooks included. */
+SECTIONS {
+  /* The header goes first in bank 2: magic, build id, length, checksum, filled in by build.sh after the link. */
+  .b2head : { KEEP(*(.b2head)) } > BANK2
+  /* Then its busiest functions, each at its place in the instruction cache (out/b2place.ld, written by b2place.py from
+     src/b2/b2place.list; the gaps are this link's own), then the rest object by object. */
+  .bank2  : { @B2_OBJS@ } > BANK2
+  .dead1  : { @DEAD1_OBJS@ } > DEAD1
+  .dead2  : { @DEAD2_OBJS@ } > DEAD2
+  /*
+   * The cave is laid out however the linker likes: nothing outside it holds one of its addresses except the
+   * patches, which are worked out from this link's symbols every build (patches/*.py). Until 3.3.c it had one
+   * PINNED address, 0x080f8b40, for a jump that bank 2's code called - see rev4.c for how that went.
+   */
+  .cave   : {
+    *(.text .text.* .rodata .rodata.*)
+    *(.diag .diag.*)   /* FAULT_SHOW's screen (fault.c), last: its code moves nothing else in the cave */
+  } > CAVE
+  /DISCARD/ : { *(.data .data.* .bss .bss.* COMMON .ARM.exidx* .comment) }
+}

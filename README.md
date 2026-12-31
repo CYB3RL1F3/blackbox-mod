@@ -12,7 +12,7 @@ out (new FX, fixes). That's all the list is for.
 
 ## What it adds (CYBERBOX)
 
-TOOLS shows the release's name as the version (`CYB2.11`). Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
+TOOLS shows the release's name as the version (`CYB2.13`). Still two files on the card, `BLACKBOX.bin` and `BBEXTRA.BIN`, and both changed:
 copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. Nearly everything new lives in the second file: without a matching
 `BBEXTRA.BIN` the Blackbox runs as JOEBOX 2 runs without its own (see [The second file](#the-second-file)).
 
@@ -415,7 +415,8 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   source (`LREC` before 2.7). The MOD pages of Main+'s settings (2.9) and of Reverse and Direction (2.11) have the whole
   list. LIVE REC is listed on a pad's MOD page and on its FX 1 to FX 4 send pages only; a
   sequence's own MOD page, and every list without `BBEXTRA.BIN`, is the same list without it. The Delay and Reverb
-  cells list none, CC, MOD SEQ, PTCH, MODW, MVOL, MPAN. Only the names and the order change: a slot keeps its source
+  cells list none, CC, MOD SEQ, PTCH, MODW, MVOL, MPAN. Since 2.12 all these lists but a sequence's end with MAC1, MAC2,
+  MAC3, MAC4 (Macros, below). Only the names and the order change: a slot keeps its source
   and preset.xml its name, so every project opens, looks and sounds as before.
 - **LIVE REC** (2.6; free takes since 2.7): record what your hand does to a knob, and play it back exactly. A new
   Source, `LIVE REC` (`LREC` before 2.7), after MOD SEQ in the Source list on a pad's MOD page and on the FX 1 to FX 4
@@ -451,6 +452,72 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   Touch another pad and the keyboard follows. A held key keeps playing the pad it started until you let go, even if you
   pick another pad, switch Live Mode off or change MIDI Seq meanwhile. Other channels (Global In, a pad's own MIDI In)
   work as before, and Off is JOEBOX 2's MIDI. It needs `BBEXTRA.BIN`: without it the row reads `---`.
+- **Macros: `MAC1` to `MAC4`** (2.12): four knobs of the project, 0 to 100 %, that each move as many settings as you like.
+  - Give a setting to a macro: open its MOD page as for an LFO (pick the knob, INFO), turn Source to the end of the list, `MAC1`,
+    and set the Amount. It works on a pad's settings (Main, LFO, Main+, Pitch, Reverse...), its FX 1 to FX 4 sends, and the
+    settings of the Delay, the Reverb, FX 3 and FX 4. The setting stays where its knob is while the macro is at 0 %, and goes up by the
+    Amount as the macro goes to 100 % (down with a negative one). Several macros, or a macro and an LFO, on one setting add up.
+  - Turn them: press MIX twice for **Mute**, three times for **Solo**. The four bars at the sides are the macros: MAC1 left above,
+    MAC2 left below, MAC3 right above, MAC4 right below. Drag a bar to set its macro. Tap a bar: the bars light up and the four
+    knobs turn the four macros; tap again and the knobs are Level and Pan again. The choice holds until power-off. The
+    pads, the needles and the plain Mixer are as before.
+  - Let something else turn them: `...` at the foot of a bar opens that macro's own MOD page, three slots as everywhere.
+    - **CC** (or Learn, then move the controller): CC 0 to 127 is the macro from 0 to 100 %.
+    - **LFO** (2.13): the macro has an LFO of its own. `...` at the end of that row opens its page: Wave, Rate, Trig, Offset, the waves and
+      rates of a pad's LFO. Trig: Free runs on, Retrig starts over at PLAY, Once does one cycle from PLAY and stays at its end. It starts
+      on Sine+, one bar. The three slots share the one LFO.
+    - **MOD SEQ**: the steps of a MOD sequence.
+    - **LIVE REC** (2.13): press REC, turn the knob, drag the bar or move the CC, press REC again: the macro repeats the move, on its own
+      `Take:`. Moved by hand while it plays, it is yours until the take's next start.
+    - **SCRIPT** (2.13): [your own](#script-write-your-own-modulation).
+    - **EXP1, EXP2, PUMP, LINR** (2.13): the four duckers' curves, struck by the pad that the `Pad:` row says.
+
+    All but the CC and the take are added to where the knob is. A grey line in the bar shows where the macro is.
+  - See what a macro moves: `List` at the top right of its MOD page (`...` at the foot of its bar) shows every setting that follows it,
+    pad by pad, then the Delay, the Reverb, FX 3 and FX 4, with its Amount. An encoder scrolls, the button at the top right shows the next
+    macro, `List` or BACK returns. It only shows: a setting's Amount is changed on that setting's own MOD page.
+  - A macro glides to its new place in about 25 ms, so the steps of a CC are not heard. With no macro in use nothing runs and nothing
+    changes; a slot on a macro at 0 % costs what any slot costs, and a macro that is up costs what an LFO on those settings costs.
+  - The four values and their CCs are saved with the project; the slots with the pad (also in `.clip`, `.clipgrp`, `.fx1` to `.fx4`
+    files, COPY, PASTE and UNDO). It needs `BBEXTRA.BIN`: without it no list has the four and the bars are not there.
+- **SCRIPT: write your own modulation** (2.13): a file of a few lines, TypeScript or JavaScript, in `\Scripts` on the card, is a source like
+  an LFO: `SCRIPT` in the Source list. It knows the beat, the tempo and the sound of its pad. See
+  [SCRIPT](#script-write-your-own-modulation).
+- **Granular pads: every knob moves, Freeze, Scan and Gran+** (2.12). The six knobs of the Gran page are where they were.
+  - **All of them can be modulated**: Grain Size, Density, Scatter, Window and Pan Rnd have the three "..." slots Speed had, with every
+    source of a pad: LFO, LFO2, LFO3, ENV, VEL, KEY, MOD SEQ, LIVE REC, MODW, PTCH, the macros, another pad's envelope... A CC turns the knob itself.
+    An LFO on Density goes from single grains to a cloud; a MOD SEQ on Grain Size changes the texture step by step.
+  - **FREEZE** (the page's seventh knob) slows the playhead down to a stop at 100 %: the grains go on, on the same spot of the sample.
+  - **SCAN** (the eighth) moves the spot the grains are read from, over what Start and Length leave of the sample. Freeze at 100 %, then
+    play the sample by hand with Scan, or give Scan an LFO or a MOD SEQ. On a long sample the grains wait for the card where they are,
+    so a fast Scan is a little coarser there, never silent.
+  - **Gran+**: press the Gran tab again for five more knobs, and again to go back. **PITCHRND**: each grain up or down at random, up to an
+    octave. **SCALE**: the notes those grains may take: Free, Semi, Octave, Fifths, Major, Minor, Penta, Shimmer (only up, by octaves).
+    **LEVELRND**: some grains quieter. **SPACERND**: grains that come late, a looser rhythm. **GLIDE**: Scan slides to its new place
+    in up to a second. All five have their "..." slots too.
+  - A turn of a knob is heard on the next grain and never cuts the sound. On a pad that uses any of this, Density and Grain Size answer at
+    once too (a sparse cloud could take three seconds before). A pad that uses none of it sounds as in 2.11 and costs a little less.
+  - Saved with the pad, in the project and in `.clip`, `.clipgrp`; COPY, PASTE and UNDO take them. It needs `BBEXTRA.BIN`: without it
+    the page has its six knobs.
+- **Clip Speed** (2.12): a `Speed:` row on a Clip pad's POS page, right under Stretch: x1/4, x1/3, x1/2, x2/3, x3/4, x1, x3/2, x2, x3, x4.
+  - A break at half time, a pad four times slower under the beat, a loop at double time for a fill. The clip stays on the beat: at x1/2 a
+    one-bar loop lasts exactly two bars, at x2/3 a bar and a half.
+  - Stretch says how it sounds. **Stock** is a tape: slower is lower (x1/2 is an octave down). **Smooth, Keyframe, Cyclic and Texture** keep
+    the pitch, and Pitch goes on doing its own job.
+  - Turn it while the clip plays: you hear it at once, the sound does not stop, and the clip lands where it would be if it had played at that
+    speed since the start of its bar. Back at x1 it is on the beat as before.
+  - It works with every Sync, Start and Length, Beat Count, Launch Quant, Loop Mode and Reverse. A Song's section waits for the clip's real length.
+- **Texture, a fifth Stretch** (2.12), on Clip pads and on Slicer pads with Sync on, as the others: the clip becomes a cloud of short grains, two at a time, that keeps the pitch and
+  goes at the clip's tempo and Speed. Two more rows open under Stretch: **Grain Size**, 10 to 200 ms (60), and **Scatter**, 0 to 100 % (20 %): how
+  far from its place each grain may start. Long grains with a lot of Scatter blur a loop into a pad; short ones buzz and stutter; at Speed x1/4 a
+  drum break becomes a drone. Scatter 0 at the clip's own tempo is the clip itself. Both rows are heard on the next grain. It costs the
+  processor what Cyclic does, a quarter of Smooth.
+  - **Grain Size and Scatter can be modulated**: each has the three "..." slots Reverse has, with every source (velocity, key, envelope, the
+    three LFOs, wheel, bend, MAC1 to MAC4, MOD SEQ, LIVE REC, another pad's envelope) and a CC with Learn. The box shows which slots are
+    set; the wheel, the bend or a LIVE REC take on one writes the value you hear in cyan. A grain keeps the size and place it was born with, so nothing clicks:
+    an LFO on Grain Size goes from a buzz to a blur, a MOD SEQ on Scatter smears one step out of four.
+  - Speed, Texture and its two rows are saved with the pad, in the project and in `.clip`, `.clipgrp`; COPY, PASTE and UNDO take them. A pad
+    that uses none sounds and costs what it did. It needs `BBEXTRA.BIN`: without it there is no Speed row and Stretch is Stock.
 - **PGM Out** (2.12): a project recalls its sound on the synth you play it with. Two rows on TOOLS > MIDI, after Live Mode:
   `PGM Out:` Off or a program, 1 to 128, and `PGM Ch:` 1 to 16. The Blackbox sends that MIDI Program Change once when the
   project loads (if it is not the one it sent last), once after power-on, and once when you turn either row: the value the
@@ -463,6 +530,22 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   audio input plays through the pad, with the grains or alone. Same sound and same processor time as on a Sample pad, and
   saved the same way. With both Off the pad sounds and costs what it did. A Sample pad with an insert that was switched to
   Granular kept the insert, with no row to see it: now it is there.
+- **Input on In 1+2 is stereo on every pad** (2.12): In 1 on the left, In 2 on the right, with no note, under a mono WAV and
+  under a stereo one, on every kind of pad. It was so only while something stereo sounded on the pad: else In 1 played on
+  both sides and In 2 was lost. A mono WAV under it stays in the middle, at its level. Going from one source to another
+  fades over one audio block instead of a click. In 1, In 2 and Off sound and cost what they did on every pad but Clip and
+  Slicer ones (next entry). It needs `BBEXTRA.BIN`: without it In 1+2 is as before.
+- **The input on Clip and Slicer pads: once, not twice** (2.12). While such a pad's clip or slice played, the input went in it
+  twice and its insert ran twice: the input was 6 dB louder than with the clip stopped, a Phaser or a Flanger swept at twice its
+  Rate and buzzed. Now the input keeps one level, clip playing or not, the insert runs once at the Rate you set, and the input never
+  clicks as a clip starts, ends or is choked. **While a clip plays the input is 6 dB lower than in 2.11**: if you had set the input's
+  gain by ear around that, turn it up (a pad's Level and Pan never act on the live input, as before). It saves processor time while
+  the clip plays. MUTE pressed while a clip plays fades the input out over a block instead of cutting it.
+  Input Off sounds as it did. Without `BBEXTRA.BIN` the input is still doubled under a playing clip, as in 2.11.
+- **Pack keeps every LIVE REC take** (2.13). Packing a project with samples to copy could lose takes when the open project and the
+  packed one had more than 16 between them (the open one packed: more than 8), and left no room for new ones until the next load. Now
+  each take goes through as it is, whatever is open.
+- **A long MOD page stays where you scrolled it** (2.13) when a source is changed or a row under it opens. Before, it jumped back.
 - **Outlined Waveform labels** (from upstream pull request #9): the four corner knob labels on the Waveform screen
   (Start, End, Beats, BPM and the like) are white with a black edge, in every pad mode, so they read on the waveform and
   on the background alike. Always on with `BBEXTRA.BIN`; without it they stay stock grey.
@@ -522,7 +605,7 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
   engine plays at that moment, every source added up. The white needle, the number and the orange dot stay on the
   knob's setting and what your hand or a MIDI controller does (Pitch bend too, since 2.7). Where both meet, only the
   white one shows. It is on the pad's Main page (Level, Filter, Pitch, Res, Attack, Decay, Release), the LFO page (Rate,
-  Depth), a Granular pad's Speed and the Delay's and Reverb's knobs (MOD SEQ); the Mixer shows it as a grey Pan marker,
+  Depth), a Granular pad's Speed, the Delay's, the Reverb's, FX 3's and FX 4's knobs (MOD SEQ, the macros); the Mixer shows it as a grey Pan marker,
   and the FX grid, with a pad picked, as a grey line across the FX 1 to FX 4 bars where the send plays now. A pad that is
   silent shows its last note, LFO 2 / 3, MOD SEQ and LIVE REC moving on. Values without a needle look as before. The
   sound is unchanged, and without `BBEXTRA.BIN` there is no grey needle.
@@ -543,6 +626,110 @@ copy both. This project is a fork of the blackbox-mod initiated from JOEBOX 2. N
 - **Saved projects stay JOEBOX 2's size.** A color, name, Oscillator or Wavetable setting left at its default is not
   written to `preset.xml` (loading puts the default back), so a project that uses none of them saves exactly as
   JOEBOX 2 saves it, with or without `BBEXTRA.BIN`.
+
+## SCRIPT: write your own modulation
+
+An LFO is a function: give it the beat, it gives back a height. SCRIPT (2.13) lets you write that function.
+
+```ts
+// a sine, one wave a beat
+export default (audio, clock) => Math.sin(clock.beats * 2 * Math.PI);
+```
+
+**Use it**
+
+1. Write the file on your computer, `wobble.ts`, and copy it to `\Scripts` on the card (folders inside it are fine). `.ts` is TypeScript, `.js`
+   JavaScript.
+2. On the Blackbox open a setting's MOD page (pick the knob, INFO) and turn Source to `SCRIPT`. A `Script:` row opens under it: touch it, or turn
+   the top-right knob on it, and the files open. Any knob goes through them, `Load` takes one. It plays from there on; set the Amount.
+3. Changed the file? Choose it again: it is read again, and the old one plays until the new one is ready.
+
+It is in the Source list of every setting that has MOD SEQ but a sequence's own: a pad's knobs and its FX sends, the Delay, the Reverb, FX 3, FX 4
+and the macros. A project can use 16 different scripts, each on as many knobs as you like (on the FX sends and the macros, scripts and MOD SEQ
+share 32 slots).
+
+**The value.** The Blackbox calls your function again and again, up to 375 times a second. What it returns moves the knob: **1 is the slot's
+whole Amount up, -1 the whole Amount down, 0 the knob where it is.** You may go further: on Pitch, at Amount 100 %, 1 is 12 semitones, so **-4 is 48
+semitones down** (`drop48.ts`). Something that is not a number (0 / 0) is left out, and the last value stays.
+
+**`clock`**, where the music is:
+
+| | |
+|---|---|
+| `clock.beats` | beats since Play, with the fraction: 4.5 is the middle of the 5th beat. Below 0 in a lead-in |
+| `clock.bars`, `clock.steps` | the same in bars of 4 beats, and in sixteenths |
+| `clock.playing` | `true` while the sequencer plays. Stopped, `beats` goes on at the tempo |
+| `clock.tempo`, `clock.seconds` | BPM; seconds since Play |
+| `clock.block`, `clock.rate` | the time from one call to the next, in beats; 48000 |
+| `clock.wait(beats)` | in an `async` function: `await clock.wait(0.5)` |
+
+`beats % 4` is the place in the bar. Before beat 0 it is negative: `((beats % 4) + 4) % 4` is right everywhere.
+
+**`audio`**, the sound of the pad, left and right mixed, before its FX, one block (2.7 ms) late:
+
+| | |
+|---|---|
+| `audio.level`, `audio.peak` | how loud it is, how high its highest peak, 0 to 1 |
+| `audio.points(16)` | the peaks of its 8, 16 or 32 parts |
+| `audio.samples()` | all 128 samples, -1 to 1 |
+
+On the settings of an FX and of a macro there is no pad: `audio` is silence there.
+
+**The language.** Everything modern code is made of: functions kept and passed on, arrays with `map`, `filter`, `sort` and the others, objects, classes,
+text, `Map` and `Set`, `try`, `async`, `setTimeout` and `setInterval`, `Math`, and all of TypeScript's types, which are only read over: check them in your
+editor. `import { clamp } from "./shapes"` takes functions from another file. What is outside your function runs once, as the script
+loads; a variable there keeps its value from call to call, for each pad on its own.
+
+Not there: the web and the computer (no `fetch`, no files, no `window`), regular expressions, `JSON`, `Date`, `Symbol`, `eval`, generators
+(`function*`), decorators, big integers, `import()`: the box names the one it met. `console.log` is read and shows nothing. The third argument,
+`note`, comes later.
+
+Small differences with a browser: `Math`'s functions are right to about a millionth; a text holds the first 256 characters of Unicode (accents, no
+emoji); `sort()` of numbers wants its function, `sort((a, b) => a - b)`, and without one it takes about 128 at most; `Object.freeze` leaves a list
+free; an error has no `stack`; `map` and the others take no second argument; a list grows with `push`: writing past its end can stop the script,
+and the box says so.
+
+**`async`** is for a curve told in order: `await clock.wait(1)` waits a beat, and waits one after the other stay on the grid. While an `async` function
+waits it is not called again and the knob stays; what it returns in the end is the next value. `fill.ts` shows the other way: a score for each bar that
+runs beside the function.
+
+**When something is wrong**, a box says so, `shapes.ts line 12: unknown name spede`, a warning sign stands on the Script row, and the slot moves nothing.
+Correct the file and choose it again. A script that never ends (`while (true)`) is stopped the same way, and the sound goes on. A missing file is told
+too: its slot and its name stay in the project, and it plays again once the file is back.
+
+**Limits**
+
+| | |
+|---|---|
+| Scripts | 16 different ones a project. A project or a pad that brings a 17th loses that slot, and `16 scripts at most` says so |
+| A script | 500 KB with all it imports, 32 files, a path of 127 letters |
+| Loading | 5 s a script, from your touch to its first move; then it fails: `long.ts: over 5 s to read`. Only a very big one comes near that: 5 KB are there at once, 500 KB take a second or two, longer while 16 pads play. Nothing is lost: choose it again once the sequencer has stopped |
+| One call | 4,000 steps, about one an operation; long texts, lists and sorts count for what they take, so a call never holds the sound up; before the first call, 1,000,000 |
+| Memory | numbers, arrays and functions called by name: 1 to 3 KB. Classes, objects, text, `async` ..: about 40 KB for each pad it plays on. While it is read, two to three times the file's size: a very big one may not fit beside a big project (`not enough memory`) |
+
+**What it costs the processor**: an LFO on the clock about 0.25 %, a follower on `audio.level` 0.4 %, a loop over `audio.samples()` 2.7 %. A long script that uses
+the clock only is worked out ahead of time: `strange-lfo.ts` is 0.11 %. Scripts that are too heavy together take turns: each is then
+called less often, and none is refused. A project without a script costs nothing more.
+
+**Where it is saved.** The project keeps the file's name, not the file: `.clip`, `.seq`, `.clipgrp`, `.seqgrp`, `.fx1` to `.fx4`, COPY, PASTE and UNDO do too. **Pack**
+copies the scripts and all they import into the project's folder, beside its samples, with the folders they had
+(`\Presets\NAME\Scripts\wobble.ts`), so the folder alone can go to another card; one that has an error or is not there is left out, and that is told. **Save As** takes such
+copies along. **Clean** never removes a script. SCRIPT needs `BBEXTRA.BIN`: without it the list does not have it.
+
+**To start from**: [`scripts/`](scripts) in this repository. Copy the `.ts` files to `\Scripts`, and change the numbers at the top of each.
+
+| | |
+|---|---|
+| `wobble.ts` | a filter LFO with another speed on every beat |
+| `follower.ts` | the louder the pad, the higher: an auto wah |
+| `drop48.ts` | the pitch falls by 48 semitones at the end of every other bar |
+| `strange-lfo.ts` | irregular, never the same bar twice; it imports `shapes.ts` |
+| `shapes.ts` | small tools for your own scripts; played by itself, four ways to go up and down, one a beat |
+| `bounce.ts` | two balls that bounce faster and faster (a class) |
+| `fill.ts` | three calm beats, then a fill (`async`) |
+
+`cyberbox.d.ts` and `tsconfig.json` stay on the computer, beside your scripts: with them a code editor (Visual Studio Code, for one) completes
+`clock.` and `audio.` and underlines mistakes before the card goes back into the Blackbox. There you write `(audio: Audio, clock: Clock)`.
 
 ## From JOEBOX 2
 
@@ -565,8 +752,8 @@ New in JOEBOX 2, for chopping and stretching samples:
     Beat Count follow. It sticks until you load a new sample.
   Entering ChopShop sets Launch Mode to Gate, Sync on and Stretch to Cyclic. Loading a new sample onto a ChopShop pad
   chops it again on its own.
-- **Time-stretch models.** On the POS page, under Sync, there's a **Stretch** row: Stock, Smooth, Keyframe or
-  Cyclic. Each one changes how a synced clip gets squeezed or stretched to your project tempo. Stock is the
+- **Time-stretch models.** On the POS page, under Sync, there's a **Stretch** row: Stock, Smooth, Keyframe,
+  Cyclic or, since 2.12, Texture (above). Each one changes how a synced clip gets squeezed or stretched to your project tempo. Stock is the
   Blackbox's own. Smooth is the clean one, Keyframe follows the transients, Cyclic has that chopped sampler color.
   They work inside stock's own sync, so timing stays exactly as stock plays it. It's on Clip pads, on Slicer pads
   with Sync on, and on Clip pads with Sync set to Slice, where each slice gets stretched to the tempo, not just moved.
@@ -617,8 +804,10 @@ New in JOEBOX 2, everything else:
 
 From JOEBOX 1 (new since 3.1.n then):
 
-- **Live input on a pad**: an "Input" row on a pad's Conf tab (Off, In 1, In 2, In 1+2). The audio input plays
-  through that pad, so it gets the pad's insert, its reverb and delay sends, its level and pan, and the master FX.
+- **Live input on a pad**: an "Input" row on a pad's Conf tab (Off, In 1, In 2, In 1+2: In 1 or In 2 on both sides, or
+  In 1 on the left and In 2 on the right, since 2.12 whatever plays on the pad). The audio input plays through that pad, so
+  it gets the pad's insert, its Saturation, its own filter and delay, its FX sends and the master FX. The pad's Level and
+  Pan are its notes' and leave the input as it comes.
   Muting the pad mutes it. Since 2.6, switching Input on fades the line in over one audio block (2.67 ms), and
   switching it Off fades it out over the next one, instead of a click either way; in between it plays exactly as
   before. Without BBEXTRA.BIN it switches as before.
@@ -718,6 +907,23 @@ New in CYBERBOX:
   by hand on a pad with no slot, in a project that has never used Main+ or a Reverse slot, it goes on as it was and the
   next one is right). A very fast source turns the sample many times a second and buzzes, and a pedal that trembles
   between 0 and 1 turns it with every step (on MODW, Amount 50 % cures it).
+- Macros (2.12): a sequence's settings (Step Len, Transpose...) have no macro in their list. The four names are fixed. A macro has one LFO and
+  one take, whatever its three slots say; no pad's ENV, VEL or KEY can turn it. A project opened and saved with 2.12
+  loses its scripts' slots and the macros' LFO settings, and there the macros' LFO, takes and duckers stand still; with 2.11 or older it keeps
+  the slots on the macros, silent, and loses the macros' values and CCs.
+- Granular pads (2.12): a pad has 12 slots in all, as before, so its thirteen grain knobs cannot all have one at the same time; a thirteenth
+  slot is not taken, and nothing says so. A Granular pad plays one note at a time whatever its Poly says, as on the original firmware. A
+  very first grain far into a long sample can start a few milliseconds late, while the card reads. A project opened and
+  saved with 2.11 or older loses Freeze, Scan and the five Gran+ knobs.
+- Clip Speed (2.12) is on Clip pads only: a Slicer or ChopShop pad has no Speed row (made one, a Clip keeps its Speed for when it is a Clip
+  again). Speed has no "..." button: turn it by hand. x2 to x4 read the card two to four times faster: many long
+  clips at x4 together can have gaps on a slow card, as when they are pitched up that far. At x3 and x4 the last instants of the clip are
+  under a fade before it loops, as at x1.
+- Texture (2.12) blurs attacks, it is made for that: for tight drums use Cyclic or Smooth. Its two rows' slots count in the pad's 12; they
+  rest, and stay, while Stretch is on another setting. Grains of 10 ms with a lot of Scatter are about 1 dB
+  lower. A project opened with 2.11 or older plays Stock where Texture was, and one saved there loses Speed, Grain Size and Scatter.
+- The input on a Clip pad (2.12): turn its Type to Sample while its clip still plays, and strike it before that clip has ended: with
+  Saturation or a filter of the pad's own there can be one click when the old clip ends, as in 2.11.
 - PGM Out (2.12): the program is sent once, so a synth or a computer that is switched on, plugged in or ready only after the
   project loaded may not have had it: turn the row one step away and back. The rows move one program a step. A project
   saved on a Blackbox without `BBEXTRA.BIN` loses its two values.
@@ -790,7 +996,7 @@ From earlier builds:
   material it picks something else entirely. Then set Beats yourself. "Fail 3" means it couldn't find a steady tempo
   at all, which is normal on short samples and anything without a beat.
 - The Waveform section knobs and Detect are on Clip pads only. Stretch is on Clip and Slicer pads.
-- Smooth costs more CPU than the other stretch models. Cyclic is the light one when a lot of clips need stretching.
+- Smooth costs more CPU than the other stretch models. Cyclic and Texture are the light ones when a lot of clips need stretching.
 - Polyphonic pads with long releases add up fast: every ringing note is a voice, and Fidelity modes and
   saturation run on each one. Heavy inserts (Phaser) on top of that will overload. Resample if you can.
 - ChopShop's Beat and 1/4 to Bar chops stop at 128 slices, the Slicer's limit, so on a long song Beat covers the
@@ -863,10 +1069,13 @@ Either build refuses to link a `BLACKBOX.bin` over 785,651 bytes, the largest im
 
 How it works: the stock image is left as it is, apart from two stretches of stock code that nothing reaches any more
 (its preset writer and helpers only it called, replaced since JOEBOX 2 by a writer that streams the file;
-`test_deadcode.py` proves nothing calls them), which now hold mod code. New code (`src/`) is compiled and appended
+`test_deadcode.py` proves nothing calls them), which now hold mod code. New code (`src/`, a folder for each family:
+[src/README.md](src/README.md)) is compiled and appended
 after it, and a handful of call sites and table entries (`patches/`) are redirected to the new code.
 
-`./check.sh` builds, patches and runs every suite (`test_*.py`) under Unicorn (`pip install unicorn capstone numpy scipy`).
+`./check.sh` builds, patches and runs every suite (`tests/*/test_*.py`) under Unicorn (`pip install unicorn capstone numpy scipy`).
+The suites are in folders of the same names as the sources'. After a build, one runs alone:
+`python3 tests/padfx/test_padfx.py`.
 Several of them hold the firmware's DSP against a build of the same C for the computer (`host/build.sh`, written
 for macOS). They test the new functions, not a full boot. The first power-on of any build is the real test.
 
@@ -874,8 +1083,9 @@ for macOS). They test the new functions, not a full boot. The first power-on of 
 
 ## What is and isn't in this repository
 
-In it: original source code, patch definitions (addresses and replacement bytes), tools, and MIT-licensed third-party
-DSP with its notices ([THIRD_PARTY.md](THIRD_PARTY.md)).
+In it: original source code, patch definitions (addresses and replacement bytes), tools, example scripts for
+[SCRIPT](#script-write-your-own-modulation), and MIT-licensed third-party DSP with its notices
+([THIRD_PARTY.md](THIRD_PARTY.md)).
 
 Not in it, and please don't add it in issues, pull requests or forks: 1010music's firmware, patched firmware images,
 decompiled or disassembled listings of the firmware, and 1010music's manuals or artwork.

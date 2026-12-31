@@ -1,4 +1,4 @@
-"""A project too big for the memory is read in pieces, src/bigproj.c (bank 2). Applied with `cave` (patches/cave.py).
+"""A project too big for the memory is read in pieces, bigproj.c (bank 2). Applied with `cave` (patches/cave.py).
 
 Two calls inside stock's project loader FUN_08096ad8, so every way into it is covered (a project load, Pack, Clean):
   0x08096c86  bl FUN_080971cc, "read the whole file, parse it"           -> bp_open_b2

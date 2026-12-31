@@ -1,4 +1,4 @@
-"""Audition renders for the transient shaper (src/transient.c, compiled for the Mac: the same file the firmware will
+"""Audition renders for the transient shaper (transient.c, compiled for the Mac: the same file the firmware will
 build), in 128-frame blocks like the engine. python3 host/render_transient.py [out_dir]
 
 First a numeric check on a synthetic kick (55 Hz body + 2 ms 3 kHz click, at -12 and -42 dBFS): the gain over time
@@ -26,7 +26,7 @@ MODELS = ["Differ", "Punch", "Smooth"]
 
 def lib():
     os.makedirs(os.path.dirname(LIB), exist_ok=True)
-    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", LIB, os.path.join(HERE, "..", "src", "transient.c")], check=True)
+    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-I" + os.path.join(HERE, "..", "src"), "-o", LIB, os.path.join(HERE, "..", "src", "transient", "transient.c")], check=True)
     return ctypes.CDLL(LIB)
 
 

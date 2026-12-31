@@ -1,4 +1,4 @@
-"""Sequencer: notes added or moved just ahead of the playhead play this pass (see src/seqfix.c). Apply with `cave`."""
+"""Sequencer: notes added or moved just ahead of the playhead play this pass (see seqfix.c). Apply with `cave`."""
 import os
 
 from thumb import ROOT, bl, symbols, word
@@ -13,25 +13,25 @@ PATCHES = [
     (NOTE_SEQ_VTABLE + 0x5C, word(0x0805C0F1), word(sym["seq_del"] | 1)),
     # the one call to the player: record "now" per sequence on the way in
     (0x0805D9A4, bl(0x0805D9A4, 0x0805D1D8), bl(0x0805D9A4, sym["seq_play"])),
-    # the note REC recorded keeps stock's index, every other add gets the fix (src/seqfix.c seq_set): the recorder's
+    # the note REC recorded keeps stock's index, every other add gets the fix (seqfix.c seq_set): the recorder's
     # send (FUN_080a02c0 @0x080a074c) passes the cell's id as the post's word (r3; no stock caller does), so its note
     # alone arrives with the sequence's own id. In place, the same 3 instructions; the post FUN_0804c798 stays stock's:
     # `movs r3,#0; add r2,sp,#0x68; ldr r1,[sp,#0x18]` -> `ldr r1,[sp,#0x18]; add r2,sp,#0x68; mov r3,r1`
     (0x080A0744, bytes.fromhex("00231aaa0699"), bytes.fromhex("06991aaa0b46")),
 ]
 
-# Sequence mode switch (src/seqmode.c): switching back across PADS restores the notes instead of clearing them
+# Sequence mode switch (src/seqs/seqmode.c): switching back across PADS restores the notes instead of clearing them
 PATCHES += [
     (0x0809FEF6, bl(0x0809FEF6, 0x08098254), bl(0x0809FEF6, sym["seqmode_cross_thunk"])),
     (0x0809FF08, bl(0x0809FF08, 0x08063CC0), bl(0x0809FF08, sym["seqmode_clear"])),
 ] + [(at, bl(at, 0x0809ACEC), bl(at, sym["seqmode_forget"]))
      for at in (0x0809E178, 0x0809E1FA, 0x0809E25E, 0x0809E896, 0x0809E954)]   # preset load / new: forget it
 
-# MOD sequences (src/stepmod.h, src/seqfix.c, src/stepmod.c; CYBERBOX): mode 3 of 0xb7
+# MOD sequences (src/stepmod/stepmod.h, src/seqs/seqfix.c, src/stepmod/stepmod.c; CYBERBOX): mode 3 of 0xb7
 PATCHES += [
     # the send of a cell's settings to the engine (FUN_080985a0) reads the mode once: the MOD mask follows it
     (0x08098610, bl(0x08098610, 0x08093E9C), bl(0x08098610, sym["sm_mode"])),
-    # ... and posts every layer-0 setting but EUCLID's 0x195 (src/euclid_thunk.S: the engine gets 2.5's messages)
+    # ... and posts every layer-0 setting but EUCLID's 0x195 (src/seqs/euclid_thunk.S: the engine gets 2.5's messages)
     (0x080985F8, bl(0x080985F8, 0x0804C59C), bl(0x080985F8, sym["eu_post"])),
     # the mode switch (FUN_0809fa50, case 0xb7) clears + backs up when the CLASS changes (PADS / KEYS-MIDI / MOD:
     # (mode + 1) >> 1), not only across PADS: `clz r3,r0; lsrs r3,#5; clz r2,fp; lsrs r2,#5; cmp r3,r2` ->
@@ -47,17 +47,17 @@ PATCHES += [
      bytes.fromhex("032828d020b9bdf8603023bb00bf00bf")),
 ]
 
-# A change of Step Mode (FUN_0809fa50, case 0x88) uses the grid's UNDO copy as its scratch: src/seqfile.c step_set_b2
+# A change of Step Mode (FUN_0809fa50, case 0x88) uses the grid's UNDO copy as its scratch: seqfile.c step_set_b2
 PATCHES += [(0x080A02AA, bl(0x080A02AA, 0x08098728), bl(0x080A02AA, sym["step_set"]))]
 
-# Ratchets (src/ratchet.h): the <seqevent> reader's note branch keeps the "value2" it already parsed ([sp,#0x14]) as the
+# Ratchets (ratchet.h): the <seqevent> reader's note branch keeps the "value2" it already parsed ([sp,#0x14]) as the
 # note's +0x14 word (the hit count). Its two pre-zeroings of the lentks / lencount locals are dead (each is read only
 # after the QueryInt that writes it returned 0) and become `ldr r3,[sp,#0x14]; str r3,[sp,#0x3c]`. Bank 1, so the word
 # is kept on load and save with or without bank 2; only bank 2 plays it. (Before the clipboard's: test_seqclip.py
 # wants those last.)
 PATCHES += [(0x08095C58, bytes.fromhex("07900890"), bytes.fromhex("059b0f93"))]
 
-# The Sequence Grid's clipboard (src/seqclip.c, src/seqclip_b2.c, CYBERBOX): cut / copy / paste a whole sequence
+# The Sequence Grid's clipboard (seqclip.c, seqclip_b2.c, CYBERBOX): cut / copy / paste a whole sequence
 PATCHES += [
     # the lower-right knob's turn (FUN_080b0b74 on its stepper, view + 0x1ae0): 3 positions (the third: CUT / COPY /
     # PSTE / CLR) only while the clipboard is there, else stock's 2 (the grid ctor's count at 0x080B5256 stays stock's)

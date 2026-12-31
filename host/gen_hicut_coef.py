@@ -1,4 +1,4 @@
-"""Write src/hicut_coef.inc: the reverb's High Cut as 12 dB/oct Butterworth low-pass biquads (RBJ cookbook, Q = 0.7071,
+"""Write hicut_coef.inc: the reverb's High Cut as 12 dB/oct Butterworth low-pass biquads (RBJ cookbook, Q = 0.7071,
 bilinear with the cut-off pre-warped, so each one is -3 dB at its frequency) at the reverb core's 29.8 kHz, and the same
 at the delay's return rate, 48 kHz (hicut_coef48), one row per list entry; the last entry is Off.
 python3 host/gen_hicut_coef.py"""
@@ -33,5 +33,5 @@ out.append("static const float hicut_coef48[HICUT_OFF][5] = {")
 for f in CUTS:
     out.append("    {" + ", ".join(f"{v:.9g}f" for v in lp(f, 48000.0)) + f"}},   /* {name(f)} */")
 out.append("};")
-open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "hicut_coef.inc"), "w").write("\n".join(out) + "\n")
-print("src/hicut_coef.inc:", len(CUTS), "cut-offs")
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "fx", "hicut_coef.inc"), "w").write("\n".join(out) + "\n")
+print("src/fx/hicut_coef.inc:", len(CUTS), "cut-offs")

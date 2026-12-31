@@ -1,4 +1,4 @@
-"""Reverb slot effect selector (Type: Plate / Room) and the Room algorithm (see src/fx2.c). Apply together with `cave`."""
+"""Reverb slot effect selector (Type: Plate / Room) and the Room algorithm (see fx2.c). Apply together with `cave`."""
 import os
 
 from thumb import ROOT, bl, symbols, word
@@ -46,7 +46,7 @@ PATCHES += [
 # wet back up to 48 kHz (two channels, one after the other, about 1 % of a block). In place, in the function's own 260 bytes
 # (0x08075b94..0x08075c98), no byte of the cave:
 #   push {r0-r4, lr}; bl b2_live; cbz r0, 1f; pop.w {r0-r4, lr}; ldr.w pc, =rs_obj_b2       bank 2 does the whole call:
-#   1: pop.w {r0-r4, lr}                                                                       src/resample_b2.c
+#   1: pop.w {r0-r4, lr}                                                                       src/stretch/resample_b2.c
 #   then stock's function, instruction for instruction, but for the two calls of its two-channel path
 #   (0x08075bd2..0x08075c34: 98 bytes, now 60): the frame count asked once (FUN_0804d8e8 only reads it) and left in the
 #   stack for both calls, the second call's counter not cleared first (FUN_08060490 clears it at once).

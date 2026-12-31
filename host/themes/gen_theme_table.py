@@ -1,4 +1,4 @@
-"""Write src/theme_palettes.inc from make_themes.py's THEMES: python3 host/themes/gen_theme_table.py.
+"""Write src/theme/theme_palettes.inc from make_themes.py's THEMES: python3 host/themes/gen_theme_table.py.
 The firmware's Theme list is SHIPPED below (order = the list on TOOLS); "Stock" is first and always present. Entry 0
 stays transparent black (stock's own entry 0 is 0x00000000), every other entry is opaque ARGB8888."""
 import contextlib
@@ -51,5 +51,5 @@ for short, name in SHIPPED[1:]:
     for i in range(0, 34, 6):
         out.append("    " + ("{" if i == 0 else " ") + ", ".join(f"0x{w:08x}u" for w in words[i:i + 6]) + ("}," if i + 6 >= 34 else ","))
 out.append("};")
-open(os.path.join(HERE, "..", "..", "src", "theme_palettes.inc"), "w").write("\n".join(out) + "\n")
-print("src/theme_palettes.inc:", len(SHIPPED), "themes")
+open(os.path.join(HERE, "..", "..", "src", "theme", "theme_palettes.inc"), "w").write("\n".join(out) + "\n")
+print("src/theme/theme_palettes.inc:", len(SHIPPED), "themes")

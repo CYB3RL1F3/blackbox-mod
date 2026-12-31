@@ -1,5 +1,7 @@
 #!/bin/sh
-# Compile src/*.c into the code cave (bank 1) and, for the files listed in BANK2_SRCS, into flash bank 2.
+# Compile src/*/*.c into the code cave (bank 1) and, for the files listed in BANK2_SRCS, into flash bank 2.
+# src/ has a folder for each family (src/README.md). A file's name is unique in src/: the lists below, and those in src/, name a
+# file without its folder, so a file may move to another one and the image stays the same.
 # Outputs: out/cave.elf, out/cave.bin (bank 1, spliced into the image by patch.py) and out/bank2.bin (bank 2,
 # programmed to 0x08100000 - see BANK2.md).
 # Munchi Delay's engine is IN by default since 3.2.m - it lives in bank 2, where ~900 KB is free, so the ~7 KB it
@@ -23,14 +25,22 @@ BANK2_SRCS="$BANK2_SRCS touchload stepmod monitor gran_b2 dfill euclid"   # the 
 BANK2_SRCS="$BANK2_SRCS pixels"   # stock's outline / line / glyph draws without a set-pixel call per pixel (GUI, through pixels_thunk.S)
 BANK2_SRCS="$BANK2_SRCS euclid_draw"   # the EUCLID editor's rings and panel (GUI only, called from bank 2)
 BANK2_SRCS="$BANK2_SRCS ratchet_play"   # the ratchets' hits (audio: seqfix.c seq_play -> rt_play_b2, bank 2 live only)
-BANK2_SRCS="$BANK2_SRCS liverec_eng liverec_xml liverec_ui"   # LIVE REC (src/liverec.h): reached only from bank 2 (seqsrc.c, seqpage.c, wavetable_b2.c)
+BANK2_SRCS="$BANK2_SRCS liverec_eng liverec_xml liverec_ui"   # LIVE REC (src/liverec/liverec.h): reached only from bank 2 (seqsrc.c, seqpage.c, wavetable_b2.c)
 BANK2_SRCS="$BANK2_SRCS insedit"   # a pad's insert / LFO 2-3 / Stretch edit reaches the engine at once (GUI: insert_thunk.S ins_post, rn_hook)
-BANK2_SRCS="$BANK2_SRCS itcm"   # fast code: copies the functions src/itcm.list names into ITCM once the pairing scan has passed (cpu.c b2_paired)
+BANK2_SRCS="$BANK2_SRCS itcm"   # fast code: copies the functions src/b2/itcm.list names into ITCM once the pairing scan has passed (cpu.c b2_paired)
 BANK2_SRCS="$BANK2_SRCS gridorder"   # 2.8: which corner of the 4 x 4 grids number 1 sits in (GUI, once a frame from wt_poll_b2)
 BANK2_SRCS="$BANK2_SRCS saveload saveload_ui fragxml clipfile seqfile"   # 2.8: .clip and .seq files (saveload.h)
 BANK2_SRCS="$BANK2_SRCS grp_ui colmenu clipgrp seqgrp"   # 2.10: .clipgrp and .seqgrp, a whole page as one file (saveload.h)
 BANK2_SRCS="$BANK2_SRCS fxfile"   # 2.11: .fx1 .. .fx4, one FX as a file (saveload.h)
+# 2.13: SCRIPT, a modulator written in TypeScript (src/scripts/script.h): the reader, both levels (disk task), then the interpreters (audio task)
+BANK2_SRCS="$BANK2_SRCS script_files script_words script_types script_output script_names script_values script_operators script_functions script_classes script_statements script_declarations script_modules script_link script_errors"
+BANK2_SRCS="$BANK2_SRCS script_plain_output script_plain_values script_plain_names script_plain_arrays script_plain_calls script_plain_operators script_plain_functions script_plain_declarations script_plain_statements script_plain_files script_plain_link"
+BANK2_SRCS="$BANK2_SRCS script_run script_heap script_text script_numbers script_objects script_lists script_strings script_builtins script_math script_promises script_primitives script_calls script_faults script_operations script_machine"
+BANK2_SRCS="$BANK2_SRCS scr_load scr_file scr_mem scr_xml scr_pack"   # .. its files: loading, the project's 16 scripts, their memory, preset.xml, Pack (disk task)
+BANK2_SRCS="$BANK2_SRCS scr_eng scr_sound scr_curve"   # .. its engine: a call a block, the pad's sound, curves worked out ahead (audio task)
+BANK2_SRCS="$BANK2_SRCS scr_ui"   # 2.13: SCRIPT's screens (scr_ui.h): the Script row, its way to the browser and back, the error box (GUI task)
 BANK2_SRCS="$BANK2_SRCS padfx"
+BANK2_SRCS="$BANK2_SRCS grain"
 BANK2_SRCS="$BANK2_SRCS padfx_dsp pdmem"   # 2.9: a pad's own filter and delay, the delays' memory (audio)
 BANK2_SRCS="$BANK2_SRCS revmod"   # 2.11: Reverse as a modulation target (audio: seqsrc.c, wavetable_b2.c, stretch_dsp.c; GUI: padfx.c, insedit.c)
 BANK2_SRCS="$BANK2_SRCS page2"   # 2.9: the pad view's second pages, Main+ and LFO+ (GUI)
@@ -38,30 +48,32 @@ BANK2_SRCS="$BANK2_SRCS bigproj"   # 2.10: a project too big for the memory, rea
 BANK2_SRCS="$BANK2_SRCS usbsleep"   # 2.9: the USB host's thread sleeps where stock spins (rename_thunk.S usbh_step / usbh_wait)
 BANK2_SRCS="$BANK2_SRCS resample_b2"   # 2.10: the reverb's and the pitched stereo clips' resampler, both channels in a pass (audio; patches/fx2.py, filter.py)
 BANK2_SRCS="$BANK2_SRCS pgm"   # 2.12: PGM Out, a project's MIDI Program Change (GUI task; Tools > MIDI)
+BANK2_SRCS="$BANK2_SRCS macro maclist maclfo"   # 2.12: MAC1 .. MAC4, four knobs any setting can follow (audio: seqsrc.c, while one moves; GUI: Mute and Solo; the list of what one moves; 2.13: its LFO)
+BANK2_SRCS="$BANK2_SRCS clipspd_ui txmod"   # 2.12: Clip Speed and Texture's knobs, the rows (GUI task; the sound is in stretch_dsp.c); the slots on Grain Size and Scatter
 BANK2_SRCS="$BANK2_SRCS ccabs"   # 2.7: a CC slot moves the knob (GUI frame through monitor.c; the MIDI object's lookup swapped in a RAM vtable)
 
-# The objects that go where stock's dead preset writer was (src/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
+# The objects that go where stock's dead preset writer was (src/link/cave.ld.in DEAD1 / DEAD2: 1,512 and 896 bytes; the link
 # fails if one outgrows its region). Plain bank-1 code: anything may go here, hooks included. rotate, modes_thunk,
 # pads_thunk and seqmode_thunk moved out of the cave (12-22: DEAD1 grew by the rest of FUN_0809557c), unchanged, for room
 # under the installer's limit (test_room.py).
 DEAD1_SRCS="envmod seqmode rotate modes_thunk pads_thunk wavnext_thunk cond_thunk wavetable_thunk"
 DEAD2_SRCS="meter seqlayer_thunk seqmode_thunk euclid_thunk"
-# ... and five smaller ones: src/dead.list
+# ... and five smaller ones: src/link/dead.list
 
 # One id for both banks in a build, so bank 1 can tell a matching bank 2 from a stale one. It is a hash of the
-# bank 2 sources and the per-file flags (src/cflags.list), NOT a timestamp: identical code has to give an
+# bank 2 sources and the per-file flags (src/link/cflags.list), NOT a timestamp: identical code has to give an
 # identical id, or reflashing an older image would need bank 2 reprogrammed even though the payload up there is
 # already right.
-B2_ID=$(for b in $BANK2_SRCS; do cat "src/$b.c"; done | cat - src/munchi_dsp.cpp src/b2head.c src/itcm.list src/cflags.list src/b2place.list src/b2place.py src/savexml.inc src/padfx_kern.inc | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
+B2_ID=$(for b in $BANK2_SRCS; do cat src/*/"$b.c"; done | cat - src/munchi/munchi_dsp.cpp src/b2/b2head.c src/b2/itcm.list src/link/cflags.list src/b2/b2place.list src/b2/b2place.py src/xml/savexml.inc src/padfx/padfx_kern.inc src/clips/clipspd.inc | shasum -a 256 | cut -c1-8 | awk '{printf "0x%s", $1}')
 
-CFLAGS="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror -DB2_ID=$B2_ID -DB2LOAD_WRITE=${B2LOAD_WRITE:-1}"
+CFLAGS="-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -Werror -Isrc -DB2_ID=$B2_ID -DB2LOAD_WRITE=${B2LOAD_WRITE:-1}"
 
-# The card loader (src/b2load.c) programs bank 2 from the card file: proven on the test unit with 3.2.z, 2026-10-12.
+# The card loader (src/b2/b2load.c) programs bank 2 from the card file: proven on the test unit with 3.2.z, 2026-10-12.
 # B2LOAD_WRITE=0 builds the read-only loader that came first (3.2.y), which only reads the file and reports.
-# RELEASE=1 builds the public image: the version is the release's name (src/release.h) and the raw USB peek / poke
+# RELEASE=1 builds the public image: the version is the release's name (src/core/release.h) and the raw USB peek / poke
 # is left out. Everything else is the same code.
 [ "${RELEASE:-0}" = 1 ] && CFLAGS="$CFLAGS -DPUBLIC_BUILD=1"
-# A test build for the unit carries its own name (8 characters at most, src/release.h): RELEASE_NAME="JB3 T1"
+# A test build for the unit carries its own name (8 characters at most, src/core/release.h): RELEASE_NAME="JB3 T1"
 # (through a generated header: CFLAGS is split on spaces, and a name may have one)
 rm -f out/obj/release_name.h
 if [ -n "${RELEASE_NAME:-}" ]; then
@@ -72,7 +84,7 @@ fi
 [ "${WT:-1}" = 1 ] || CFLAGS="$CFLAGS -DWT_OFF=1"
 [ "${OSC:-1}" = 1 ] || CFLAGS="$CFLAGS -DOSC_OFF=1"
 # FAULT_SHOW=1: a crash or a watchdog reset draws its record on the screen and holds, instead of resetting (fault.c). RELEASE=1 builds it in unless FAULT_SHOW=0 is given:
-# the release ships with the screen, under its own name (src/release.h). A plain dev build leaves it out.
+# the release ships with the screen, under its own name (src/core/release.h). A plain dev build leaves it out.
 if [ "${RELEASE:-0}" = 1 ] && [ -z "${FAULT_SHOW:-}" ]; then
   FAULT_SHOW=1
   CFLAGS="$CFLAGS -DFAULT_SHOW_RELEASE=1"
@@ -90,36 +102,38 @@ fi
 [ "${MUNCHI:-1}" = 1 ] || MUNCHI_FLAG=-DMUNCHI_OFF
 arm-none-eabi-g++ $MUNCHI_FLAG $CPPFLAGS_PROF -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-exceptions \
   -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-math-errno -std=gnu++17 -Wall -Werror -Wno-unused-function \
-  -Wno-class-memaccess -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter -isystem src/munchi/sys -c -o out/munchi.o src/munchi.cpp
+  -Wno-class-memaccess -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter -Isrc -isystem src/munchi/sys -c -o out/munchi.o src/munchi/munchi.cpp
 arm-none-eabi-g++ $MUNCHI_FLAG -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -Os -ffreestanding -nostdlib -fno-exceptions \
   -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-math-errno -std=gnu++17 -Wall -Werror -Wno-unused-function \
-  -Wno-class-memaccess -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter -isystem src/munchi/sys -c -o out/munchi_dsp.o src/munchi_dsp.cpp
+  -Wno-class-memaccess -Wno-unused-but-set-variable -Wno-unused-variable -Wno-unused-parameter -Isrc -isystem src/munchi/sys -c -o out/munchi_dsp.o src/munchi/munchi_dsp.cpp
 arm-none-eabi-objcopy --localize-symbol=memset out/munchi_dsp.o   # its own memset, not bank 1's (munchi_dsp.cpp)
 
-# Fast code (src/itcm.c): the bank-2 functions src/itcm.list names ("object function" lines) are linked for ITCM. Their
+# Fast code (src/b2/itcm.c): the bank-2 functions src/b2/itcm.list names ("object function" lines) are linked for ITCM. Their
 # objects are compiled with one section per function, so the link can take them one by one.
-ITCM_LIST=$(cat src/itcm.list 2>/dev/null | grep -v '^#' | awk 'NF == 2')   # none: an empty list
+ITCM_LIST=$(cat src/b2/itcm.list 2>/dev/null | grep -v '^#' | awk 'NF == 2')   # none: an empty list
 ITCM_OBJS=" $(echo "$ITCM_LIST" | awk 'NF == 2 {print $1}' | sort -u | tr '\n' ' ')"
-# Where bank 2's busiest functions sit in the instruction cache (src/b2place.list, src/b2place.py): their objects are compiled the
+# Where bank 2's busiest functions sit in the instruction cache (src/b2/b2place.list, src/b2/b2place.py): their objects are compiled the
 # same way, a section per function.
-PLACED_OBJS=" $(python3 src/b2place.py objects) "
+PLACED_OBJS=" $(python3 src/b2/b2place.py objects) "
+# in the order of the names, whatever the folder: the link takes the objects in this order
+by_name() { for f in "$@"; do echo "$(basename "$f") $f"; done | LC_ALL=C sort | cut -d" " -f2; }
 OBJS=""
-for f in src/*.c; do
+for f in $(by_name src/*/*.c); do
   b=$(basename "$f" .c)
-  OPT=$(awk -v b="$b" '$1 == b { $1 = ""; print }' src/cflags.list)   # this file's own flags
-  case "$ITCM_OBJS" in *" $b "*) OPT="$OPT -ffunction-sections";; esac   # fast code (src/itcm.list)
+  OPT=$(awk -v b="$b" '$1 == b { $1 = ""; print }' src/link/cflags.list)   # this file's own flags
+  case "$ITCM_OBJS" in *" $b "*) OPT="$OPT -ffunction-sections";; esac   # fast code (src/b2/itcm.list)
   case "$PLACED_OBJS" in *" $b "*) SECT=-ffunction-sections;; *) SECT=;; esac
   arm-none-eabi-gcc $CFLAGS $OPT $SECT -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
-for f in src/*.S; do
+for f in $(by_name src/*/*.S); do
   b=$(basename "$f" .S)
   arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -c -o "out/obj/$b.o" "$f"
   OBJS="$OBJS out/obj/$b.o"
 done
 
 # The linker script needs the bank 2 object list as a pattern it can match.
-python3 src/b2place.py > out/b2place.ld   # the placed functions, first in bank 2: what is placed is not taken again below
+python3 src/b2/b2place.py > out/b2place.ld   # the placed functions, first in bank 2: what is placed is not taken again below
 B2_PAT="INCLUDE out/b2place.ld"
 for b in $BANK2_SRCS; do B2_PAT="$B2_PAT out/obj/$b.o(.text .text.* .rodata .rodata.*)"; done
 for o in $BANK2_OBJS; do B2_PAT="$B2_PAT $o(.text .text.* .rodata .rodata.*)"; done
@@ -130,8 +144,8 @@ for b in $DEAD2_SRCS; do D2_PAT="$D2_PAT out/obj/$b.o(.text .text.* .rodata .rod
 # 2.5: live.c's read-only tables (its .rodata, 16 bytes) fill DEAD2's last bytes: the same data, read the same way
 # (through their addresses in literal pools), 16 bytes out of the cave, whose *(.rodata) no longer takes them
 D2_PAT="$D2_PAT out/obj/live.o(.rodata)"
-sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D2_PAT|" src/cave.ld.in > out/cave.ld
-# Fast code: the ITCM region and the .itcm output section go into the generated script only, so src/cave.ld.in - which
+sed -e "s|@B2_OBJS@|$B2_PAT|" -e "s|@DEAD1_OBJS@|$D1_PAT|" -e "s|@DEAD2_OBJS@|$D2_PAT|" src/link/cave.ld.in > out/cave.ld
+# Fast code: the ITCM region and the .itcm output section go into the generated script only, so src/link/cave.ld.in - which
 # test_imagesize.py and test_bank2.py link their size probes with - stays as it is. .itcm comes before .bank2 (the first
 # statement that matches an input section takes it), is linked for ITCM 0x00000400.. and stored (AT>) in bank 2 right
 # after the header, so the header's length and sum, the ECC scan and BANK2's link limit all cover it. Both ends
@@ -146,10 +160,10 @@ assert s.count(r) == 1 and s.count(b) == 1, "cave.ld layout changed: fast code n
 s = s.replace(r, r + "  ITCM  (rx) : ORIGIN = 0x00000400, LENGTH = 0xFC00\n")
 s = s.replace(b, "  .itcm   : ALIGN(16) {" + sys.argv[1] + " . = ALIGN(16); } > ITCM AT> BANK2\n"
               "  __itcm_vma = ADDR(.itcm);\n  __itcm_end = ADDR(.itcm) + SIZEOF(.itcm);\n  __itcm_lma = LOADADDR(.itcm);\n" + b)
-# src/dead.list: the same for the smaller pieces of dead stock code, each a region and a section of its own before .cave
+# src/link/dead.list: the same for the smaller pieces of dead stock code, each a region and a section of its own before .cave
 c = "  .cave   : {"
 assert s.count(c) == 1, "cave.ld layout changed: dead.list not placed"
-for ln in open("src/dead.list"):
+for ln in open("src/link/dead.list"):
     if ln.strip() and not ln.startswith("#"):
         name, at, n, *what = re.sub(r"\s+(?=[^()]*\))", "~", ln).split()
         s = s.replace(r, r + f"  {name.upper()} (rx) : ORIGIN = {at}, LENGTH = {n}\n")
@@ -158,7 +172,7 @@ for ln in open("src/dead.list"):
 open("out/cave.ld", "w").write(s)
 ITCMPY
 
-# The stock functions bank 1 calls by name (src/stock.h): stk_0x<address>, one absolute function symbol each.
+# The stock functions bank 1 calls by name (src/core/stock.h): stk_0x<address>, one absolute function symbol each.
 arm-none-eabi-nm -u $OBJS out/munchi.o | awk '$2 ~ /^stk_0x/ {print $2}' | sort -u | awk 'BEGIN {print ".syntax unified\n.thumb"}
   {print ".global " $1 "\n.type " $1 ", %function\n.set " $1 ", " substr($1, 5) " + 1"}' > out/obj/stock_syms.s
 arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -c -o out/obj/stock_syms.o out/obj/stock_syms.s
@@ -170,7 +184,7 @@ arm-none-eabi-gcc -mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16 -nostd
 arm-none-eabi-objcopy -O binary -j .cave out/cave.elf out/cave.bin
 arm-none-eabi-objcopy -O binary -j .dead1 out/cave.elf out/dead1.bin      # patches/cave.py writes these two over
 arm-none-eabi-objcopy -O binary -j .dead2 out/cave.elf out/dead2.bin      # stock's dead preset writer
-for d in $(awk '$1 ~ /^dead/ {print $1}' src/dead.list); do arm-none-eabi-objcopy -O binary -j .$d out/cave.elf out/$d.bin; done
+for d in $(awk '$1 ~ /^dead/ {print $1}' src/link/dead.list); do arm-none-eabi-objcopy -O binary -j .$d out/cave.elf out/$d.bin; done
 arm-none-eabi-objcopy -O binary -j .b2head -j .itcm -j .bank2 out/cave.elf out/bank2.raw   # .itcm at its bank-2 address
 
 # Finish bank 2's header: length and a sum over everything after it, so bank 1 can tell intact from half-written.
@@ -189,7 +203,7 @@ if raw:
 open("out/bank2.bin", "wb").write(raw)
 print(f"bank2.bin: {len(raw)} bytes, id {sys.argv[1]}" if raw else "bank2.bin: empty")
 
-# Bank 1 must know the sum of the bank 2 it was LINKED against (src/cpu.c: b2_expect_sum). The id cannot do this
+# Bank 1 must know the sum of the bank 2 it was LINKED against (src/monitor/cpu.c: b2_expect_sum). The id cannot do this
 # job - it hashes sources, and a payload linked against an older cave has the same sources.
 import subprocess
 sym = {l.split()[-1]: int(l.split()[0], 16) for l in subprocess.run(
@@ -220,6 +234,6 @@ elif ! cmp -s out/bank2.bin "$DEPLOYED_B2"; then
   fi
 fi
 
-# The card file the loader (src/b2load.c) looks for beside BLACKBOX.bin: the bank 2 payload under its card name.
+# The card file the loader (src/b2/b2load.c) looks for beside BLACKBOX.bin: the bank 2 payload under its card name.
 cp out/bank2.bin out/BBEXTRA.BIN
 arm-none-eabi-size -A out/cave.elf | grep -E 'cave|bank2|b2head|itcm|dead|data|bss'

@@ -1,4 +1,4 @@
-"""How close is the firmware's S950 path (src/s950.c) to the hardware model (s950_ref.py)? Band levels on pink noise,
+"""How close is the firmware's S950 path (s950.c) to the hardware model (s950_ref.py)? Band levels on pink noise,
 and the level of everything that is NOT the input (images + aliases + quantisation) on a two-tone test."""
 import os
 import sys

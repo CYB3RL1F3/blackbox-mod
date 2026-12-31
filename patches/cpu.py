@@ -1,4 +1,4 @@
-"""Audio CPU meter in the middle label of the Tools bar: "avg/peak%" (see src/cpu.c). Apply together with `cave`."""
+"""Audio CPU meter in the middle label of the Tools bar: "avg/peak%" (see cpu.c). Apply together with `cave`."""
 import os
 
 from thumb import ROOT, bl, bw, symbols
@@ -20,7 +20,7 @@ PATCHES = [
     # Tools refresh: where it sets the free-space label, also put the load in the empty label beside it
     hook(0x080C52A4, 0x080A3DEC, "cpu_tools"),
     # MIDI manager's once-per-block pump: where it packs the "to USB" queue for the host jack, the USB device on the
-    # power jack sends the same messages to the computer first (src/usbdev.c)
+    # power jack sends the same messages to the computer first (src/usb/usbdev.c)
     hook(0x08044B08, 0x08044896, "usbdev_midi_out"),
     # block function's last step, the three outputs' floats -> converter words (left, then right): also into the USB
     # audio ring
@@ -28,7 +28,7 @@ PATCHES = [
     hook(0x0804CF7C, 0x0806002C, "usbaud_tap"),
     hook(0x0804CF8E, 0x0805FEB4, "usbaud_tap1"),
     hook(0x0804CFA0, 0x0805FEB4, "usbaud_tap1"),
-    # the USB host's thread: its pass, USBH_Delay, and the port reset's 100 + 10 ms (src/usbsleep.c)
+    # the USB host's thread: its pass, USBH_Delay, and the port reset's 100 + 10 ms (src/usb/usbsleep.c)
     hook(0x08089B78, 0x0808953E, "usbh_step"),
     hook(0x080465BC, 0x08077958, "usbh_wait"),
     hook(0x08083B84, 0x08077958, "usbh_wait"),

@@ -1,4 +1,4 @@
-"""Munchi Delay in the delay slot: Type Delay / Munchi (see src/munchi.cpp). Apply together with `cave`."""
+"""Munchi Delay in the delay slot: Type Delay / Munchi (see src/munchi/munchi.cpp). Apply together with `cave`."""
 import os
 
 from thumb import ROOT, bl, symbols, word
@@ -30,7 +30,7 @@ PATCHES = [
     # compare-and-subtract, (index + 1) % size by a conditional load (the line's first word at its last), the frame count
     # counted down, and the index rebuilt from the pointer for stock's own store at 0x0806ac2e. No divide is left, and it
     # runs fewer instructions than stock (19 a sample against 20; 2,440 against 2,564 for a 128-frame block). Exact because
-    # the only writers of +8 / +0xc, the line functions (0x0806aa6c .. 0x0806ab70) and src/munchi.cpp's clear_chunk (both
+    # the only writers of +8 / +0xc, the line functions (0x0806aa6c .. 0x0806ab70) and src/munchi/munchi.cpp's clear_chunk (both
     # set to 0), keep index < size (>= 256) and the fraction in [0, 1),
     # and the step is the rate clamped to [0.5, 2] plus that fraction: at most 2. test_glide.py runs both on random lines.
     (0x0806ABDC, bytes.fromhex("b446206806eb850561695a1c00eb830775ee065ad7ed007ab2fbf1f601fb1622bdeee57a00eb820217ee106ab8"

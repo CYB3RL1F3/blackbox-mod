@@ -5,7 +5,7 @@ description: Measure CYBERBOX's cost in emulation. Covers audio instructions per
 
 # Profiling
 
-Both rigs run from a **built tree's root**: they `import fwrig` from `.` and load `fwrig.IMAGE`. Copy them, or call them by path:
+Both rigs run from a **built tree's root**: they `import fwrig` from `tests/rigs` and load `fwrig.IMAGE`. Copy them, or call them by path:
 ```sh
 cd <tree> && MIX=1 .venv/bin/python <repo>/.claude/skills/cyberbox-profile/stream.py 3 8 150
 ```

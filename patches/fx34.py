@@ -1,4 +1,4 @@
-"""FX3 (crusher) and FX4 (flanger), src/fx34.c (bank 2). Applied with `cave` (patches/cave.py pulls these in).
+"""FX3 (crusher) and FX4 (flanger), src/fx/fx34.c (bank 2). Applied with `cave` (patches/cave.py pulls these in).
 
 The project loader's FUN_08095910 runs a <cell>'s "type and defaults" (FUN_08093f20) before it reads the cell's
 <params>, and it reads only the settings the store then holds. For FX cell rows 3 and 4 (the writer gives them

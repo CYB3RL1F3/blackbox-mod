@@ -1,5 +1,5 @@
 """gen_wt.py: wt_dsp.c's stereo SET loops (wt_loop SET=1, SAME or K=0; RAMP 0, and RAMP 1 for a note's first 96 samples)
-as generated asm -> src/wt_kern.inc.
+as generated asm -> src/wavetable/wt_kern.inc.
 
 Each loop does, per sample, the float operations the C loop does, with the same operands, in each value's own order;
 only the interleaving of independent work changes (a list scheduler on the cycle model's issue rules). So the outputs
@@ -7,7 +7,7 @@ are bit for bit the C loop's (test_wtrender.py / test_wtasm.py check it). Each l
 32 - bits and 1 << (32 - bits) worked out from bits[0]) is list-scheduled with its first sample's work, and its last
 sample's work with the epilogue (the return, a load of pc, kept last).
 
-  .venv/bin/python tools/gen_wt.py src/wt_kern.inc     writes the file (a few minutes) and prints each loop's model cost
+  .venv/bin/python tools/gen_wt.py wt_kern.inc     writes the file (a few minutes) and prints each loop's model cost
 
 Deterministic: the same file every run (the option search and the schedules break ties by their order). It needs
 capstone (.venv), the arm-none-eabi assembler (PATH, or ARM_PREFIX) for the encodings it costs, and cycles.py (next

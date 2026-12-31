@@ -1,6 +1,6 @@
 /* Mac harness for tempo_dsp.c: run the job to completion over an array (host/tempo_check.py). */
 #include <stdlib.h>
-#include "../src/tempo.h"
+#include "../src/stretch/tempo.h"
 
 struct arr { const float *l, *r; int n; int miss_every; int calls; };
 

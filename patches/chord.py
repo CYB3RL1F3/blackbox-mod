@@ -1,4 +1,4 @@
-"""Keys screen chords: top-right knob picks a shape, key presses fan out into in-scale chords (see src/chord.c). Apply together with `cave`."""
+"""Keys screen chords: top-right knob picks a shape, key presses fan out into in-scale chords (see chord.c). Apply together with `cave`."""
 import os
 
 from thumb import ROOT, bl, symbols

@@ -1,6 +1,6 @@
 """Audition renders for the per-pad insert effects: out/render/insert/*.wav, stereo.
 
-This runs src/insert_dsp.c itself, compiled for the Mac (the same file the firmware builds), in 128-frame blocks like
+This runs insert_dsp.c itself, compiled for the Mac (the same file the firmware builds), in 128-frame blocks like
 the engine. Source: the four bars of 4X4DRUMS103 (measure/), mono into both channels.
 """
 import ctypes
@@ -24,8 +24,8 @@ F = ctypes.POINTER(ctypes.c_float)
 
 def lib():
     os.makedirs(os.path.dirname(LIB), exist_ok=True)
-    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", LIB, os.path.join(HERE, "..", "src", "insert_dsp.c"),
-                    os.path.join(HERE, "..", "src", "transient.c")], check=True)    # the Transient type (3.3.u)
+    subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-I" + os.path.join(HERE, "..", "src"), "-o", LIB, os.path.join(HERE, "..", "src", "insert", "insert_dsp.c"),
+                    os.path.join(HERE, "..", "src", "transient", "transient.c")], check=True)    # the Transient type (3.3.u)
     return ctypes.CDLL(LIB)
 
 
